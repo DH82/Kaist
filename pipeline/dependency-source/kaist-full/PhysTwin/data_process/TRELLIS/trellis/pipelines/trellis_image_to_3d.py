@@ -1,3 +1,4 @@
+import os
 from typing import *
 from contextlib import contextmanager
 import torch
@@ -71,7 +72,14 @@ class TrellisImageTo3DPipeline(Pipeline):
         """
         Initialize the image conditioning model.
         """
-        dinov2_model = torch.hub.load('facebookresearch/dinov2', name, pretrained=True)
+        # torch.hub.load('facebookresearch/dinov2') asks github.com for the default branch on every
+        # call, even when the repo is cached, and dies on 5xx (2026-11-28: 504 failed a whole night
+        # batch). Use the cached repo directly; only a machine without the cache goes to GitHub.
+        repo = os.path.join(torch.hub.get_dir(), 'facebookresearch_dinov2_main')
+        if os.path.isfile(os.path.join(repo, 'hubconf.py')):
+            dinov2_model = torch.hub.load(repo, name, source='local', pretrained=True)
+        else:
+            dinov2_model = torch.hub.load('facebookresearch/dinov2', name, pretrained=True)
         dinov2_model.eval()
         self.models['image_cond_model'] = dinov2_model
         transform = transforms.Compose([

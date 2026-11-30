@@ -3691,7 +3691,7 @@
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/samplers/classifier_free_guidance_mixin.py": "28af94747319a29d68f1dba864e103fcea906a24827646532d5915109de1098d",
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/samplers/flow_euler.py": "77060b663ac731699249bbb3b54647cbce2f85ccf7a120bd123b22012a38bba4",
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/samplers/guidance_interval_mixin.py": "6d290aef03b58b2967e5edaaee3578cdde39e4471689dca3429ffb08ff632c21",
-    "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/trellis_image_to_3d.py": "a9a6eab500dd0693f6f5aa86d42291a4921596988c5c6460aa17fad6fe66b833",
+    "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/trellis_image_to_3d.py": "dadc5ed4b7d0fdddb62d9b42a710900a2c316e71cc061f79765552d2aeb65729",
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/pipelines/trellis_text_to_3d.py": "053e6c10ac36ea1e50356ecadf452fa1df658483a8dc45cbbdbe3fe64b32168e",
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/renderers/__init__.py": "e71cc19496d0dee80cf364edb0d3dcf7488d37466a9f05bd3c6b2fa13ef67271",
     "kaist-full/PhysTwin/data_process/TRELLIS/trellis/renderers/gaussian_render.py": "80f2e7ce8ae64a0f9a08207ceed250657ccf943c803054318f5776a6123dbbc3",

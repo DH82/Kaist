@@ -48,6 +48,22 @@ if not RUNTIME_ONLY:
     mono = phystwin / 'Mono'
     hamba_env = {'PYTHONPATH': f"{mono/'data_process'}:{mono/'data_process/Hamba'}:{env.get('PYTHONPATH','')}"}
     check('HaMBA·MANO (hand_stage_worker check)', [py['hamba'], str(scripts / 'hand_stage_worker.py'), 'check', '--mono', str(mono)], cwd=mono, extra_env=hamba_env)
+    # 모델을 인터넷 없이 찾는지: 이름 조회가 일어나면 실패로 봅니다(2026-11-28 GitHub 504로 3D 복원이 한꺼번에 실패).
+    nonet = ("import sys\n"
+             "def _block(ev, a):\n"
+             "    if ev == 'socket.getaddrinfo': raise RuntimeError('모델을 찾으러 인터넷에 접속: ' + str(a[0]))\n"
+             "sys.addaudithook(_block)\n")
+    check('TRELLIS·DINOv2 로컬 로드 (인터넷 없이)', code('phystwin', nonet +
+          "import torch\n"
+          "from TRELLIS.trellis.pipelines import TrellisImageTo3DPipeline as T\n"
+          "from huggingface_hub import snapshot_download as s\n"
+          "s('JeffreyXiang/TRELLIS-image-large', local_files_only=True)\n"
+          "p = T(); p.models = {}; p._init_image_cond_model('dinov2_vitl14_reg')\n"
+          "print('DINOv2', sum(x.numel() for x in p.models['image_cond_model'].parameters()))"),
+          cwd=phystwin, extra_env={'PYTHONPATH': f"{phystwin/'data_process'}:{phystwin}:{env.get('PYTHONPATH','')}"})
+    check('HaMBA 손 검출 weight (인터넷 없이)', code('hamba', nonet +
+          "from detectron2.utils.file_io import PathManager as P\n"
+          "print(P.get_local_path('https://dl.fbaipublicfiles.com/detectron2/ViTDet/COCO/cascade_mask_rcnn_vitdet_h/f328730692/model_final_f05665.pkl'))"))
 else:
     for name in ('phystwin', 'hamba'):
         check(name+' Python·CUDA', code(name, "import torch;print(torch.__version__,torch.ones(1,device='cuda').item())"))

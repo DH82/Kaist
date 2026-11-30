@@ -41,6 +41,18 @@ cfg={"scripts_dir":e["SCRIPTS"],"pipeline_root":e["KAIST_REV_ROOT"]+"/workspace"
 open(sys.argv[1],"w").write(json.dumps(cfg,indent=2)+"\n")
 PY
 
+# 4) HaMBA 손 검출(ViTDet) weight: iopath는 캐시 폴더(FVCORE_CACHE)가 읽기 전용이면 그 폴더를 무시하고
+#    /tmp/iopath_cache를 씁니다. weight는 읽기 전용으로 마운트하므로, 연결해 두지 않으면 컨테이너를 새로
+#    만들 때마다 2.8GB를 인터넷에서 다시 받고, 그 서버가 막히면 MANO가 전부 실패합니다.
+#    (.lock 파일은 쓰기가 필요하므로 연결하지 않습니다.)
+IOPATH_SRC="$KAIST_DEP_ROOT/runtime-cache/iopath"
+if [[ -d "$IOPATH_SRC" ]]; then
+  (cd "$IOPATH_SRC" && find . -type f ! -name '*.lock' -print0) | while IFS= read -r -d '' f; do
+    mkdir -p "/tmp/iopath_cache/$(dirname "$f")"
+    [[ -e "/tmp/iopath_cache/$f" ]] || ln -sfn "$IOPATH_SRC/$f" "/tmp/iopath_cache/$f"
+  done
+fi
+
 mode=${1:-worker}; shift || true
 case "$mode" in
   worker)
