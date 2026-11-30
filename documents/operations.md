@@ -112,3 +112,10 @@ python3 -m unittest deploy.test_publish_background deploy.test_sam3_single deplo
 ```
 
 UI 이미지 안에서는 `test_publish_background`·`test_sam3_single`·`test_track_replace`가 환경 문제로 오류가 나므로 두 번째 줄로 확인합니다. `test_stage_reset`에는 `KAIST_WORKERS_FILE`(스택의 `config/workers.json`)이 필요합니다.
+
+## 캘(보정값) 점검과 일괄 적용
+
+- RAW 전처리(prepare_raw) 끝에 `worker/app/dags/cal_check.py`가 카메라 보정값을 점검합니다(약 1~2초, 실패해도 전처리는 성공). 이상이면 NAS `control/cal_check/reports/<회차>/<RAW>/`에 비교 그림과 보정 제안을 남기고 모든 PC 화면에 경고 창이 뜹니다. 회차 = `extrinsics.json` sha256 앞 12자리.
+- 처음 한 번 기준 보정을 등록합니다: GPU 컨테이너에서 `phystwin-env` python으로 `cal_check.py /mnt/kaist-data/rgbd_raw/<정상 RAW> --make-reference --nas /mnt/kaist-data/control/cal_check`. 카메라 배치를 바꾸면 다시 등록합니다.
+- 작업자가 '캘 오류 확정 · 보정 일괄 적용'을 누르면 같은 회차 NAS RAW의 이동(T)만 고칩니다(원본은 `control/cal_check/raw_backup`). 전처리만 끝난 실행은 3D 시작 직전에 Worker(`cal_apply.py`)가 캘 파일을 교체하고, 나중에 들어온 같은 회차 RAW는 전처리 때 고칩니다. 이미 만든 결과는 바꾸지 않습니다. 되돌리기는 관리자가 🔔 알림 설정 → 캘 점검 기록에서 합니다.
+- `control/cal_check/decisions/<회차>.json`의 `decision`이 `ignored`이면 알림과 적용을 막습니다. 시험 스택은 `KAIST_CAL_CHECK_DIR`·`KAIST_CAL_RAW_ROOT`로 폴더를 따로 씁니다.

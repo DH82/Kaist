@@ -490,6 +490,34 @@ def resume_review_identity(pinned, identity, stage):
     print('검수 대기 중 코드 업데이트: 이전 코드 기록을 보관하고 새 코드로 이어갑니다.', flush=True)
 
 
+def cal_dir(cfg):
+    """보정값 점검·확정 기록 폴더(NAS). NAS가 없으면 빈 문자열."""
+    return os.environ.get('KAIST_CAL_CHECK_DIR') or (str(Path(cfg['nas_mount']) / 'control/cal_check') if Path(cfg['nas_mount']).is_mount() else '')
+
+
+def apply_calibration(runtime, cfg, project, episode):
+    """사람이 확정한 캘 보정을 3D 시작 전 전처리 파일에 적용합니다. 실패하면 틀린 값으로 3D를 만들지 않도록 멈춥니다."""
+    if not cal_dir(cfg) or not (project / '03_prepared' / episode / 'preparation.json').exists():
+        return
+    env = dict(os.environ, OMP_NUM_THREADS='2', CUDA_VISIBLE_DEVICES='', PYTHONDONTWRITEBYTECODE='1')
+    try:
+        subprocess.run([runtime['qc_python'], str(Path(__file__).with_name('cal_apply.py')), str(project), episode,
+                        str(Path(runtime['pipeline_root']) / 'kaist-full/PhysTwin/data_process/preprocess_rgbd.py'), cal_dir(cfg)], env=env, timeout=300, check=True)
+    except (subprocess.SubprocessError, OSError) as e:
+        raise RuntimeError('확정된 캘 보정을 적용하지 못해 3D를 시작하지 않습니다. 관리자에게 알려 주세요.') from e
+
+
+def check_calibration(runtime, cfg, project, episode, raw_episode):
+    """RAW 카메라 보정값 자동 점검(경고만). 이상이면 화면이 보여 줄 비교 그림과 보정 제안을 남깁니다. 실패해도 전처리는 그대로 성공입니다."""
+    try:
+        nas = cal_dir(cfg)
+        subprocess.run([runtime['qc_python'], str(Path(__file__).with_name('cal_check.py')), str(project / '01_raw' / episode), str(project / '02_qc' / episode),
+                        *(['--nas', nas] if nas else []), '--raw-name', raw_episode or episode, '--pc', os.environ.get('PC_ID', '')],
+                       env=dict(os.environ, OMP_NUM_THREADS='2', CUDA_VISIBLE_DEVICES='', PYTHONDONTWRITEBYTECODE='1'), timeout=120, check=True)
+    except Exception as e:
+        print('보정값 점검을 하지 못했습니다(전처리는 정상):', e, flush=True)
+
+
 def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', sam_confirmed=False, raw_episode=None,
             object_mode='text', object_bboxes=None, object_points=None, result_pc=None,
             transfer_from=None, transfer_key=None, target_fps=30, defer_work_sync=False, hand_points=None):
@@ -597,6 +625,12 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
     if stage == 'prepare_raw':
         pipeline = module(scripts / 'pipeline.py')
         pipeline.init(project)
+        source = Path(cfg['raw_root']) / (raw_episode or episode)
+        if cal_dir(cfg):
+            # 확정된 캘 오류 회차의 RAW가 아직 옛 값이면(확정 뒤에 들어온 RAW) 복사 전에 고칩니다.
+            import cal_apply
+            if (source / 'extrinsics.json').exists() and cal_apply.fix_raw(source, cal_dir(cfg)):
+                print('확정된 캘 보정을 RAW에 적용했습니다:', source.name, flush=True)
         if raw_episode:
             copy_versioned_raw(pipeline, project, Path(cfg['raw_root']) / raw_episode, episode)
         else:
@@ -606,6 +640,7 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
             pipeline.prepare(project, episode, fps=target_fps)
         else:
             pipeline.run_qc(project, episode, open_setup=False, fps=target_fps)
+        check_calibration(runtime, cfg, project, episode, raw_episode)
     elif stage == 'sam_settings_ready':
         settings_module = module(scripts / 'sam_settings.py')
         changed = sam_confirmed and sam_settings_changed(project, scripts, episode, sam_prompt, sam_scene)
@@ -666,9 +701,11 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
             return False  # No auto-approval; existing review UI remains authoritative.
         return True
     elif stage == 'prepare_reconstruction':
+        apply_calibration(runtime, cfg, project, episode)
         paths = module(scripts / 'tracking_paths.py')
         cli('10_prepare_reconstruction.py', paths.episode_root(project, episode))
     elif stage == 'reconstruct':
+        apply_calibration(runtime, cfg, project, episode)
         paths = module(scripts / 'tracking_paths.py')
         # 10_reconstruct consumes approved tracking; it creates 06_reconstruction itself.
         # 마스크 재승인 → 재추적, 또는 코드 변경으로 기준이 바뀌면 기존 결과를 보관하고 새로 실행합니다(track과 동일).
@@ -683,6 +720,13 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
     elif stage == 'validate':
         module(scripts / '18_fit_hands.py').verify(recon / 'hands')
     elif stage == 'publish':
+        try:
+            if cal_dir(cfg):
+                import cal_apply
+                if cal_apply.stale(project, episode, cal_dir(cfg), os.environ.get('PC_ID', '')):
+                    print('주의: 확정된 캘 오류 회차인데 옛 캘값으로 만든 결과입니다. 다시 할지 관리자가 확인해야 합니다.', flush=True)
+        except Exception as e:
+            print('캘 오류 회차 확인 건너뜀:', e, flush=True)
         result = publish_result(recon, cfg, episode, key, identity, receipt, result_pc,
                                 sam_target(project, scripts, episode, sam_prompt))
         if defer_work_sync:

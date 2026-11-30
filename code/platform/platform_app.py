@@ -3402,5 +3402,9 @@ def continuous_script(req:Request):
 import viz
 viz.install(app,guard,access)
 
+# ---- 보정값(캘) 이상 알림(cal-check.js): RAW 전처리 점검이 NAS에 남긴 보고 ----
+import cal_check
+cal_check.install(app,guard,access)
+
 # ---- MANO beta: 사람별 손 형상(MANO 베타) 측정 도구 · RAW별 프로필 지정. 기본 꺼짐(KAIST_HAND_PROFILE_UI=1로 켬) ----
 hand_shape.setup(app,guard,access,CSRF)
