@@ -12,7 +12,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel,Field
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(Path(__file__).parent))
-import intake,access,re,fleet,hand_shape
+import intake,access,re,fleet,hand_shape,fail_reason
 sys.path.insert(0,str(ROOT/'dags'))
 from direct_worker import call,token,request_for,MANO_STAGES,mano_cutoff,MANO_CUTOFF_HOUR,REDO_STAGES,REDO_LABELS,REDO_START,BATCH_STAGES,BATCH_LABELS
 from workers import workers,worker,dag_entries,dag_worker,DEFAULT_WORKER,DAY_DAG,BATCH_DAG,MAX_PARALLEL_RUNS,POOL_SLOTS
@@ -983,6 +983,7 @@ def mano_progress(run,history):
   st=call('POST','/worker/jobs/status',json=request_for(stage,run_id,run['conf']))
   status=st['state'];label=BATCH_LABELS[stage]
   if status in ('failed','interrupted'):
+   _fail_seen[run_id]=fail_key(stage,st)
    return label+(' · 강제 종료' if st.get('stopped_by_user') else ' · 실패'),not in_batch
   if status=='success':
    if stage=='publish':MANO_DONE.add(run_id);return '전체 완료',False
@@ -991,6 +992,51 @@ def mano_progress(run,history):
  if in_batch:return '일괄 실행 순서 대기',False
  # 일괄 실행이 끝났는데 시작하지 않은 에피소드(평일 오전 9시 이후 대기로 남김 등)
  return (waiting_label(run),True) if status=='not_started' else ('일괄 실행 재개 대기',True)
+
+# ---- 실패 이유: 대기 목록의 '… · 실패' 옆에 보여 주고, 확인한 사람이 '⊘ 제거'할 수 있게 합니다(fail_reason.py) ----
+_fail_seen={}    # run_id → (단계, 끝난 시각): mano_progress가 진행 표시를 만들며 이미 확인한 것(Worker에 다시 묻지 않기 위해)
+_fail_cache={}   # run_id → ((단계, 끝난 시각), 이유). 다시 실행해 또 실패하면 끝난 시각이 달라져 로그를 새로 읽습니다.
+
+def fail_key(stage,st):
+ return stage,st.get('finished') or st.get('started')
+
+def fail_reason_of(run,key=None):
+ """일괄 실행 단계 중 실패한 단계의 이유(없으면 None). 로그를 읽지 못해도 목록은 그대로 보여 줍니다.
+ key=(단계, 끝난 시각)을 알면 Worker에 상태를 묻지 않고, 이유를 이미 찾았으면 로그도 다시 읽지 않습니다."""
+ run_id,conf=run['dag_run_id'],run['conf']
+ try:
+  if not key:
+   for stage in reversed(BATCH_STAGES):
+    st=call('POST','/worker/jobs/status',json=request_for(stage,run_id,conf),timeout=15)
+    if st['state']=='not_started':continue
+    if st['state'] not in ('failed','interrupted') or st.get('stopped_by_user'):return None
+    key=fail_key(stage,st);break
+   else:return None
+  hit=_fail_cache.get(run_id)
+  if hit and hit[0]==key:return hit[1]
+  job=call('POST','/worker/log',json=request_for(key[0],run_id,conf),timeout=15).get('log','')
+  reason={**fail_reason.explain(job,WORK_DIR,conf['episode_id']),'stage':key[0],'label':BATCH_LABELS[key[0]]}
+  if len(_fail_cache)>2000:_fail_cache.clear()
+  _fail_cache[run_id]=(key,reason)
+  return reason
+ except (httpx.HTTPError,HTTPException,OSError,ValueError,KeyError):pass
+ return None
+
+def fail_summary(reason):
+ """목록용: 로그 본문을 뺀 이유."""
+ return {k:v for k,v in reason.items() if k!='log'} if reason else None
+
+@app.get('/api/pc1/mano/fail')
+def mano_fail(req:Request,run_id:str):
+ """실패 이유와 세부 로그 끝부분."""
+ guard(req)
+ dag=mano_dag(run_id)
+ try:run=local_api('GET',f'/api/v2/dags/{dag}/dagRuns/'+quote(run_id,safe=''))
+ except httpx.HTTPStatusError:raise HTTPException(404,'실행을 찾지 못했습니다. 목록을 새로고침하세요.')
+ access.require(req,run['conf'].get('episode_id',''))
+ reason=fail_reason_of(run)
+ if not reason:raise HTTPException(404,'실패한 단계가 없습니다. 목록을 새로고침하세요.')
+ return reason
 
 class ManoSelection(BaseModel):
  runs:list[str]=Field(min_length=1,max_length=100)
@@ -1007,7 +1053,10 @@ def mano_candidates(req:Request):
   if not access.allowed(req,conf['episode_id']) or run['dag_run_id'] in excluded:continue
   label,ready=mano_progress(run,history)
   # ready_at: MANO 대기가 된 시각(3D 복원까지 끝난 실행의 종료 시각) · UI가 날짜별로 나눠 보여 줍니다.
-  if ready:rows.append({'run':run['dag_run_id'],'episode':conf['episode_id'],'status':label,'ready_at':run.get('end_date') or run.get('start_date')})
+  if not ready:continue
+  reason=fail_reason_of(run,_fail_seen.get(run['dag_run_id'])) if label.endswith(' · 실패') else None
+  rows.append({'run':run['dag_run_id'],'episode':conf['episode_id'],'status':label,'ready_at':run.get('end_date') or run.get('start_date'),
+               'reason':fail_summary(reason)})
  return list(reversed(rows))
 
 @app.get('/api/pc1/mano/deleted')
@@ -1180,7 +1229,10 @@ def jobs(req:Request):
     if 'tasks' in item:item['tasks']=[t for t in item['tasks'] if t['task'] not in MANO_STAGES]
    if (mode=='day' or r['dag_run_id'] in deferred) and r['state']=='success':
      if history is None:history=batch_history()
-     item['mano_progress']=mano_progress(r,history)[0]
+     item['mano_progress'],ready=mano_progress(r,history)
+     if item['mano_progress'].endswith(' · 실패'):
+      # 실패 이유(최근 실행 줄 아래). 일괄 실행이 아직 도는 중이면 제거 버튼은 내지 않습니다.
+      item['fail']=fail_summary(fail_reason_of(r,_fail_seen.get(r['dag_run_id'])));item['fail_removable']=bool(ready)
      # MANO 일괄 실행 단계(손·검사·저장)도 단계 목록과 로그 창에 보이도록 Worker 상태를 붙입니다.
      if detailed:
       for stage in MANO_STAGES:
@@ -2260,7 +2312,12 @@ def mano_status(req:Request,run_id:str=''):
   try:states=mano_source_state_view(src,redo,active)
   except (httpx.HTTPError,OSError,ValueError):lines.append(f'[{n}/{total}] {src["conf"].get("episode_id")}  ? GPU PC 연결 확인 필요');continue
   if states['publish']['state']=='success':done_lines.append(len(lines))  # 화면의 '완료 항목 지우기'가 숨길 줄
-  lines.append(mano_line(n,total,src['conf'].get('episode_id'),states,'대기' if active else f'대기 · 시작 안 함 (평일 오전 {MANO_CUTOFF_HOUR}시 이후 또는 중단) → 목록에서 다시 선택'))
+  text=mano_line(n,total,src['conf'].get('episode_id'),states,'대기' if active else f'대기 · 시작 안 함 (평일 오전 {MANO_CUTOFF_HOUR}시 이후 또는 중단) → 목록에서 다시 선택')
+  if text.endswith('실패(건너뜀)'):
+   key=next((fail_key(stage,st) for stage,st in states.items() if st['state'] in ('failed','interrupted')),None)
+   reason=fail_reason_of({'dag_run_id':src['run_id'],'conf':src['conf']},key)
+   if reason:text+=' — '+reason['text']+(' ('+reason['detail']+')' if reason['detail'] else '')+{'retry':' → 다시 실행','delete':' → 일괄 실행이 끝난 뒤 목록에서 확인 후 제거','check':' → 로그 확인'}[reason['advice']]
+  lines.append(text)
   if active and states['publish']['state']!='success':queue.append({'n':n,'episode':src['conf'].get('episode_id'),'run_id':src['run_id'],
    'running':any(st['state'] in ('running','queued') for st in states.values())})
   for stage in states:
