@@ -355,8 +355,18 @@ setInterval(()=>{if(!document.hidden&&currentUser)loadHandProfiles()},20000);
 // 작업 현황의 MANO beta 칸: 처음 열 때 도구 화면을 불러오고, 도구 화면 높이에 맞춰 늘립니다.
 if($('manoBeta'))$('manoBeta').addEventListener('toggle',()=>{const f=$('manoBetaFrame');if($('manoBeta').open&&!f.src)f.src='/mano-beta'});
 window.addEventListener('message',ev=>{if(ev.origin!==location.origin||!ev.data||typeof ev.data.manoBetaHeight!=='number')return;$('manoBetaFrame').style.height=Math.max(500,Math.min(6000,Math.ceil(ev.data.manoBetaHeight)))+'px'});
+// 전체 날짜 기준 RAW 수와 '미배정 · 대기' 수. 제외·목록에서 삭제한 항목은 세지 않습니다.
+function renderRawCounts(){
+ const el=$('rawCounts');
+ // 처음 뜨는 간이 목록(/api/info)에는 단계가 없어 셀 수 없으므로 전체 목록이 올 때까지 숨깁니다(PC를 바꿔 목록이 빈 동안도 숨김).
+ if(!rawTeam||!rawEpisodes.length||rawEpisodes.some(e=>!e.progress)){el.hidden=true;return}
+ const rows=rawEpisodes.filter(e=>!e.excluded_from_mine&&!e.run_hidden),free=rows.filter(e=>e.progress==='미배정 · 대기');
+ el.innerHTML='전체 '+rows.length+'개 중 미배정 · 대기 <b>'+free.length+'개</b>'+(rawDateFilter?' <span class="help">('+escape(rawDateFilter)+' 촬영 '+free.filter(e=>rawCaptureDate(e.episode)===rawDateFilter).length+'개)</span>':'');
+ el.hidden=false;
+}
 function renderRawTable(){
  rawDateCal.refresh();
+ renderRawCounts();
  const filter=rawDateFilter,groups={},me=rawTeam&&rawTeam.me;
  // 내 작업(시작 전 배정 + 3D 복원이 끝나지 않은 내 담당)은 날짜 필터와 상관없이 맨 위에 고정합니다.
  // 처음 뜨는 간이 목록(/api/info)에는 done이 없습니다. 끝났는지 모르는 행은 내 작업으로 세지 않습니다(예전에는 끝난 담당까지 모두 세어 '47 / 5개'처럼 보였음).
