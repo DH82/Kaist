@@ -271,8 +271,10 @@ class ListTests(unittest.TestCase):
         with patch.object(self.ui, 'airflow_runs', lambda dag: iter([batch])):
             r = self.client.get('/api/pc1/mano/status', headers=self.h)
         self.assertEqual(r.status_code, 200, r.text)
-        line = next(l for l in r.json()['selected']['summary'] if EP in l)
-        self.assertIn('실패(건너뜀) — 정렬 실패', line); self.assertIn('확인 후 제거', line)
+        sel = r.json()['selected']; n = next(i for i, l in enumerate(sel['summary']) if EP in l)
+        self.assertTrue(sel['summary'][n].endswith('실패(건너뜀)'))          # 이유는 가려 두고
+        f = sel['fails'][str(n)]                                            # 그 줄의 이유는 따로(화면에서 펼침)
+        self.assertEqual((f['run_id'], f['kind'], f['advice']), ('day_a', 'align_mesh', 'delete')); self.assertNotIn('log', f)
 
     def test_log_endpoint_and_permission(self):
         r = self.client.get('/api/pc1/mano/fail', params={'run_id': 'day_a'}, headers=self.h)

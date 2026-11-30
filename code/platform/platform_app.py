@@ -2302,7 +2302,7 @@ def mano_status(req:Request,run_id:str=''):
  out={'batches':[{'run_id':b['dag_run_id'],'state':b['state'],'start':b.get('start_date') or b.get('queued_at'),'end':b.get('end_date'),'count':len(srcs)} for b,srcs in batches],'selected':None}
  pick=next(((b,srcs) for b,srcs in batches if b['dag_run_id']==run_id),batches[0] if batches else None)
  if not pick:return out
- b,sources=pick;lines=[];done_lines=[];current=None;total=len(b['conf'].get('sources',[]));redo=bool(b['conf'].get('redo_3d'))
+ b,sources=pick;lines=[];done_lines=[];fails={};current=None;total=len(b['conf'].get('sources',[]));redo=bool(b['conf'].get('redo_3d'))
  removed={r for _,r in mano_removed(b['dag_run_id'])};queue=[]
  for n,src in enumerate(b['conf'].get('sources',[]),1):
   if src not in sources:continue
@@ -2316,7 +2316,7 @@ def mano_status(req:Request,run_id:str=''):
   if text.endswith('실패(건너뜀)'):
    key=next((fail_key(stage,st) for stage,st in states.items() if st['state'] in ('failed','interrupted')),None)
    reason=fail_reason_of({'dag_run_id':src['run_id'],'conf':src['conf']},key)
-   if reason:text+=' — '+reason['text']+(' ('+reason['detail']+')' if reason['detail'] else '')+{'retry':' → 다시 실행','delete':' → 일괄 실행이 끝난 뒤 목록에서 확인 후 제거','check':' → 로그 확인'}[reason['advice']]
+   if reason:fails[len(lines)]={'run_id':src['run_id'],**fail_summary(reason)}   # 화면에서 이 줄을 누르면 이유가 펼쳐집니다
   lines.append(text)
   if active and states['publish']['state']!='success':queue.append({'n':n,'episode':src['conf'].get('episode_id'),'run_id':src['run_id'],
    'running':any(st['state'] in ('running','queued') for st in states.values())})
@@ -2333,7 +2333,7 @@ def mano_status(req:Request,run_id:str=''):
  head.append('에피소드마다 3D 복원 준비 → 3D 복원 → MANO 피팅 → 결과 검사 → 최종 저장 (이미 끝난 단계는 건너뜀)')
  if redo:head.append('업데이트 전 코드로 만든 3D 결과도 3D 복원부터 다시 함')
  head.append('')
- sel={'run_id':b['dag_run_id'],'state':b['state'],'summary':head+lines,'done_lines':[len(head)+i for i in done_lines],'current':None,'queue':queue,
+ sel={'run_id':b['dag_run_id'],'state':b['state'],'summary':head+lines,'done_lines':[len(head)+i for i in done_lines],'fails':{len(head)+i:f for i,f in fails.items()},'current':None,'queue':queue,
       'can_stop':b['state'] in ('queued','running') and (access.user(req)['role']=='admin' or len(sources)==total)}
  if current:
   src,stage,n=current
