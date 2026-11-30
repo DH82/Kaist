@@ -14,8 +14,8 @@ const hcEdit={cams:[null,null,null,null],history:[],future:[],stroke:null,tap:nu
 const HC_TAP_DELAY=260;
 // 마법봉 일괄 적용 상태(같은 카메라의 빈 마스크 프레임에 현재 점 프롬프트를 차례로 적용·저장)
 const hcBatch={running:false,stop:false,track:false,leaveOk:false};  // track: 추적 일괄 교체(워커 작업이라 중간에 멈출 수 없음)
-// 빈 마스크 프레임 찾기 상태(조회한 픽셀 수 캐시 포함)
-const hcEmptyNav={running:false,stop:false,cache:new Map()};
+// 빈 마스크 찾기 상태. lists[대상] = 찾은 프레임 목록(또는 일괄 적용에서 적용되지 않은 프레임 목록)
+const hcEmptyNav={running:false,stop:false,lists:{},saves:[]};
 
 function hcTool(){return $('hcBrushMode').value}
 function hcEditKey(){return $('hcEditObj').value+':'+hcFrame}
@@ -144,6 +144,7 @@ function hcEditReset(){
 // 프레임을 옮긴 뒤에도 마우스가 카메라 화면 위에 그대로 있으면(pointerenter가 다시 오지 않음) 편집용 마스크를 미리 불러 둡니다.
 // 재생 중이거나 프레임을 빠르게 넘기는 동안에는 불러오지 않습니다.
 function hcEditWarm(){
+ hcEmptyNavControls();
  clearTimeout(hcEdit.warmTimer);
  hcEdit.warmTimer=setTimeout(()=>{if(hcEdit.hover!==null&&!hcTimer&&!hcBatch.running&&!hcEditBlocked())hcEditLoad(hcEdit.hover)},150);
 }
@@ -375,14 +376,14 @@ async function hcSaveEdits(){
  const cams=hcEditDirtyCams();if(!cams.length||hcEdit.saving||hcBusy)return true;
  if(hcApproved()&&!await uiConfirm('수정한 마스크를 저장하면 기존 승인이 해제되고 다시 검수해야 합니다. 저장할까요?'))return false;
  hcStop();hcEdit.saving=true;hcEditControls();hcEditMessage('');  // 자동 저장은 조용히 진행합니다(실패할 때만 오류 표시)
- const frame=hcFrame,path=hcPath,messages=[];let ok=true,refresh=true;
+ const frame=hcFrame,path=hcPath,messages=[],sent=[];let ok=true,refresh=true;
  try{
   // 수정한 카메라를 요청 한 번으로 저장합니다. 응답에 새 검수 기준값(basis)·승인 상태가 함께 옵니다.
   let many=null;
   if(!hcEdit.legacySave){
-   const entries=cams.map(cam=>hcEdit.cams[cam]);
+   const entries=cams.map(cam=>hcEdit.cams[cam]);sent.push(...entries.map(e=>[e.cam,e.obj,e.frame,hcEditPng(e)]));
    try{many=await hcPost({op:'save_many',masks:entries.map(e=>({cam:e.cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,mask_png:hcEditPng(e)}))})}
-   catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacySave=true}  // 옛 워커: 아래 카메라별 저장으로
+   catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacySave=true;sent.length=0}  // 옛 워커: 아래 카메라별 저장으로
    if(many){entries.forEach(e=>{e.dirty=false});if(hcMeta&&hcPath===path){hcMeta.basis=many.basis;hcMeta.approval=many.approval}}
   }
   if(!many)for(const cam of cams){
@@ -391,7 +392,7 @@ async function hcSaveEdits(){
    const fresh=await hcRequest(hcPath+'/edit?'+new URLSearchParams({cam,obj:e.obj,frame:e.frame}));
    if(fresh.file_sha256!==e.data.file_sha256)throw Error('카메라 '+(cam+1)+' 마스크가 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.');
    const payload={cam,obj:e.obj,frame:e.frame,basis:fresh.basis,file_sha256:e.data.file_sha256,mask_png:hcEditPng(e)};
-   const result=await hcPost(payload);
+   const result=await hcPost(payload);sent.push([cam,e.obj,e.frame,payload.mask_png]);
    e.dirty=false;messages.push('카메라 '+(cam+1)+': '+result.message);
   }
   refresh=!many;
@@ -399,6 +400,7 @@ async function hcSaveEdits(){
  finally{hcEdit.saving=false}
  if(refresh)try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===hcMeta.episode)hcMeta=meta}catch(_){}
  // 저장된 마스크로 서버 이미지를 새로 받습니다. 새 이미지가 뜰 때까지는 수정한 화면을 그대로 보여 줘 깜빡임이 없습니다.
+ if(ok)for(const [cam,obj,f,png] of sent)try{hcEmptySaved(cam,obj,f,await hcPngArea(png))}catch(_){}
  if(ok){hcImageRev++;await hcShowFrame(frame,true,true);if(typeof loadJobs==='function')loadJobs()}
  else hcEditControls();
  hcEnable();return ok;
@@ -539,6 +541,8 @@ async function hcBatchRun(){
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.stop=false;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
  const headers={'Content-Type':'application/json','X-CSRF-Token':token},targets=[],failed=[];let saved=0,notFound=0,changed=0,clickOnly=0,otherTarget=0;
+ const gen=hcLoadGeneration,handled=new Set(),why=new Map();  // why: 적용되지 않은 프레임 → 이유
+ hcEmptyNav.stop=true;  // 찾는 중이던 빈 마스크 목록은 일괄 저장으로 달라지므로 버립니다.
  try{
   // 1) 범위 안에서 마스크가 비어 있거나 없는 프레임 찾기
   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 빈 '+objName+' 마스크 찾는 중…');
@@ -556,20 +560,26 @@ async function hcBatchRun(){
    try{
     const r=await hcRequest(path+'/wand',{method:'POST',headers,body:JSON.stringify({cam,frame:f,points,text,threshold})});
     if(hcBatch.stop)break;hcEdit.wandLoaded=true;
-    if(!r.area){notFound++;continue}
+    if(!r.area){notFound++;why.set(f,'SAM3 미검출');continue}
     // 이름으로 찾지 못해 클릭만으로 분할한 결과는 다른 대상일 수 있으므로 저장하지 않습니다.
-    if(!String(r.method||'').startsWith('text')){clickOnly++;continue}
+    if(!String(r.method||'').startsWith('text')){clickOnly++;why.set(f,'"'+text+'"(으)로 못 찾음');continue}
     const [fresh,other]=await Promise.all([hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f})),hcRequest(path+'/edit?'+new URLSearchParams({cam,obj:1-obj,frame:f}))]);
     // 결과가 다른 대상(손↔물체)의 기존 마스크와 대부분 겹치면 그 대상을 잡은 것이므로 건너뜁니다.
-    if(!other.missing&&await hcOverlapRatio(r.mask_png,other.mask_png,fresh.width,fresh.height)>HC_BATCH_MAX_OVERLAP){otherTarget++;continue}
-    if(!(fresh.missing||await hcPngArea(fresh.mask_png)<minPx)){changed++;continue}  // 그 사이 다른 곳에서 수정됨
+    if(!other.missing&&await hcOverlapRatio(r.mask_png,other.mask_png,fresh.width,fresh.height)>HC_BATCH_MAX_OVERLAP){otherTarget++;why.set(f,otherName+' 마스크와 겹침');continue}
+    if(!(fresh.missing||await hcPngArea(fresh.mask_png)<minPx)){changed++;handled.add(f);continue}  // 그 사이 다른 곳에서 수정됨
     const png=await hcBinaryPng(r.mask_png,fresh.width,fresh.height);
     const res=await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({cam,obj,frame:f,basis:fresh.basis,file_sha256:fresh.file_sha256,mask_png:png})});
-    if(res.changed===false)notFound++;else saved++;
-   }catch(err){failed.push((f+1)+'('+err.message.slice(0,60)+')')}
+    if(res.changed===false){notFound++;why.set(f,'새 결과가 기존과 같음');continue}
+    saved++;handled.add(f);
+    const area=await hcPngArea(png).catch(()=>minPx);hcEmptySaved(cam,obj,f,area);
+    if(area<minPx)why.set(f,'저장했지만 '+area+'px로 기준 미만');
+   }catch(err){why.set(f,'실패: '+err.message.slice(0,60));failed.push((f+1)+'('+err.message.slice(0,60)+')')}
   }
  }catch(err){failed.push(err.message)}
  finally{hcBatch.running=false;hcEdit.saving=false}
+ // 적용되지 않은 프레임(중지로 처리하지 못한 프레임 포함)을 위의 이전 / 다음 빈 마스크 버튼으로 바로 갈 수 있게 목록으로 둡니다.
+ const left=targets.filter(f=>why.has(f)||!handled.has(f));
+ if(left.length)hcEmptyNav.lists[obj]={gen,minPx,batch:true,items:left.map(frame=>({frame,cams:[{cam,note:why.get(frame)||'처리하지 않음(중지)'}]}))};
  // 3) 결과 반영: 승인 상태와 현재 프레임 이미지를 새로 받습니다.
  if(hcMeta&&hcMeta.episode===episode){
   try{const meta=await hcRequest(path);if(meta&&hcMeta&&meta.episode===episode)hcMeta=meta}catch(_){}
@@ -578,16 +588,29 @@ async function hcBatchRun(){
  hcEditControls();
  const summary='일괄 적용 '+(hcBatch.stop?'중지':'완료')+' · 카메라 '+(cam+1)+' '+objName+' · 빈 프레임('+minPx+'px 미만) '+targets.length+'개 중 저장 '+saved+'개'+
   (notFound?' · SAM3 미검출 '+notFound+'개':'')+(clickOnly?' · "'+text+'"(으)로 못 찾아 건너뜀 '+clickOnly+'개':'')+(otherTarget?' · '+otherName+'과 겹쳐 건너뜀 '+otherTarget+'개':'')+(changed?' · 그 사이 수정돼 건너뜀 '+changed+'개':'')+(failed.length?' · 실패: '+failed.join(', '):'')+
-  (targets.length?'':' (범위 안에 빈 마스크 프레임이 없습니다)');
+  (targets.length?'':' (범위 안에 빈 마스크 프레임이 없습니다)')+
+  (left.length?' · 적용되지 않은 '+left.length+'개 프레임은 위의 이전 / 다음 빈 마스크 버튼으로 바로 이동할 수 있습니다.':'');
  hcWandMessage(summary,failed.length>0);hcBatch.stop=false;
 }
 
-// ---- 빈 마스크 프레임으로 이동 ----
-// 현재 대상(손/물체) 마스크가 4개 카메라 중 하나라도 비어 있는(파일 없음 또는 '빈 마스크 기준' px 미만) 프레임을
-// 현재 프레임 다음(또는 이전)부터 찾아 그 프레임으로 이동합니다. 조회한 픽셀 수는 저장 전까지 기억해 다시 찾을 때 빠릅니다.
+// ---- 빈 마스크 찾기 · 이동 ----
+// '빈 마스크 찾기'가 현재 대상(손/물체)의 전체 프레임을 한 번 조회해, 4개 카메라 중 하나라도 비어 있는(파일 없음 또는
+// '빈 마스크 기준' px 미만) 프레임 목록을 만듭니다. 이전/다음 버튼은 조회 없이 그 목록 안에서만 이동합니다.
+// 빈 마스크 일괄 적용이 끝나면 적용되지 않은 프레임이 이 목록이 되어(batch) 같은 버튼으로 바로 갈 수 있습니다.
+// 목록: {gen, minPx, batch, items:[{frame, cams:[{cam, note}]}]} — 저장해서 채운 카메라는 목록에서 빠집니다.
+function hcEmptyObjName(obj){return obj===0?'물체':'손'}
+// 지금 화면(에피소드·대상·빈 마스크 기준)에 맞는 목록. 없으면 null(다시 찾아야 함).
+function hcEmptyList(){
+ const list=hcEmptyNav.lists[$('hcEditObj').value];
+ return list&&list.gen===hcLoadGeneration&&list.minPx===hcBatchMinPx()?list:null;
+}
 function hcEmptyNavControls(){
- const off=hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask';
- $('hcEmptyPrev').disabled=off;$('hcEmptyNext').disabled=off;$('hcEmptyStop').hidden=!hcEmptyNav.running;
+ const off=hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask',list=off?null:hcEmptyList(),items=list?.items||[];
+ $('hcEmptyFind').disabled=off;$('hcEmptyFind').textContent=hcEmptyNav.running?'찾는 중…':list?'빈 마스크 다시 찾기':'빈 마스크 찾기';
+ $('hcEmptyPrev').disabled=$('hcEmptyNext').disabled=!items.length;$('hcEmptyStop').hidden=!hcEmptyNav.running;
+ const at=items.findIndex(x=>x.frame===hcFrame),label=list?.batch?'일괄 미적용 ':'빈 마스크 ';
+ $('hcEmptyCount').textContent=!list?'':label+(at>=0?(at+1)+' / ':'')+items.length+'개';
+ $('hcEmptyCount').classList.toggle('hcEmptyBatch',Boolean(list?.batch&&items.length));
 }
 // 프레임 구간의 마스크 픽셀 수(-1 = 파일 없음)를 서버에서 한 번에 받습니다: {카메라: [픽셀 수, ...]}. 옛 워커면 null.
 async function hcAreas(obj,from,to,cams){
@@ -595,48 +618,73 @@ async function hcAreas(obj,from,to,cams){
  try{return (await hcPost({op:'areas',obj,from,to,cams})).areas}
  catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacyAreas=true;return null}
 }
-// 저장할 때마다 hcImageRev가 올라가므로 키에 넣어 저장 후에는 새로 조회합니다.
-function hcAreaKey(cam,obj,frame){return [hcPath,hcImageRev,obj,cam,frame].join('|')}
-// frame부터 step 방향으로 200프레임의 픽셀 수를 요청 한 번으로 받아 기억합니다.
-async function hcAreaPrefetch(obj,frame,step,n){
- if(hcEmptyNav.cache.has(hcAreaKey(0,obj,frame)))return;
- const a=step>0?frame:Math.max(0,frame-199),b=step>0?Math.min(n-1,frame+199):frame,keys=[0,1,2,3].map(cam=>i=>hcAreaKey(cam,obj,a+i));
- const areas=await hcAreas(obj,a,b,[0,1,2,3]);if(!areas)return;
- if(hcEmptyNav.cache.size>40000)hcEmptyNav.cache.clear();
- for(let cam=0;cam<4;cam++)(areas[cam]||[]).forEach((v,i)=>hcEmptyNav.cache.set(keys[cam](i),v));
+// 저장한 마스크가 기준 이상으로 채워졌으면 목록에서 뺍니다. 찾는 중에 저장한 것은 찾기가 끝난 뒤 반영합니다.
+function hcEmptySaved(cam,obj,frame,area){
+ if(hcEmptyNav.running)hcEmptyNav.saves.push([cam,obj,frame,area]);
+ const list=hcEmptyNav.lists[obj],item=list&&list.gen===hcLoadGeneration?list.items.find(x=>x.frame===frame):null;
+ if(!item||area<list.minPx)return;
+ item.cams=item.cams.filter(x=>x.cam!==cam);
+ if(!item.cams.length)list.items=list.items.filter(x=>x!==item);
 }
-async function hcMaskArea(cam,obj,frame){
- const key=hcAreaKey(cam,obj,frame);
- if(hcEmptyNav.cache.has(key))return hcEmptyNav.cache.get(key);
- const d=await hcRequest(hcPath+'/edit?'+new URLSearchParams({cam,obj,frame}));
- const area=d.missing?-1:await hcPngArea(d.mask_png);
- if(hcEmptyNav.cache.size>40000)hcEmptyNav.cache.clear();
- hcEmptyNav.cache.set(key,area);return area;
+function hcEmptyLabel(item,list,obj){
+ const cams=item.cams.map(x=>'카메라 '+(x.cam+1)+'('+x.note+')').join(', ');
+ return '프레임 '+(item.frame+1)+' · '+hcEmptyObjName(obj)+(list.batch?' 일괄 적용되지 않음: ':' 마스크가 비어 있는 카메라: ')+cams;
+}
+async function hcEmptyFind(){
+ if(hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask')return;
+ if(!await hcEditResolve('빈 마스크 찾기'))return;
+ if(hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask')return;
+ const obj=Number($('hcEditObj').value),objName=hcEmptyObjName(obj),minPx=hcBatchMinPx(),gen=hcLoadGeneration,path=hcPath,n=hcMeta.frames,items=[];
+ const gone=()=>!hcMeta||hcLoadGeneration!==gen;
+ hcEmptyNav.running=true;hcEmptyNav.stop=false;hcEmptyNav.saves=[];hcStop();hcEmptyNavControls();
+ try{
+  for(let a=0;a<n;){
+   if(hcEmptyNav.stop||gone())break;
+   hcStatus(objName+' 빈 마스크 찾는 중… 프레임 '+(a+1)+' / '+n);
+   const b=hcEdit.legacyAreas?a:Math.min(n-1,a+199);
+   const areas=await hcAreas(obj,a,b,[0,1,2,3]),last=areas?b:a;
+   if(gone())break;
+   for(let f=a;f<=last;f++){
+    const cams=[];
+    for(let cam=0;cam<4;cam++){
+     let px=areas?.[cam]?.[f-a];
+     if(!areas){const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f}));px=d.missing?-1:await hcPngArea(d.mask_png)}
+     if(px<minPx)cams.push({cam,note:px<0?'파일 없음':px+'px'});
+    }
+    if(cams.length)items.push({frame:f,cams});
+   }
+   a=last+1;
+  }
+ }catch(err){if(!gone())hcStatus('빈 마스크를 찾지 못했습니다: '+err.message,true);hcEmptyNav.stop=null}
+ finally{hcEmptyNav.running=false;hcEmptyNavControls()}
+ if(gone()||hcEmptyNav.stop===null)return;
+ if(hcEmptyNav.stop){hcStatus('빈 마스크 찾기를 중지했습니다.');return}
+ const list=hcEmptyNav.lists[obj]={gen,minPx,batch:false,items};
+ hcEmptyNav.saves.forEach(x=>hcEmptySaved(...x));
+ hcEmptyNavControls();
+ const here=list.items.find(x=>x.frame===hcFrame);
+ hcStatus(list.items.length?objName+' 빈 마스크(기준 '+minPx+'px 미만) 프레임 '+list.items.length+'개를 찾았습니다. 이전 / 다음 버튼으로 이동하세요.'+(here?' 지금 '+hcEmptyLabel(here,list,obj):''):objName+' 빈 마스크(기준 '+minPx+'px 미만)가 없습니다.');
 }
 async function hcGoEmpty(step){
- if(hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask')return;
+ if(hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask'||hcFrameLoading||!hcEmptyList())return;
+ hcStop();
  if(hcEditDirty()&&!await hcEditResolve('이동'))return;
- const obj=Number($('hcEditObj').value),objName=obj===0?'물체':'손',minPx=hcBatchMinPx(),episode=hcMeta.episode,start=hcFrame,n=hcMeta.frames;
- hcEmptyNav.running=true;hcEmptyNav.stop=false;hcStop();hcEmptyNavControls();
- let found=null,checked=0;
- try{
-  for(let f=start+step;f>=0&&f<n&&!hcEmptyNav.stop;f+=step){
-   if(!hcMeta||hcMeta.episode!==episode)return;
-   hcStatus(objName+' 빈 마스크 찾는 중… 프레임 '+(f+1)+' / '+n+(step>0?' (다음 방향)':' (이전 방향)'));
-   const empty=[];await hcAreaPrefetch(obj,f,step,n);
-   for(let cam=0;cam<4;cam++){const a=await hcMaskArea(cam,obj,f);if(a<minPx)empty.push({cam,a})}
-   checked++;
-   if(empty.length){found={frame:f,empty};break}
-  }
- }catch(err){hcStatus('빈 마스크를 찾지 못했습니다: '+err.message,true);return}
- finally{hcEmptyNav.running=false;hcEmptyNavControls()}
- if(hcEmptyNav.stop){hcStatus('빈 마스크 찾기를 중지했습니다.');return}
- if(!found){hcStatus('프레임 '+(start+1)+' '+(step>0?'다음':'이전')+'에는 '+objName+' 빈 마스크(기준 '+minPx+'px 미만)가 없습니다.');return}
- await hcShowFrame(found.frame);
- if(hcFrame===found.frame)hcStatus('프레임 '+(found.frame+1)+' · '+objName+' 마스크가 비어 있는 카메라: '+found.empty.map(x=>'카메라 '+(x.cam+1)+(x.a<0?'(파일 없음)':'('+x.a+'px)')).join(', '));
+ const list=hcEmptyList(),obj=Number($('hcEditObj').value);if(!list)return;
+ hcEmptyNavControls();
+ const ahead=list.items.filter(x=>step>0?x.frame>hcFrame:x.frame<hcFrame),item=step>0?ahead[0]:ahead[ahead.length-1];
+ if(!item){
+  const here=list.items.find(x=>x.frame===hcFrame),what=list.batch?'일괄 적용되지 않은 프레임이':'빈 마스크가';
+  hcStatus(list.items.length?(step>0?'다음':'이전')+' 방향에는 '+what+' 더 없습니다.'+(here?' 지금 '+hcEmptyLabel(here,list,obj):''):'더 남은 '+what+' 없습니다.');return;
+ }
+ await hcShowFrame(item.frame);
+ if(hcFrame!==item.frame)return;
+ // 한 카메라만 크게 보고 있는데 그 카메라가 비어 있지 않으면 비어 있는 카메라로 바꿉니다.
+ if(hcEdit.solo!==null&&!item.cams.some(x=>x.cam===hcEdit.solo))hcToggleSolo(item.cams[0].cam);
+ hcStatus(hcEmptyLabel(item,list,obj));
 }
-$('hcEmptyPrev').onclick=()=>hcGoEmpty(-1);$('hcEmptyNext').onclick=()=>hcGoEmpty(1);
+$('hcEmptyFind').onclick=hcEmptyFind;$('hcEmptyPrev').onclick=()=>hcGoEmpty(-1);$('hcEmptyNext').onclick=()=>hcGoEmpty(1);
 $('hcEmptyStop').onclick=()=>{hcEmptyNav.stop=true};
+$('hcBatchMinPx').oninput=hcEmptyNavControls;
 
 // ---- 승인 거부(누락·빈 마스크) 위치로 이동 ----
 // 서버 메시지 끝의 [빈마스크:카메라,대상,프레임;...](0부터)를 읽습니다.
@@ -692,7 +740,7 @@ async function hcTrackRun(forward){
  if(!await hcAsk(label,'카메라 '+(body.cam+1)+' · '+objName+' 마스크 '+label+'\n(마스크 수정 대상: '+objName+' — 다른 대상의 마스크는 바뀌지 않습니다)\n\n프레임 '+(body.frame+1)+'의 마법봉 결과(노란 영역)를 시작점으로 SAM3가 '+(forward?'다음 프레임들을':'앞뒤 프레임을')+' 따라가며, 프레임 '+(from+1)+'~'+(to+1)+'('+(to-from+1)+'개)의 '+objName+' 마스크를 모두 새 결과로 바꿉니다.'+(forward&&from>0?' 프레임 1~'+from+'은 바꾸지 않습니다.':'')+'\n\n· 기존 마스크가 있어도 교체합니다. 추적에서 '+objName+'이 안 보인 프레임은 빈 마스크가 됩니다.\n· 이전 마스크는 수정 이력에 보관됩니다.\n· 프레임 수에 따라 수십 초~몇 분 걸립니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
  if(!await hcEditResolve(label))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
- hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.track=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
+ hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.track=true;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
  const headers={'Content-Type':'application/json','X-CSRF-Token':token};let job=null,summary='',error=false;
  try{
   hcWandMessage(label+' · 시작하는 중…'+(hcEdit.wandLoaded?'':' 처음 한 번은 모델을 불러오느라 10~20초 걸립니다.'));
@@ -709,7 +757,7 @@ async function hcTrackRun(forward){
    summary=label+' 완료 · 카메라 '+(body.cam+1)+' '+objName+' · 프레임 '+(from+1)+'~'+(to+1)+' 중 교체 '+(r.changed||0)+'개'+(r.unchanged?' · 같아서 그대로 '+r.unchanged+'개':'')+((t.empty||[]).length?' · '+objName+'이 안 보여 빈 마스크 '+t.empty.length+'개':'')+' · 결과를 넘겨 보며 확인하세요.';
   }else{summary=label+' 실패: '+(job.error||job.state);error=true}
  }catch(err){summary=label+' 실패: '+err.message;error=true}
- finally{hcBatch.running=false;hcBatch.track=false;hcEdit.saving=false;hcEdit.wandLoaded=true}
+ finally{delete hcEmptyNav.lists[obj];hcBatch.running=false;hcBatch.track=false;hcEdit.saving=false;hcEdit.wandLoaded=true}
  if(hcMeta&&hcMeta.episode===episode){
   try{const meta=await hcRequest(path);if(meta&&hcMeta&&meta.episode===episode)hcMeta=meta}catch(_){}
   hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();
