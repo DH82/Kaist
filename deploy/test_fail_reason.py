@@ -81,6 +81,134 @@ class ReasonTests(unittest.TestCase):
         self.assertEqual(fr.explain('x', '', EP)['advice'], 'check')
 
 
+# ---- 3D 복원 준비 → 3D 복원 → MANO → 검사 → 저장에서 날 수 있는 상황(코드의 오류 문구 + 실제 로그) ----
+# 경로: D 세부 로그 · S 단계 중간 검사(단계 기록에 실제 오류 + '중단: Command …') · M 단계 스크립트의 '중단:' · R 상위 실행기(Traceback만)
+CPE = ("Traceback (most recent call last):\n  File \"/w/runner.py\", line 1, in <module>\n    raise CalledProcessError(retcode, process.args,\n"
+       "subprocess.CalledProcessError: Command '['/usr/bin/python3', 'x']' returned non-zero exit status 1.\n")
+TB = 'Traceback (most recent call last):\n  File "a.py", line 1, in <module>\n    f()\n'
+H = 'hands/'
+CASES = [
+    ('gpu_memory', 'retry', 'D', '11_shape_prior', 'torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 448.00 MiB'),
+    ('gpu_memory', 'retry', 'D', '16_align', 'RuntimeError: CUDA error: out of memory'),
+    ('gpu_memory', 'retry', 'D', '11_shape_prior', 'RuntimeError: Cuda error: 2[cudaMalloc(&m_gpuPtr, bytes);]'),
+    ('gpu_memory', 'retry', 'D', '11_shape_prior', 'RuntimeError: TensorStorage /tmp/x/tensor.h:172\ncuda failed with error 2 out of memory. use CUDA_LAUNCH_BLOCKING=1'),
+    ('gpu_error', 'retry', 'D', '11_shape_prior', 'RuntimeError: cusolver error: CUSOLVER_STATUS_INTERNAL_ERROR, when calling `cusolverDnCreate(handle)`'),
+    ('gpu_missing', 'check', 'S', '', 'ValueError: CUDA GPU unavailable'),
+    ('network', 'retry', 'D', '11_shape_prior', 'urllib.error.HTTPError: HTTP Error 504: Gateway Time-out'),
+    ('model', 'check', 'D', '11_shape_prior', 'huggingface_hub.errors.LocalEntryNotFoundError: cannot find the requested files'),
+    ('mask', 'check', 'D', '10_make_shape_rgba', 'RuntimeError: no non-empty object mask in /x'),
+    ('mask', 'check', 'D', '10_make_shape_rgba', 'RuntimeError: frame 0 has no usable object mask in /x'),
+    ('shape', 'check', 'D', '11_shape_prior', 'AssertionError'),
+    ('shape', 'check', 'S', '', 'ValueError: Invalid mesh'),
+    ('depth', 'check', 'S', '', 'ValueError: Nonfinite depth points'),
+    ('points', 'check', 'S', '', 'ValueError: No visible 3D points: object'),
+    ('points', 'check', 'D', '14_data_process_track', 'AssertionError'),
+    ('file_broken', 'check', 'D', '13_data_process_mask', 'zipfile.BadZipFile: File is not a zip file'),
+    ('file_broken', 'check', 'D', '17_data_process_sample', 'EOFError: Ran out of input'),
+    ('align_mesh', 'delete', 'D', '16_align', 'RuntimeError: [Open3D Error] Failed to build solver (factorize)'),
+    ('align_points', 'delete', 'D', '16_align', 'cv2.error: npoints >= 4 solvePnP'),
+    ('align_other', 'check', 'D', '16_align', 'ValueError: zero-size array to reduction operation'),
+    ('crash', 'retry', 'D', '16_align', ''),
+    ('contract', 'check', 'M', '', '3D 입력/승인/코드 변경: --new-attempt로 기존 결과를 보관하고 실행하세요.'),
+    ('file_missing', 'check', 'M', '', '3D 입력 누락: depth'),
+    ('env', 'check', 'M', '', 'xvfb-run 필요'),
+    ('busy', 'retry', 'M', '', '추론 또는 다른 작업이 실행 중입니다. 완료 후 검수하세요.'),
+    ('disk', 'check', 'D', '12_data_process_pcd', 'OSError: [Errno 28] No space left on device'),
+    ('ram', 'retry', 'D', '13_data_process_mask', 'numpy._core._exceptions._ArrayMemoryError: Unable to allocate 2 GiB'),
+    ('crash', 'retry', 'D', '13_data_process_mask', ''),
+    ('crash', 'retry', 'D', '16_align', 'NATIVE Segmentation fault (core dumped)'),
+    ('contract', 'check', 'M', '', '추적 입력/코드/모델 계약이 변경되었습니다. 07_track.py --new-attempt로'),
+    ('contract', 'check', 'M', '', '자동 QC가 오래되었거나 변경됨: 07_track.py를 다시 실행하세요.'),
+    ('contract', 'check', 'M', '', '기존 3D 결과는 다른 승인본입니다. 기존 작업을 보관한 뒤 새로 준비하세요.'),
+    ('review', 'check', 'M', '', '추적 검수 승인이 필요합니다. 09_review_tracking.py를 실행하세요.'),
+    ('contract', 'check', 'M', '', '승인 이후 추적/입력이 변경되었습니다. 다시 검수·승인하세요.'),
+    ('review', 'check', 'M', '', '자동 QC 구조 오류: qc/report.json 확인 후 재추적하세요.'),
+    ('file_missing', 'check', 'M', '', 'Reference target missing: /x'),
+    ('contract', 'check', 'R', '', 'RuntimeError: Code/config changed during run; restore it or start a new run'),
+    ('file_missing', 'check', 'R', '', 'FileNotFoundError: /w/config/gpu.json'),
+    ('hand_frames', 'delete', 'D', '19_mano', 'RuntimeError: Too few geometrically consistent calibration frames'),
+    ('hand_fit', 'check', 'D', '19_mano', 'RuntimeError: Shared shape exceeds 10% bone-length change guard'),
+    ('hand_fit', 'check', 'D', '19_mano', 'RuntimeError: Non-finite shared shape'),
+    ('hand_fit', 'check', 'D', '19_mano', 'ValueError: Initial MANO hand is behind a participating camera'),
+    ('mask', 'check', 'D', '19_mano', 'ValueError: Missing/unreadable SAM3 hand mask: /x'),
+    ('hand_fit', 'check', 'D', '19_mano', 'ValueError: Non-finite HaMBA camera initialization targets'),
+    ('contract', 'check', 'D', '19_mano', 'RuntimeError: Checkpoint arguments differ; use a separate log directory.'),
+    ('profile', 'check', 'D', '19_mano', 'RuntimeError: Shape profile changed: /x sha256 a != expected b'),
+    ('profile', 'check', 'R', '', 'FileNotFoundError: 지정한 손 형상 프로필이 없습니다: /x'),
+    ('crash', 'retry', 'D', '18_hamba', ''),
+    ('hand_detect', 'check', 'S', '', 'ValueError: No frame-0 prediction for selected hand right. Confirm hand side / capture; fitting stopped.'),
+    ('hand_detect', 'check', 'S', '', 'ValueError: Incomplete HaMBA camera 1 frame 5'),
+    ('hand_fit', 'check', 'S', '', 'ValueError: Invalid MANO vertices'),
+    ('preview', 'retry', 'S', '', 'ValueError: Preview video encode failed'),
+    ('model', 'check', 'S', '', 'ValueError: Model missing: /x'),
+    ('mask', 'check', 'M', '', 'SAM3 hand mask folder missing: /x'),
+    ('order', 'check', 'M', '', '3D 복원이 완료되지 않았습니다.'),
+    ('file_broken', 'check', 'M', '', "<method 'resize' of 'ImagingCore' objects> returned NULL without setting an exception"),
+    ('hand_fit', 'check', 'D', '19_mano', 'numpy.linalg.LinAlgError: Singular matrix'),
+    ('contract', 'check', 'R', '', 'ValueError: 손 복원 결과 변경: 19'),
+    ('nas', 'retry', 'R', '', 'RuntimeError: NAS is not mounted: /mnt/kaist-data'),
+    ('permission', 'check', 'R', '', "PermissionError: [Errno 13] Permission denied: '/mnt/kaist-data/results/pc1/x'"),
+    ('nas', 'retry', 'R', '', "OSError: [Errno 5] Input/output error: '/mnt/kaist-data/x'"),
+    ('nas', 'retry', 'R', '', 'OSError: [Errno 116] Stale file handle'),
+    ('nas_exists', 'check', 'R', '', 'RuntimeError: Existing NAS result differs; choose a new run'),
+    ('nas_source', 'retry', 'R', '', 'RuntimeError: Source changed during upload: hands/hand_v1/hand_reg.pkl'),
+    ('file_missing', 'check', 'R', '', 'FileNotFoundError: /x/hands/hand_v1/hand_reg.pkl'),
+]
+
+
+class SituationTests(unittest.TestCase):
+    def job(self, work, route, step, msg):
+        head = f'WORKER stage=x episode={EP}\n'
+        if route == 'M':
+            return head + f'중단: {msg}\n' + CPE
+        if route == 'S':
+            return head + TB + msg + "\n중단: Command '['/py', 'worker.py', 'validate']' returned non-zero exit status 1.\n" + CPE
+        if route == 'R':
+            return head + TB + msg + '\n'
+        log = work / f"06_reconstruction/{EP}/{H if step[:2] in ('18', '19') else ''}logs/{step}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        body = msg[7:] + '\n' if msg.startswith('NATIVE ') else TB + msg + '\n' if msg else ''
+        log.write_text(f"\n=== {step.replace('_', ' · ', 1)} ===\nstart\n" + body)
+        return head + f"중단: {step.replace('_', ' · ', 1)} 실패 · {log}\n" + CPE
+
+    def test_every_situation(self):
+        for kind, advice, route, step, msg in CASES:
+            with self.subTest(msg=msg or step, route=route), tempfile.TemporaryDirectory() as tmp:
+                r = fr.explain(self.job(Path(tmp), route, step, msg), Path(tmp), EP)
+                self.assertEqual((r['kind'], r['advice']), (kind, advice), r)
+                first = msg.replace('NATIVE ', '').split('\n')[0]
+                self.assertIn(first, '\n'.join(r['log']))                      # 실제 오류가 로그에 보임
+                self.assertNotIn("Command '[", r['detail'])                     # 무의미한 문구를 이유로 쓰지 않음
+                if advice == 'check':
+                    self.assertIn(first[:60], r['detail'])                      # 사람이 확인할 것은 원문도 함께
+
+    def test_unknown_error_shows_original_text(self):
+        for route in 'DSR':
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp:
+                r = fr.explain(self.job(Path(tmp), route, '12_data_process_pcd', 'KeyError: 3'), Path(tmp), EP)
+                self.assertEqual((r['kind'], r['advice']), ('unknown', 'check')); self.assertIn('KeyError: 3', r['detail'])
+        with tempfile.TemporaryDirectory() as tmp:   # 이름이 Error로 끝나지 않는 예외, 여러 줄 메시지
+            r = fr.explain(self.job(Path(tmp), 'D', '12_data_process_pcd', 'foo.bar.Oops: first\nsecond line'), Path(tmp), EP)
+            self.assertEqual(r['kind'], 'unknown'); self.assertIn('foo.bar.Oops: first', r['detail'])
+
+    def test_hidden_cause_behind_model_error(self):
+        """TRELLIS는 앞선 오류를 삼키고 Hugging Face 오류로 끝납니다. 앞선 GPU 메모리 부족을 이유로 씁니다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            msg = 'torch.OutOfMemoryError: CUDA out of memory.\n\nDuring handling of the above exception, another exception occurred:\n\n' + TB + 'huggingface_hub.errors.LocalEntryNotFoundError: cannot find'
+            r = fr.explain(self.job(Path(tmp), 'D', '11_shape_prior', msg), Path(tmp), EP)
+            self.assertEqual(r['kind'], 'gpu_memory')
+
+    def test_shutdown_noise_does_not_hide_reason(self):
+        noise = '\nException ignored in: <function X.__del__ at 0x1>\n' + TB + "AttributeError: 'NoneType' object has no attribute 'free'"
+        with tempfile.TemporaryDirectory() as tmp:
+            r = fr.explain(self.job(Path(tmp), 'D', '16_align', 'RuntimeError: [Open3D Error] Failed to build solver (factorize)' + noise), Path(tmp), EP)
+            self.assertEqual(r['kind'], 'align_mesh')
+
+    def test_killed_check_process(self):
+        job = f"WORKER stage=x episode={EP}\n중단: Command '['/py', 'worker.py']' died with <Signals.SIGSEGV: 11>.\n" + CPE
+        self.assertEqual(fr.explain(job, '', EP)['kind'], 'crash')
+
+
 class ListTests(unittest.TestCase):
     def setUp(self):
         try:
