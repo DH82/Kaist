@@ -346,12 +346,16 @@ def main():
         c2ws.append(w2c_to_c2w(R, T) if conv == "w2c" else make_RT(R, T))
 
     # temporal sync
-    synced, grid_times = sync_frames(cam_ts, args.fps, args.sync_tol_ms / 1000.0)
+    # The recorded mapping is the one that is exported (same picks as sync_frames for the old CSV).
+    mapping = source_mapping(src, cams, args.sync_tol_ms / 1000.0, args.fps)
+    if mapping.get("sync_gate", {}).get("status") == "FAIL":
+        raise SystemExit(f"[sync] ABORT: 4-camera spread over the limit: {mapping['sync_gate']}")
+    synced = [tuple(ids) for ids in mapping["raw_indices"]]
+    grid_times = [row["reference_time_s"] for row in mapping["frames"]]
     N = len(synced)
     if not N:raise ValueError("No synchronized frames inside tolerance")
     print(f"[sync] {N} aligned frames over {grid_times[-1]-grid_times[0]:.2f}s (target {args.fps:g}fps, timestamps: {ts_basis})")
 
-    mapping = source_mapping(src, cams, args.sync_tol_ms / 1000.0, args.fps)
     with open(os.path.join(case_dir, 'source_frames.json'), 'w') as f:
         json.dump(mapping, f, indent=2)
 

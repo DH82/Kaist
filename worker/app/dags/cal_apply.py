@@ -62,10 +62,11 @@ def build(pp, src, extr, settings):
     import io, pickle
     import numpy as np
     cams = pp.discover_cameras(src); Ks = [pp.load_intrinsic(src, c)[0] for c in cams]
-    ts = pp.load_timestamps(src, cams)[0]; depths = [pp.depth_frames(src, c) for c in cams]
+    depths = [pp.depth_frames(src, c) for c in cams]
     to = pp.make_RT if settings['convention'] == 'c2w' else pp.w2c_to_c2w
     c2ws = [to(*extr[c]) for c in cams]
-    synced, _ = pp.sync_frames(ts, float(settings['fps']), float(settings['sync_tol_ms']) / 1000.0); o = len(synced) // 2
+    # Same picks as preprocess_rgbd for both CSV formats (the new CSV ignores sync_tol_ms and uses its own 15ms limit).
+    synced = pp.source_mapping(src, cams, float(settings['sync_tol_ms']) / 1000.0, float(settings['fps']))['raw_indices']; o = len(synced) // 2
     scene = np.concatenate([pp.lift_to_world(np.load(depths[i][synced[o][i]]), Ks[i], c2ws[i], zmin=0.1, zmax=3.0) for i in range(len(cams))], 0)
     M, c2ws, _ = pp.reorient_world_frame(c2ws, scene)
     b, m = io.BytesIO(), io.BytesIO(); pickle.dump([c for c in c2ws], b); np.save(m, M)

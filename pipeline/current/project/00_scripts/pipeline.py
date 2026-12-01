@@ -97,11 +97,15 @@ def run_qc(p,ep,new=False,open_setup=True,fps=None):
   mapping=source_mapping(source,[f'cam_{c}' for c in range(1,5)],fps=fps)
   save(out/'source_frames_pretrim.json',mapping)
   res['timeline']={'policy':mapping['policy'],'reference_camera':mapping['reference_camera'],'frames':len(mapping['frames']),'mapping':'source_frames_pretrim.json','sync_tol_ms':mapping['sync_tol_ms'],'exposure_semantics':mapping['exposure_semantics']}
+  gate_sync=mapping.get('sync_gate')
+  if gate_sync:
+   res['timeline']['sync_gate']=gate_sync
+   if gate_sync['status']=='FAIL':res.update(ok=False,overall='FAIL',mapping_error='4-camera spread over the limit: '+str(gate_sync))
   res['sync_gate_semantics']='Legacy sampled host-offset diagnostic; thresholds unchanged. See shared preprocessing mapping for exported frame identities. PASS does not certify simultaneous exposure.'
  except (ValueError,RuntimeError,OSError) as ex:res.update(ok=False,overall='ERROR',mapping_error=str(ex))
  save(out/'qc.json',res);save(out/'provenance.json',{'episode':ep,'mode':'raw','root_relative':'../..','case_relative':f'01_raw/{ep}','project_relative':'../..','qc_sha256':sha(out/'qc.json'),'input_fingerprint':rec})
  (out/'report.html').write_text(qc_page(ep,source,out,res));overview(p);print('QC:',res['overall'],out/'report.html')
- if res['overall'] not in ('PASS','WARN'):raise ValueError('QC failed. Preprocessing not started.')
+ if res['overall'] not in ('PASS','WARN'):raise ValueError('QC failed. Preprocessing not started.'+(' '+res['mapping_error'] if res.get('mapping_error') else ''))
  prepare(p,ep,new,fps)
  if not open_setup:return
  command=['/usr/bin/python3',str(HERE/'sam_local_setup.py'),str(p/'03_prepared'/ep),'--confirm-only']

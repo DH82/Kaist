@@ -8,6 +8,15 @@ DEFAULT_TOL_S = .025
 # every row within this distance of host_time_s. Device-internal clocks (counting from 0) fail it -> host_time_s.
 HW_MAX_HOST_OFFSET_S = 2.0
 
+# New capture CSV: frame_idx,hw_timestamp_ms,host_time_s,frame_number,is_copy. hw_timestamp_ms is the camera
+# clock in PC time, frame_number the camera's own counter, is_copy=1 a row filled with another frame.
+COUNTER_POLICY = 'frame_counter_overlap_max_count_reference_nearest_v3'
+COUNTER_COLUMNS = ('frame_number', 'is_copy')
+SPREAD_LIMIT_S = .015       # largest (latest - earliest) time inside one 4-camera set
+CLOCK_STEP_TOL_S = .002     # frame-to-frame time vs frame_number * period
+CLOCK_LINE_TOL_S = .003     # distance from the straight time line of one camera
+CAPTURE_PERIODS_S = (1/30, 1/15)
+
 def read_rows(src, cam):
     with (Path(src)/f'{cam}_timestamps.csv').open() as f:
         rows=list(csv.DictReader(f))
@@ -108,8 +117,74 @@ def sync_frames(cam_ts, fps, tol_s):
     return synced[::step], frame_times[::step]
 
 
+def is_counter_csv(rows):
+    """True for the new capture CSV. Cameras must not mix formats."""
+    flags=[all(k in next(iter(rs.values())) for k in COUNTER_COLUMNS) for rs in rows]
+    if any(flags) and not all(flags):raise ValueError('Mixed timestamp CSV formats across cameras')
+    return bool(rows) and all(flags)
+
+def counter_frames(rs,cam):
+    """(real frames [(time s, frame_idx, frame_number)], copy count, period s). Raises on an untrustworthy clock."""
+    real,copies=[],0
+    for n,i in enumerate(sorted(rs)):
+        r=rs[i]
+        if i!=n:raise ValueError(f'{cam}: frame_idx must be 0..N-1 (video frame order)')
+        try:t,num,copy,host=float(r['hw_timestamp_ms'])/1000.0,int(r['frame_number']),int(r['is_copy']),float(r['host_time_s'])
+        except (TypeError,ValueError):raise ValueError(f'{cam}: bad timestamp row {i}') from None
+        if copy not in (0,1) or not math.isfinite(t) or abs(t-host)>HW_MAX_HOST_OFFSET_S:raise ValueError(f'{cam}: bad timestamp row {i}')
+        if copy:copies+=1
+        else:real.append((t,i,num))
+    if len(real)<2:raise ValueError(f'{cam}: no real frames')
+    steps=[(b[0]-a[0],b[2]-a[2]) for a,b in zip(real,real[1:])]
+    if any(dn<=0 for _,dn in steps):raise ValueError(f'{cam}: frame_number is not increasing (camera counter reset?)')
+    per=sorted(dt/dn for dt,dn in steps)[len(steps)//2]
+    period=min(CAPTURE_PERIODS_S,key=lambda p:abs(p-per))
+    worst=max(steps,key=lambda x:abs(x[0]-x[1]*period))
+    if abs(worst[0]-worst[1]*period)>CLOCK_STEP_TOL_S:
+        raise ValueError(f'{cam}: camera clock is not uniform ({worst[0]*1000:.1f}ms for {worst[1]} frame(s), expected {worst[1]*period*1000:.1f}ms)')
+    off=sorted(t-n*period for t,_,n in real);mid=off[len(off)//2]
+    if max(off[-1]-mid,mid-off[0])>CLOCK_LINE_TOL_S:raise ValueError(f'{cam}: camera clock drifts {1000*(off[-1]-off[0]):.1f}ms inside the take')
+    return real,copies,period
+
+def counter_mapping(rows,cams,fps):
+    """New CSV: nearest real frames around the reference camera, checked against SPREAD_LIMIT_S.
+
+    over = every camera has its frame but the set is wider than the limit -> the take fails.
+    missing = a camera really lost that frame -> the set is left out and recorded as a gap."""
+    data=[counter_frames(rs,c) for rs,c in zip(rows,cams)]
+    period=data[0][2]
+    if any(abs(d[2]-period)>1e-9 for d in data):raise ValueError('Cameras were captured at different frame rates')
+    items=[d[0] for d in data]
+    lo=max(x[0][0] for x in items);hi=min(x[-1][0] for x in items)
+    if hi<=lo:raise ValueError('No overlapping time window across cameras.')
+    inside=[sum(lo-1e-9<=t<=hi+1e-9 for t,_,_ in x) for x in items]
+    ref=max(range(len(items)),key=lambda k:inside[k])
+    kept,over,missing=[],[],0
+    for t,i,num in items[ref]:
+        if not lo-1e-9<=t<=hi+1e-9:continue
+        pick=[min(x,key=lambda f:abs(f[0]-t)) for x in items]
+        if max(abs(f[0]-t) for f in pick)>period/2+1e-9:missing+=1;continue
+        times=[f[0] for f in pick];spread=max(times)-min(times)
+        if spread>SPREAD_LIMIT_S+1e-9:over.append(spread);continue
+        kept.append((num,t,pick,spread))
+    step=max(1,round(1.0/(period*fps))) if fps and fps>0 else 1
+    # Step on the camera counter, not on list position, so a lost frame does not shift the rest.
+    phase=max(range(step),key=lambda p:sum(k[0]%step==p for k in kept)) if kept else 0
+    chosen=[k for k in kept if k[0]%step==phase]
+    frames,gaps=[],[]
+    for f,(num,t,pick,spread) in enumerate(chosen):
+        views=[{'camera':c,'raw_camera':cams[c],'raw_idx':i,'host_time_s':float(rows[c][i]['host_time_s']),'hw_timestamp_ms':float(rows[c][i]['hw_timestamp_ms']),'frame_number':n,'residual_ms':(tt-t)*1000,'duplicate_source':False} for c,(tt,i,n) in enumerate(pick)]
+        frames.append({'output_idx':f,'pretrim_idx':f,'pretrim_frame':f,'frame':f,'reference_time_s':t,'reference_host_s':t,'raw_indices':[p[1] for p in pick],'host_ms':[v['host_time_s']*1000 for v in views],'hardware_ms':[v['hw_timestamp_ms'] for v in views],'spread_ms':spread*1000,'cameras':views})
+        if f and num-chosen[f-1][0]>step:gaps.append({'after_output_idx':f-1,'missing':(num-chosen[f-1][0])//step-1})
+    spreads=[k[3] for k in kept]+over
+    gate={'status':'FAIL' if over or not frames else 'PASS','limit_ms':SPREAD_LIMIT_S*1000,'max_spread_ms':max(spreads)*1000 if spreads else None,'over_limit_sets':len(over),'missing_sets':missing,'copies':[d[1] for d in data],'lost_frames':[x[-1][2]-x[0][2]+1-len(x) for x in items],'gaps':gaps}
+    out={'schema_version':1,'raw_indices':[r['raw_indices'] for r in frames],'hardware_common_clock_verified':False,'policy':COUNTER_POLICY,'sync_tol_ms':SPREAD_LIMIT_S*1000,'reference_camera':ref,'timestamp_basis':'hw_timestamp_ms','clock_domain':'camera_clock_in_pc_time','exposure_semantics':'frame times recorded by the capture platform; not verified against the real exposure','overlap_start':lo,'overlap_end':hi,'frames':frames,'sync_gate':gate}
+    if step>1:out.update(target_fps=float(fps),frame_stride=step)
+    return out
+
 def source_mapping(src,cams,tol_s=DEFAULT_TOL_S,fps=30):
     rows=[read_rows(src,c) for c in cams]
+    if is_counter_csv(rows):return counter_mapping(rows,cams,fps)
     times,basis=sync_times(rows)
     use_hw=basis=='hw_timestamp_ms'
     picks,anchors=sync_frames(times,None,tol_s)
