@@ -47,11 +47,23 @@ function contPaint(c){
  const label=$('contImages').querySelector('[data-cont-label="'+c+'"]');if(label)label.innerHTML=contLabel(c);
 }
 function contPrefetch(ep){if(!ep)return;for(const cam of [1,2,3,4]){const i=new Image();i.src=outputUrl('preview',{episode:ep,cam,position:0})}}
+// 손 형상(β): 실행 설정과 같은 규칙으로 미리 고릅니다(자동 규칙 → 기존 지정 → 이 PC 기본값). 이 PC에서 꺼져 있으면 숨깁니다.
+let contHandFor=null;
+function contHandProfileView(force=false){
+ const box=$('contHandBox'),profiles=(typeof handMarks!=='undefined'&&handMarks.profiles)||[];
+ box.hidden=!contEp||!handMarks.enabled||!profiles.length;if(box.hidden){$('contHandNote').textContent='';return}
+ const sel=$('contHandProfile'),ids=['',...profiles.map(p=>p.id)];
+ if(sel.options.length!==ids.length||[...sel.options].some((o,i)=>o.value!==ids[i]))sel.innerHTML=ids.map(id=>'<option value="'+escape(id)+'">'+escape(id?handProfileLabel(id):'에피소드마다 β 보정 (기본)')+'</option>').join('');
+ const sug=handProfileSuggest(contEp);
+ if(force||contHandFor!==contEp){sel.value=ids.includes(sug.id)?sug.id:'';contHandFor=contEp}
+ $('contHandNote').textContent=sel.value!==sug.id?'이 RAW에만 적용':sug.why==='rule'?'자동 규칙':sug.why==='assigned'?'지정된 값':'이 PC 기본값';
+}
+$('contHandProfile').onchange=()=>contHandProfileView();
 async function contShow(ep){
  contEp=ep||'';contPoints={};contHand={};contHistory=[];contLoaded=new Set();const gen=++contGen;contSetTarget('object');
  const todo=contTodo();
  $('contPicker').hidden=!contEp;$('contEmpty').hidden=!!contEp;
- if(!contEp){contStatus('');contButtons();return}
+ if(!contEp){contStatus('');contHandProfileView();contButtons();return}
  const idx=todo.indexOf(contEp);
  $('contEpName').textContent=contEp;$('contEpPos').textContent='포인트 찍기 남은 '+todo.length+'개 중 '+(idx+1)+'번째'+(contSkipped.includes(contEp)?' · 건너뛴 항목':'');
  $('contPrompt').value=contObject(contEp)||'';
@@ -76,7 +88,7 @@ async function contShow(ep){
   };
   img.src=outputUrl('preview',{episode:contEp,cam,position:0});
  }
- contPrefetch(todo[idx+1]);contButtons();
+ contHandProfileView(true);contPrefetch(todo[idx+1]);contButtons();
 }
 $('contImages').addEventListener('click',e=>{const b=e.target.closest('[data-cont-clear]');if(!b)return;const c=+b.dataset.contClear;contPoints[c]=[];contHand[c]=[];contHistory=contHistory.filter(x=>x[0]!==c);contPaint(c);contButtons()});
 $('contTarget').addEventListener('click',e=>{const b=e.target.closest('[data-cont-target]');if(b)contSetTarget(b.dataset.contTarget)});
@@ -96,7 +108,7 @@ $('contDone').onclick=async()=>{
  const round=a=>a.map(([x,y,l])=>[Math.round(x*10000)/10000,Math.round(y*10000)/10000,l]);
  const ep=contEp,points={},hands=[1,2,3,4].every(contHandReady)?{}:null;for(const c of [1,2,3,4]){points[String(c-1)]=round(contPoints[c]);if(hands)hands[String(c-1)]=round(contHand[c])}
  try{
-  await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps()})});
+  await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps(),hand_profile:$('contHandBox').hidden?null:$('contHandProfile').value})});
   const i=contSkipped.indexOf(ep);if(i>=0)contSkipped.splice(i,1);
   if(contData)contData.todo=contData.todo.filter(t=>t.episode!==ep);
   notice(ep+' · 연속 모드 대기열에 넣었습니다. 순서대로 RAW 전처리 → SAM3를 실행합니다.');

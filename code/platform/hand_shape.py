@@ -669,7 +669,7 @@ def rule_for(raw):
 
 def apply_choice(raw, choice, who):
     """실행할 때 고른 손 형상을 RAW 지정에 남깁니다. choice: 프로필 ID 또는 ''(에피소드마다 β 보정).
-    ''인데 자동 지정 규칙에 맞는 RAW는 해제 기록(assign/history)을 남겨 Worker가 다시 자동 지정하지 않게 합니다."""
+    ''이면 해제 기록(assign/history)을 남겨 Worker 자동 규칙·PC 기본값이 다시 지정하지 않게 합니다."""
     if not EP.fullmatch(raw): raise UserError('잘못된 RAW 에피소드입니다.')
     path = ASSIGN / f'{raw}.json'
     cur = None
@@ -681,7 +681,8 @@ def apply_choice(raw, choice, who):
         return assign(raw, choice, who)
     if path.exists(): return assign(raw, None, who)
     hist = ASSIGN / 'history'
-    if rule_for(raw) and not any(hist.glob(raw + '.*.json')):
+    # 해제 기록은 자동 규칙(Worker)과 자동 선택(일괄 실행·연속 모드 대기열·PC 기본값)이 이 RAW를 다시 지정하지 않게 합니다.
+    if not any(hist.glob(raw + '.*.json')):
         hist.mkdir(parents=True, exist_ok=True)
         (hist / f'{raw}.{time.strftime("%Y%m%d_%H%M%S")}.json').write_text(json.dumps(
             {'profile': None, 'opt_out': True, 'removed_by': who, 'removed_at': time.time(), 'note': '실행할 때 에피소드마다 β 보정을 고름(자동 지정 안 함)'}, ensure_ascii=False))

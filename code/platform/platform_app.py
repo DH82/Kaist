@@ -765,7 +765,7 @@ def hand_profile_choice(raw,explicit):
   if explicit and explicit not in ids:raise HTTPException(400,f'손 형상 프로필 {explicit}이(가) 없습니다.')
   return explicit
  # 자동(일괄 실행·연속 모드·예전 화면): 날짜 규칙이나 이미 지정한 RAW는 그대로, 아니면 이 PC 기본값
- if hand_shape.rule_for(raw) or raw in (marks.get('assignments') or {}):return None
+ if hand_shape.rule_for(raw) or raw in (marks.get('assignments') or {}) or raw in (marks.get('released') or []):return None  # 규칙·지정·해제(기본 방식 선택)는 그대로
  d=hand_profile_default()['profile']
  return d if d in ids else None
 
@@ -3590,6 +3590,7 @@ class ContSubmit(BaseModel):
  hand_points:dict|None=None  # 손 포인트 방식일 때만(없으면 손은 텍스트 방식)
  defer_mano:bool=False
  target_fps:int=15
+ hand_profile:str|None=Field(default=None,max_length=64)  # 손 형상(β): 프로필 ID, ''=에피소드마다 β 보정, None=자동
 
 @app.post('/api/continuous/submit')
 def cont_submit(data:ContSubmit,req:Request):
@@ -3598,12 +3599,17 @@ def cont_submit(data:ContSubmit,req:Request):
  hands=hand_points(Launch(mode='pipeline',sam_object_mode='point_track',sam_hand_mode='point_track',sam_hand_points=data.hand_points)) if data.hand_points else None
  if data.target_fps not in (15,30):raise HTTPException(400,'처리 fps는 15 또는 30만 선택할 수 있습니다.')
  if data.defer_mano and wid!=DEFAULT_WORKER:raise HTTPException(400,'MANO 나중에 실행은 이 PC에서만 선택할 수 있습니다.')
+ hand_choice=hand_profile_choice(ep,data.hand_profile)
  if access.owners().get(ep):raise HTTPException(409,'이미 실행을 시작한 RAW입니다.')
  if not raw_startable(req,ep,wid):raise HTTPException(403,'나에게 분배·배정된 RAW가 아닙니다. 목록을 새로고침하세요.')
  if fleet.available():
   where=fleet.raw_taken_elsewhere().get(ep)
   if where:raise HTTPException(409,f'이 RAW는 {where.upper()}에서 작업 중입니다.')
   if not fleet.raw_claim(ep):raise HTTPException(409,'다른 PC가 먼저 가져간 RAW입니다.')
+ if hand_choice is not None:
+  # 손 형상 선택은 대기열에 넣을 때 바로 RAW 지정(NAS)에 남깁니다. Worker가 손 단계에서 읽습니다.
+  try:hand_shape.apply_choice(ep,hand_choice,u['name'])
+  except (hand_shape.UserError,OSError) as e:raise HTTPException(409,'손 형상 지정 실패: '+str(e))
  with cont_db() as c:
   c.execute('BEGIN IMMEDIATE')
   if c.execute("SELECT 1 FROM sam_queue WHERE raw_episode=? AND state IN ('waiting','failed')",(ep,)).fetchone():raise HTTPException(409,'이미 연속 모드 대기열에 있는 RAW입니다.')

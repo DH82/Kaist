@@ -325,7 +325,7 @@ async function rawGateOpen(e){
 let handMarks={assignments:{},rules:[],released:[],enabled:false},handMarksAt=0;
 async function loadHandMarks(force=false){
  if(!force&&Date.now()-handMarksAt<20000)return;handMarksAt=Date.now();
- try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;handProfileView();if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
+ try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;handProfileView();if(typeof contHandProfileView==='function')contHandProfileView();if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
 }
 // RAW 이름 → [프로필 ID, 자동 규칙 예정 여부]. 지정 파일이 있으면 그것, 없으면 자동 지정 규칙(해제한 RAW 제외).
 function handMarkOf(raw){
