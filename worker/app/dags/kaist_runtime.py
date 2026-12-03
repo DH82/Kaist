@@ -149,6 +149,52 @@ def hand_profile_dir(cfg):
     return Path(cfg['nas_mount']) / 'control' / 'hand_profiles'
 
 
+def worker_pc(cfg):
+    """이 Worker의 PC 이름(pc1 등): 설정 "pc", 없으면 nas_results_subdir(results/pcN)의 끝."""
+    return str(cfg.get('pc') or Path(cfg.get('nas_results_subdir') or '').name).lower()
+
+
+def hand_profile_settings(cfg):
+    """NAS control/hand_profiles/settings.json (없으면 {}).
+    {"enabled_pcs": ["pc1"] 또는 "all", "auto_assign": [{"raw_prefix": "ep_20261203_", "profile": "User2"}]}
+    Worker 설정 파일을 고치면 실행 고정(identity)이 깨지므로, 켜기·자동 지정은 NAS 파일로 정합니다."""
+    path = hand_profile_dir(cfg) / 'settings.json'
+    return read(path) if path.is_file() else {}
+
+
+def hand_profiles_enabled(cfg):
+    """Worker 설정 "hand_profiles": true, 또는 NAS settings.json enabled_pcs에 이 PC가 있거나 "all"."""
+    if cfg.get('hand_profiles'):
+        return True
+    pcs = hand_profile_settings(cfg).get('enabled_pcs') or []
+    return pcs == 'all' or worker_pc(cfg) in [str(p).lower() for p in pcs]
+
+
+def auto_assign_hand_profile(cfg, raw_episode):
+    """지정이 없는 RAW가 settings.json auto_assign 규칙(raw_prefix)에 맞으면 지정 파일을 만듭니다(RAW 목록에도 보임).
+    이미 지정·해제한 RAW는 건드리지 않습니다(assign/history에 기록이 있으면 사람이 해제한 것)."""
+    base = hand_profile_dir(cfg)
+    path = base / 'assign' / (raw_episode + '.json')
+    if path.exists() or any((base / 'assign' / 'history').glob(raw_episode + '.*.json')):
+        return
+    for rule in hand_profile_settings(cfg).get('auto_assign') or []:
+        prefix, pid = str(rule.get('raw_prefix') or ''), str(rule.get('profile') or '')
+        if not prefix or not raw_episode.startswith(prefix):
+            continue
+        if not HAND_PROFILE_ID.fullmatch(pid) or not (base / (pid + '.json')).is_file():
+            raise FileNotFoundError(f'자동 지정 규칙의 손 형상 프로필이 없습니다: {pid}')
+        import time
+        now = time.time()
+        record = {'profile': pid, 'sha256': digest(base / (pid + '.json')), 'by': f'자동 규칙 {prefix}* ({worker_pc(cfg).upper()})',
+                  'at': now, 'at_text': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now))}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1))
+        tmp.replace(path)
+        print('손 형상 프로필 자동 지정:', raw_episode, '→', pid, flush=True)
+        return
+
+
 def assigned_hand_profile(cfg, raw_episode):
     """RAW 에피소드에 지정한 손 형상 프로필 파일 경로, 지정이 없으면 None.
     지정 파일(assign/<RAW>.json)에 적힌 sha256과 프로필 파일이 다르면(지정 뒤 프로필이 바뀜) 멈춥니다."""
@@ -712,8 +758,12 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
         cli('10_reconstruct.py', paths.episode_root(project, episode), '--no-view', '--auto-new-attempt')
     elif stage == 'hands':
         # 사람별 손 형상(선택 기능): 켜져 있고 RAW에 프로필을 지정한 에피소드만 --hand-profile을 넘깁니다.
-        # 사람별 손 형상 프로필은 Worker 설정에 "hand_profiles": true 가 있을 때만 씁니다(기본: 에피소드마다 β 보정).
-        profile = assigned_hand_profile(cfg, raw_episode or episode) if cfg.get('hand_profiles') else None  # raw_episode는 실행 이름과 다를 때만 옵니다
+        # 사람별 손 형상 프로필은 Worker 설정 "hand_profiles": true 또는 NAS hand_profiles/settings.json enabled_pcs에
+        # 이 PC가 있을 때만 씁니다(기본: 에피소드마다 β 보정). raw_episode는 실행 이름과 다를 때만 옵니다.
+        profile = None
+        if hand_profiles_enabled(cfg):
+            auto_assign_hand_profile(cfg, raw_episode or episode)
+            profile = assigned_hand_profile(cfg, raw_episode or episode)
         if profile:
             print('손 형상 프로필 지정:', profile, flush=True)
         cli('18_fit_hands.py', recon, '--hand-side', 'right', *(['--hand-profile', str(profile)] if profile else []), '--no-view')
