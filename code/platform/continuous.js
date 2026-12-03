@@ -257,13 +257,14 @@ async function loadRunQueue(force=false){
  }catch(e){}
  finally{runQueueBusy=false}
 }
-$('runQueue').addEventListener('click',async e=>{
+// 실행 화면의 실행 대기열과 작업 현황의 대기열 표 모두에서 씁니다.
+document.addEventListener('click',async e=>{
  const c=e.target.closest('[data-runq-cancel]'),r=e.target.closest('[data-runq-retry]');if(!c&&!r)return;
  const b=c||r;b.disabled=true;
  try{
   if(c){if(!await uiConfirm('이 작업을 실행 대기열에서 뺄까요?'))return b.disabled=false;const d=await api('/api/run/queue/cancel',{method:'POST',body:JSON.stringify({id:+c.dataset.runqCancel})});notice(d.episode+' · 실행 대기열에서 뺐습니다.')}
   else{await api('/api/run/queue/retry',{method:'POST',body:JSON.stringify({id:+r.dataset.runqRetry})});notice('실행 대기열 맨 뒤에 다시 넣었습니다.')}
-  $('runQueue').dataset.ids='';await loadRunQueue(true);
+  $('runQueue').dataset.ids='';await loadRunQueue(true);loadActivity();if(typeof loadJobs==='function'){jobsSnapshot='';loadJobs()}
  }catch(err){notice(err.message,true);b.disabled=false}
 });
 setInterval(()=>{if(page==='run')loadRunQueue()},10000);

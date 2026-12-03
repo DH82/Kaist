@@ -585,7 +585,10 @@ def activity(req:Request):
   ref=it['started'] if it['state']=='running' else it['created']
   it['elapsed']=max(0,now-ref) if ref else None
  items.sort(key=lambda x:(x['state']!='running',x['started'] or x['created'] or 0))
- return {'available':True,'items':items,'since':ESTIMATE_SINCE,'ready_today':len(ready_today-{None})}
+ # 실행 대기열(동시 실행 2개가 차 있을 때 넣은 새 실행·실패 단계 다시 실행): 사이드바에 순서대로 보여 줍니다.
+ try:queue=[dict(q,waited=max(0,now-q['created'])) for q in run_queue_view()['items'] if q['worker_id']==wid]
+ except Exception:queue=[]
+ return {'available':True,'items':items,'queue':queue,'since':ESTIMATE_SINCE,'ready_today':len(ready_today-{None})}
 
 def object_bboxes(value):
  # 선택 옵션: 첫 프레임 bbox(카메라 1~4 → 0~3, 정규화 x,y,w,h). Worker에서도 같은 기준으로 다시 검사합니다.
@@ -685,6 +688,9 @@ class RunLimitFull(HTTPException):
 
 @app.post('/api/run')
 def launch(data:Launch,req:Request):
+ guard(req)
+ q=run_queue_view()['launches'].get(data.episode_id) if data.mode=='pipeline' else None
+ if q and q['operator']==access.user(req)['name']:return {'queued':True,'already':True,'id':q['id'],'position':q['position'],'raw_episode':q['episode'],'kind':'launch'}
  try:return _launch(data,req)
  except RunLimitFull as e:
   if data.mode!='pipeline' or data.prep:raise
@@ -1188,7 +1194,7 @@ def jobs(req:Request):
   if wid not in reviews:
    reviews[wid]={(x['episode'],x['stage']):x for x in all_review_items(wid) if not x.get('unavailable')}
   return reviews[wid].get((episode,stage),{})
- history=None;deferred=deferred_runs()
+ history=None;deferred=deferred_runs();rq=run_queue_view()
  entries=active_dags()+([(DEFAULT_WORKER,'test',DIRECT_DAGS['test'])] if 'test' in DIRECT_DAGS else [])
  for wid,mode,dag in entries:
   d=local_api('GET',f'/api/v2/dags/{dag}/dagRuns',params={'limit':JOB_LIST_LIMIT,'order_by':'-logical_date'})
@@ -1262,7 +1268,16 @@ def jobs(req:Request):
    if mode!='test' and summary and not detailed:
     item['tasks']=[t for t in item['tasks'] if t['state'] not in ('success','skipped')]
     item['summary_only']=True
-   item['operator']=owners.get(item['episode']) or r.get('conf',{}).get('operator_id') or '—';out.append(item)
+   item['operator']=owners.get(item['episode']) or r.get('conf',{}).get('operator_id') or '—'
+   q=rq['retries'].get(r['dag_run_id'])
+   if q and r['state']=='failed':item.update(run_queue=q,can_retry=False)
+   out.append(item)
+ # 실행 대기열의 새 실행: 아직 Airflow 실행이 없으므로 표시용 줄을 만듭니다(작업 현황의 '실행 대기열' 표).
+ for q in rq['launches'].values():
+  if user['role']!='admin' and q['operator']!=user['name']:continue
+  out.append({'queue_item':True,'run_queue':q,'dag_id':'run_queue','run_id':'q%d'%q['id'],'state':'run_queued','mode':'pipeline','episode':q['episode'],
+              'start':datetime.fromtimestamp(q['created'],timezone.utc).isoformat(),'worker_id':q['worker_id'],'worker_label':worker(q['worker_id'])['label'],
+              'tasks':[],'operator':q['operator'],'can_retry':False})
  legacy=ROOT/'legacy_jobs.json'
  if legacy.exists():
   for item in json.loads(legacy.read_text()):
@@ -1661,6 +1676,7 @@ def raw_episodes(req:Request):
  others=[ep for ep in others if not hidden(ep)]
  out=[]
  dist=my_distributed(view=True);contq=cont_waiting_eps()  # SAM3 연속 모드
+ rq=run_queue_view()  # 실행 대기열(동시 실행 한도가 차 있을 때 넣은 실행)
  for ep in episodes:
   owner=owners.get(ep);row=raw_row(ep,owner,user)
   # 다른 작업자의 담당·진행 단계도 모두 보여 줍니다(실행·수정은 본인 것만).
@@ -1673,6 +1689,7 @@ def raw_episodes(req:Request):
   if not owner and ep not in latest:progress=('배정됨 · 실행 전' if assigned.get(ep) else '제외됨 · '+excluded_by[ep] if ep in excluded_by else '미배정 · 대기')
   if not owner and ep not in latest and ep in contq:progress='연속 모드 · 실행 대기'
   elif not owner and ep not in latest and ep in dist:progress='연속 모드 분배 · 포인트 전'
+  if ep in rq['launches'] and ep not in latest:progress='실행 대기열 · '+str(rq['launches'][ep]['position'])+'번째'
   gate=None  # 작업자가 지금 처리할 단계(화면에서 누르면 그 작업 화면으로 이동): mask·tracking 검수, sam 설정, batch 일괄 실행
   if ep in latest:
    _,dag,r,mode=latest[ep]
@@ -1690,6 +1707,8 @@ def raw_episodes(req:Request):
       gate={'mask_approved':'mask','tracking_approved':'tracking'}.get(active['task_id'])
       if active['task_id']=='sam_settings_ready' and not (r.get('conf') or {}).get('sam_settings_confirmed'):gate='sam'
     else:progress='실패' if r['state']=='failed' else '실행 대기'
+    q=rq['retries'].get(r['dag_run_id'])
+    if q and r['state']=='failed':progress=labels.get(q['stage'],q['stage'])+' · 다시 실행 대기열 '+str(q['position'])+'번째';gate=None
    # 검수·설정은 담당자 본인(또는 관리자)만 할 수 있으므로 그때만 바로가기를 줍니다. 검수 화면은 실행의 에피소드 이름으로 엽니다.
    if gate and (user['role']=='admin' or owner==user['name']):row.update(gate=gate,gate_episode=(r.get('conf') or {}).get('episode_id') or ep)
   out.append(dict(row,progress=progress))
@@ -1815,6 +1834,10 @@ class RetryJob(BaseModel):
 
 @app.post('/api/jobs/retry')
 def retry_job(data:RetryJob,req:Request):
+ guard(req)
+ # 이미 대기열에 있는 실행을 다시 누르면 오류 대신 지금 순서를 알려 줍니다.
+ q=run_queue_view()['retries'].get(data.run_id)
+ if q:return {'queued':True,'already':True,'id':q['id'],'position':q['position'],'raw_episode':q['episode'],'kind':'retry'}
  try:return _retry_job(data,req)
  except RunLimitFull as e:return run_queue_add(data,req,e.detail,kind='retry',episode=e.episode,worker_id=dag_worker(data.dag_id))
 
@@ -2749,6 +2772,7 @@ def reconcile_raw_claims(snap):
  with access._assign_lock:
   started=set(snap.get('raw_started') or []);mine=started|{e for e in access.owners() if fleet.RAW_NAME.fullmatch(e)}
   mine|=my_distributed()|cont_waiting_eps()  # SAM3 연속 모드: 분배받은 RAW·대기열 RAW는 배정 행이 없어도 선점 유지
+  mine|=run_queue_waiting_eps()  # 실행 대기열의 새 실행 RAW도 시작 전까지 선점 유지
   claims=fleet.raw_claims()   # 한 번만 읽고, 아직 이 PC 선점이 아닌 RAW만 NAS에 선점을 씁니다(매번 전부 다시 쓰지 않음)
   for ep in mine:
    if claims.get(ep)!=fleet.PC_ID:fleet.raw_claim(ep)
@@ -3440,13 +3464,39 @@ def run_queue_db():
  c.execute('CREATE TABLE IF NOT EXISTS run_queue (id INTEGER PRIMARY KEY AUTOINCREMENT,raw_episode TEXT NOT NULL,operator TEXT NOT NULL,role TEXT NOT NULL,'
            'worker_id TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL,state TEXT NOT NULL,run_id TEXT,error TEXT)')
  # kind: launch(새 실행, payload=Launch) 또는 retry(실패 단계 다시 실행, payload=RetryJob)
- if 'kind' not in {r[1] for r in c.execute('PRAGMA table_info(run_queue)')}:
+ cols={r[1] for r in c.execute('PRAGMA table_info(run_queue)')}
+ if 'kind' not in cols:
   try:c.execute("ALTER TABLE run_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'launch'")
+  except sqlite3.OperationalError:pass
+ # reserved=1: 새 실행을 넣을 때 이 대기열이 담당자(episode_owners)를 잡아 둠 → 로그아웃·큐 크기 변경으로 자동 배정이 풀려도 순서가 오면 시작
+ if 'reserved' not in cols:
+  try:c.execute("ALTER TABLE run_queue ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0")
   except sqlite3.OperationalError:pass
  return c
 
 def run_queue_waiting_eps(exclude=None):
  with run_queue_db() as c:return {r[0] for r in c.execute("SELECT raw_episode FROM run_queue WHERE state='waiting' AND id IS NOT ?",(exclude,))}
+
+def run_queue_view():
+ """화면 표시용: 대기 중인 항목을 PC별 순서와 함께. launches={RAW: 정보}, retries={run_id: 정보}, items=[정보...]"""
+ with run_queue_db() as c:rows=c.execute("SELECT id,raw_episode,operator,worker_id,payload,created,kind FROM run_queue WHERE state='waiting' ORDER BY id").fetchall()
+ pos={};launches={};retries={};items=[]
+ for r in rows:
+  pos[r['worker_id']]=pos.get(r['worker_id'],0)+1
+  p=json.loads(r['payload'])
+  info={'id':r['id'],'episode':r['raw_episode'],'operator':r['operator'],'worker_id':r['worker_id'],'kind':r['kind'],'position':pos[r['worker_id']],
+        'created':r['created'],'stage':p.get('stage'),'run_id':p.get('run_id') if r['kind']=='retry' else None}
+  items.append(info)
+  if r['kind']=='retry':retries[p.get('run_id')]=info
+  else:launches[r['raw_episode']]=info
+ return {'launches':launches,'retries':retries,'items':items}
+
+def run_queue_release(row):
+ """대기열에서 뺀 새 실행: 넣을 때 잡아 둔 담당자를, 실제 실행 기록이 없을 때만 풉니다(자동 배정으로 돌아감)."""
+ if row['kind']!='launch' or not row['reserved']:return
+ with access.db() as c:
+  if not c.execute('SELECT 1 FROM execution_versions WHERE raw_episode=?',(row['raw_episode'],)).fetchone():
+   c.execute('DELETE FROM episode_owners WHERE episode=? AND operator=?',(row['raw_episode'],row['operator']))
 
 def run_queue_add(data,req,reason,kind='launch',episode=None,worker_id=None):
  """kind=launch: 새 실행(raw_episode=RAW 이름). kind=retry: 실패 단계 다시 실행(raw_episode=작업 에피소드 이름)."""
@@ -3457,8 +3507,13 @@ def run_queue_add(data,req,reason,kind='launch',episode=None,worker_id=None):
   c.execute('BEGIN IMMEDIATE')
   if c.execute("SELECT 1 FROM run_queue WHERE state='waiting' AND raw_episode=?",(ep,)).fetchone():
    raise HTTPException(409,'실행 대기열에 이미 들어 있는 에피소드입니다. 자리가 나면 자동으로 시작합니다.')
-  cur=c.execute("INSERT INTO run_queue (raw_episode,operator,role,worker_id,payload,created,state,kind) VALUES(?,?,?,?,?,?,'waiting',?)",
-                (ep,u['name'],u['role'],wid,json.dumps(payload),time.time(),kind))
+  reserved=0
+  if kind=='launch':
+   old=c.execute('SELECT operator FROM episode_owners WHERE episode=?',(ep,)).fetchone()
+   if old and old[0]!=u['name']:raise HTTPException(409,'다른 작업자가 먼저 실행했습니다.')
+   if not old:c.execute('INSERT INTO episode_owners VALUES(?,?)',(ep,u['name']));reserved=1
+  cur=c.execute("INSERT INTO run_queue (raw_episode,operator,role,worker_id,payload,created,state,kind,reserved) VALUES(?,?,?,?,?,?,'waiting',?,?)",
+                (ep,u['name'],u['role'],wid,json.dumps(payload),time.time(),kind,reserved))
   qid=cur.lastrowid
   pos=c.execute("SELECT COUNT(*) FROM run_queue WHERE state='waiting' AND worker_id=? AND id<=?",(wid,qid)).fetchone()[0]
  access.audit(req,f'run queue add {kind} {ep} #{qid}')
@@ -3536,6 +3591,7 @@ def run_queue_cancel(data:ContItem,req:Request):
  with run_queue_busy():
   r=_run_queue_row(req,data.id,('waiting','failed'))
   with run_queue_db() as c:c.execute("UPDATE run_queue SET state='cancelled' WHERE id=?",(r['id'],))
+  run_queue_release(r)
  access.audit(req,'run queue cancel '+r['raw_episode'])
  return {'ok':True,'episode':r['raw_episode']}
 
@@ -3548,7 +3604,7 @@ def run_queue_retry(data:ContItem,req:Request):
   with run_queue_db() as c:
    if c.execute("SELECT 1 FROM run_queue WHERE state='waiting' AND raw_episode=?",(r['raw_episode'],)).fetchone():raise HTTPException(409,'같은 RAW가 이미 대기 중입니다.')
    c.execute("UPDATE run_queue SET state='cancelled' WHERE id=?",(r['id'],))
-   c.execute("INSERT INTO run_queue (raw_episode,operator,role,worker_id,payload,created,state,kind) VALUES(?,?,?,?,?,?,'waiting',?)",
-             (r['raw_episode'],r['operator'],r['role'],r['worker_id'],r['payload'],time.time(),r['kind']))
+   c.execute("INSERT INTO run_queue (raw_episode,operator,role,worker_id,payload,created,state,kind,reserved) VALUES(?,?,?,?,?,?,'waiting',?,?)",
+             (r['raw_episode'],r['operator'],r['role'],r['worker_id'],r['payload'],time.time(),r['kind'],r['reserved']))
  access.audit(req,'run queue retry '+r['raw_episode']);run_queue_kick()
  return {'ok':True}
