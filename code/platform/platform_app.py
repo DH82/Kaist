@@ -3541,6 +3541,12 @@ cal_check.install(app,guard,access)
 # ---- MANO beta: 사람별 손 형상(MANO 베타) 측정 도구 · RAW별 프로필 지정. 기본 꺼짐(KAIST_HAND_PROFILE_UI=1로 켬) ----
 hand_shape.setup(app,guard,access,CSRF)
 
+@app.get('/api/hand-profile-marks')
+def hand_profile_marks(req:Request):
+ """RAW 목록·작업 현황의 '✋ 손 형상' 표시용. MANO beta 화면을 끈 PC에서도 씁니다(읽기 전용)."""
+ guard(req)
+ return hand_shape.profile_marks(fleet.PC_ID)
+
 # ==== 실행 대기열 ====
 # '파이프라인 실행'을 눌렀는데 그 PC의 동시 실행(MAX_PARALLEL_RUNS개)이 모두 차 있으면 거절하지 않고 여기에 넣습니다.
 # 모든 검사를 통과한 요청만 들어오며, 자리가 나면(설정·검수 대기로 넘어가거나 실행이 끝나면) 넣은 순서대로 하나씩

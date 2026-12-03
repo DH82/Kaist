@@ -622,6 +622,32 @@ def make_profile(pid, episodes, note, who):
     return {'id': pid, 'sha256': sha256(out), 'betas': profile['betas']['right'], 'size': profile.get('hand_size'), 'path': str(out)}
 
 
+_marks_cache = {'at': 0, 'value': None}
+
+
+def profile_marks(pc):
+    """화면 표시용(MANO beta 화면을 끈 PC에서도): {'assignments': {RAW: 프로필 ID}, 'rules': [...], 'enabled': 이 PC 적용 여부}.
+    지정 파일과 NAS settings.json(Worker kaist_runtime.py가 읽는 같은 파일)만 읽고, 15초 동안 기억합니다."""
+    if _marks_cache['value'] and time.time() - _marks_cache['at'] < 15: return _marks_cache['value']
+    out = {'assignments': {}, 'rules': [], 'enabled': False}
+    try:
+        for p in ASSIGN.glob('ep_*.json'):
+            try: out['assignments'][p.stem] = str(json.loads(p.read_text()).get('profile') or '')
+            except (OSError, ValueError): pass
+        # 사람이 해제한 RAW(기록 이름 <RAW>.<시각>.json)는 자동 지정 규칙이 다시 지정하지 않습니다(kaist_runtime과 같음).
+        out['released'] = sorted({p.name.split('.')[0] for p in (ASSIGN / 'history').glob('ep_*.json')} - set(out['assignments']))
+        s = PROFILES / 'settings.json'
+        cfg = json.loads(s.read_text()) if s.is_file() else {}
+        pcs = cfg.get('enabled_pcs') or []
+        out['enabled'] = pcs == 'all' or str(pc or '').lower() in [str(x).lower() for x in pcs]
+        out['rules'] = [{'raw_prefix': str(r.get('raw_prefix') or ''), 'profile': str(r.get('profile') or '')}
+                        for r in cfg.get('auto_assign') or [] if r.get('raw_prefix') and r.get('profile')]
+    except (OSError, ValueError):
+        pass
+    _marks_cache.update(at=time.time(), value=out)
+    return out
+
+
 def assign(raw, pid, who):
     if not EP.fullmatch(raw): raise UserError('잘못된 RAW 에피소드입니다.')
     ASSIGN.mkdir(parents=True, exist_ok=True)

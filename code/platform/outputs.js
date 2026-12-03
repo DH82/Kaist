@@ -321,6 +321,24 @@ async function rawGateOpen(e){
  }
  if(e.gate==='batch'){show('mano');rawGateFlash($('manoQueue'))}
 }
+// ---- '✋ 손 형상' 표시: 프로필 β로 MANO를 피팅할(한) RAW·실행에 붙입니다. MANO beta 화면을 끈 PC에서도 보입니다(/api/hand-profile-marks). ----
+let handMarks={assignments:{},rules:[],released:[],enabled:false},handMarksAt=0;
+async function loadHandMarks(force=false){
+ if(!force&&Date.now()-handMarksAt<20000)return;handMarksAt=Date.now();
+ try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
+}
+// RAW 이름 → [프로필 ID, 자동 규칙 예정 여부]. 지정 파일이 있으면 그것, 없으면 자동 지정 규칙(해제한 RAW 제외).
+function handMarkOf(raw){
+ if(!raw)return null;const a=(handMarks.assignments||{})[raw];if(a)return [a,false];
+ if((handMarks.released||[]).includes(raw))return null;
+ const r=(handMarks.rules||[]).find(r=>raw.startsWith(r.raw_prefix));return r?[r.profile,true]:null;
+}
+function handMark(raw){
+ const m=handMarkOf(raw);if(!m)return '';
+ const on=handMarks.enabled,tip=on?('MANO 피팅에 손 형상 프로필 '+m[0]+'의 β를 고정해서 씁니다'+(m[1]?' (손 단계에서 자동 지정 규칙으로 지정 예정)':'')+'.'):('프로필 '+m[0]+'이(가) 지정됐지만 이 PC는 손 형상 프로필이 꺼져 있어 에피소드마다 β를 보정합니다.');
+ return ' <span class="handMark'+(on?'':' off')+'" title="'+escape(tip)+'">✋ '+escape(m[0])+(on?'':' · 미적용')+'</span>';
+}
+setInterval(()=>{if(!document.hidden&&currentUser)loadHandMarks()},20000);
 // ---- 사람별 손 형상(MANO β) 프로필: RAW마다 지정하면 그 에피소드의 MANO 피팅이 프로필 β로 고정됩니다(NAS control/hand_profiles) ----
 let handProfiles={profiles:[],assignments:{}},handProfilesAt=0,handProfileBusy=new Set();
 // 사람별 손 형상 화면을 켠 PC에서만(index.html에 #manoBeta가 있을 때) RAW 표에 '손 형상' 열을 그립니다.
@@ -375,7 +393,7 @@ function renderRawTable(){
  rawEpisodes.forEach((e,i)=>{const d=rawCaptureDate(e.episode);if((e.excluded_from_mine||e.run_hidden)&&!$('rawShowExcluded').checked)return;if(!isMine(e)&&(e.excluded_from_mine||e.run_hidden||!filter||filter===d))(groups[d]=groups[d]||[]).push(i)});
  renderRawTeam();
  const dates=Object.keys(groups).sort((a,b)=>a==='—'?1:b==='—'?-1:b.localeCompare(a));
- const row=i=>{const e=rawEpisodes[i];return '<tr data-raw-index="'+i+'" class="'+($('episode').value===e.episode?'rawSelected':'')+'"><td>'+(e.can_run?'<input type="radio" name="rawSelection" aria-label="'+escape(e.episode)+' 선택" '+($('episode').value===e.episode?'checked':'')+'>'+(rawBatchable(e)?'<input type="checkbox" class="rawPick" data-raw-pick="'+escape(e.episode)+'" title="RAW 전처리 일괄 실행에 포함" aria-label="'+escape(e.episode)+' 일괄 실행에 포함" '+(rawBatchPicked.has(e.episode)?'checked':'')+'>':''):'<span class="help">조회만</span>')+'</td><td>'+rawCaptureDate(e.episode)+'</td><td>'+escape(e.episode)+'</td><td>'+rawWho(e)+'</td><td>'+rawStageCell(e,i)+(e.excluded_from_mine?' <span class="help">· 내 작업에서 제외</span>':'')+(e.run_hidden?' <span class="help" title="내 작업 현황의 숨긴 항목 보기에서 되돌릴 수 있습니다.">· 목록에서 삭제한 실행</span>':'')+'</td>'+(handProfileUI()?'<td>'+handProfileCell(e)+'</td>':'')+'<td><button class="smallbtn" data-raw-preview="'+i+'">미리보기</button>'+((e.can_exclude||e.excluded_from_mine)?' <button type="button" class="smallbtn" data-raw-exclude="'+i+'"'+(rawExcludeBusy.has(e.episode)?' disabled':'')+'>'+(e.excluded_from_mine?'제외 취소':'내 작업에서 제외')+'</button>':'')+'</td></tr>'};
+ const row=i=>{const e=rawEpisodes[i];return '<tr data-raw-index="'+i+'" class="'+($('episode').value===e.episode?'rawSelected':'')+'"><td>'+(e.can_run?'<input type="radio" name="rawSelection" aria-label="'+escape(e.episode)+' 선택" '+($('episode').value===e.episode?'checked':'')+'>'+(rawBatchable(e)?'<input type="checkbox" class="rawPick" data-raw-pick="'+escape(e.episode)+'" title="RAW 전처리 일괄 실행에 포함" aria-label="'+escape(e.episode)+' 일괄 실행에 포함" '+(rawBatchPicked.has(e.episode)?'checked':'')+'>':''):'<span class="help">조회만</span>')+'</td><td>'+rawCaptureDate(e.episode)+'</td><td>'+escape(e.episode)+handMark(e.episode)+'</td><td>'+rawWho(e)+'</td><td>'+rawStageCell(e,i)+(e.excluded_from_mine?' <span class="help">· 내 작업에서 제외</span>':'')+(e.run_hidden?' <span class="help" title="내 작업 현황의 숨긴 항목 보기에서 되돌릴 수 있습니다.">· 목록에서 삭제한 실행</span>':'')+'</td>'+(handProfileUI()?'<td>'+handProfileCell(e)+'</td>':'')+'<td><button class="smallbtn" data-raw-preview="'+i+'">미리보기</button>'+((e.can_exclude||e.excluded_from_mine)?' <button type="button" class="smallbtn" data-raw-exclude="'+i+'"'+(rawExcludeBusy.has(e.episode)?' disabled':'')+'>'+(e.excluded_from_mine?'제외 취소':'내 작업에서 제외')+'</button>':'')+'</td></tr>'};
  const mineHtml=mine.length?'<tr class="rawDateGroup rawMineGroup"><td colspan="'+rawCols()+'">👤 내 작업 · '+mine.length+' / '+rawTeam.target+'개 (날짜 필터와 무관)</td></tr>'+mine.map(i=>row(i).replace('<tr ','<tr data-mine="1" ')).join(''):'';
  $('rawRows').innerHTML=mineHtml+(dates.map(d=>'<tr class="rawDateGroup"><td colspan="'+rawCols()+'">📅 '+(d==='—'?'날짜 미상':escape(d))+' · '+groups[d].length+'개</td></tr>'+groups[d].map(row).join('')).join('')||('<tr><td colspan="'+rawCols()+'">'+(filter&&rawEpisodes.length?escape(filter)+' 촬영 RAW 에피소드가 없습니다. 📅에서 다른 날짜나 전체 보기를 선택하세요.':'RAW 에피소드가 없습니다.')+'</td></tr>'));
  $('rawRows').querySelectorAll('tr[data-mine]').forEach(r=>r.classList.add('rawMine'));
@@ -383,7 +401,7 @@ function renderRawTable(){
 }
 async function refreshRawBoard(force=false){
  if((rawBoardBusy&&!force)||!currentUser)return;rawBoardBusy=true;const generation=++rawBoardGeneration;
- const wid=selectedWorker();try{const d=await api('/api/raw-episodes?worker_id='+encodeURIComponent(selectedWorker()));if(generation!==rawBoardGeneration||wid!==selectedWorker())return;rawEpisodes=d.episodes;rawTeam=d.team||null;if(typeof rawAlertCheck==='function')rawAlertCheck(d.episodes,wid);loadHandProfiles();const selected=$('episode').value;$('episode').innerHTML=rawEpisodes.map(e=>'<option value="'+escape(e.episode)+'">'+escape(e.episode)+'</option>').join('');$('episode').value=rawEpisodes.some(e=>e.episode===selected)?selected:'';renderRawTable();updateLaunch()}
+ const wid=selectedWorker();try{const d=await api('/api/raw-episodes?worker_id='+encodeURIComponent(selectedWorker()));if(generation!==rawBoardGeneration||wid!==selectedWorker())return;rawEpisodes=d.episodes;rawTeam=d.team||null;if(typeof rawAlertCheck==='function')rawAlertCheck(d.episodes,wid);loadHandProfiles();loadHandMarks();const selected=$('episode').value;$('episode').innerHTML=rawEpisodes.map(e=>'<option value="'+escape(e.episode)+'">'+escape(e.episode)+'</option>').join('');$('episode').value=rawEpisodes.some(e=>e.episode===selected)?selected:'';renderRawTable();updateLaunch()}
  catch(e){if(generation===rawBoardGeneration)notice(e.message,true)}finally{if(generation===rawBoardGeneration)rawBoardBusy=false}
 }
 $('refreshRaw').onclick=()=>refreshRawBoard();
