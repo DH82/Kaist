@@ -15,6 +15,7 @@ from hamba.datasets.vitdet_dataset import ViTDetDataset, DEFAULT_MEAN, DEFAULT_S
 from hamba.utils.renderer import Renderer, cam_crop_to_full
 
 LIGHT_BLUE=(0, 0.278, 0.671)
+HAND_DEBUG = os.environ.get('KAIST_HAMBA_HAND_DEBUG', '0') == '1'
 
 from vitpose_model import ViTPoseModel
 
@@ -90,6 +91,14 @@ def main():
 
     # Setup the renderer
     renderer = Renderer(model_cfg, faces=model.mano.faces)
+
+    # [local] pyrender's OffscreenRenderer.delete() runs gc.collect() for every rendered frame
+    # (<frame>_all.jpg). With the detector/ViTPose/HaMBA graphs alive each full collection took
+    # ~0.14 s. Freezing the objects created so far (models, configs) keeps them out of every later
+    # collection; nothing numeric changes.
+    import gc
+    gc.collect()
+    gc.freeze()
 
     # Make output directory if it does not exist
     os.makedirs(args.out_folder, exist_ok=True)
@@ -251,29 +260,33 @@ def main():
                         img_fn, _ = os.path.splitext(os.path.basename(img_path))
                         detection_id = int(batch['personid'][n])
                         person_id = int(batch['right'][n].item())
-                        white_img = (torch.ones_like(batch['img'][n]).cpu() - DEFAULT_MEAN[:,None,None]/255) / (DEFAULT_STD[:,None,None]/255)
-                        input_patch = batch['img'][n].cpu() * (DEFAULT_STD[:,None,None]/255) + (DEFAULT_MEAN[:,None,None]/255)
-                        input_patch = input_patch.permute(1,2,0).numpy()
+                        # [local] Per-hand crop render (<frame>_<side>.png) is a debug view nothing
+                        # downstream reads (only results.pt and <frame>_all.jpg are used). Skipping it
+                        # saves a pyrender pass + PNG write per hand. KAIST_HAMBA_HAND_DEBUG=1 restores it.
+                        if HAND_DEBUG:
+                            white_img = (torch.ones_like(batch['img'][n]).cpu() - DEFAULT_MEAN[:,None,None]/255) / (DEFAULT_STD[:,None,None]/255)
+                            input_patch = batch['img'][n].cpu() * (DEFAULT_STD[:,None,None]/255) + (DEFAULT_MEAN[:,None,None]/255)
+                            input_patch = input_patch.permute(1,2,0).numpy()
 
-                        regression_img = renderer(out['pred_vertices'][n].detach().cpu().numpy(),
-                                                out['pred_cam_t'][n].detach().cpu().numpy(),
-                                                batch['img'][n],
-                                                mesh_base_color=LIGHT_BLUE,
-                                                scene_bg_color=(1, 1, 1),
-                                                )
-
-                        if args.side_view:
-                            side_img = renderer(out['pred_vertices'][n].detach().cpu().numpy(),
+                            regression_img = renderer(out['pred_vertices'][n].detach().cpu().numpy(),
                                                     out['pred_cam_t'][n].detach().cpu().numpy(),
-                                                    white_img,
+                                                    batch['img'][n],
                                                     mesh_base_color=LIGHT_BLUE,
                                                     scene_bg_color=(1, 1, 1),
-                                                    side_view=True)
-                            final_img = np.concatenate([input_patch, regression_img, side_img], axis=1)
-                        else:
-                            final_img = np.concatenate([input_patch, regression_img], axis=1)
+                                                    )
 
-                        cv2.imwrite(os.path.join(curr_out_folder, f'{img_fn}_{person_id}.png'), 255*final_img[:, :, ::-1])
+                            if args.side_view:
+                                side_img = renderer(out['pred_vertices'][n].detach().cpu().numpy(),
+                                                        out['pred_cam_t'][n].detach().cpu().numpy(),
+                                                        white_img,
+                                                        mesh_base_color=LIGHT_BLUE,
+                                                        scene_bg_color=(1, 1, 1),
+                                                        side_view=True)
+                                final_img = np.concatenate([input_patch, regression_img, side_img], axis=1)
+                            else:
+                                final_img = np.concatenate([input_patch, regression_img], axis=1)
+
+                            cv2.imwrite(os.path.join(curr_out_folder, f'{img_fn}_{person_id}.png'), 255*final_img[:, :, ::-1])
 
                         # Add all verts and cams to list
                         verts = out['pred_vertices'][n].detach().cpu().numpy()
@@ -286,7 +299,8 @@ def main():
                         all_right.append(is_right)
 
                         # Save all meshes to disk
-                        if args.save_mesh:
+                        # [local] per-hand .obj is likewise unused downstream; debug only.
+                        if args.save_mesh and HAND_DEBUG:
                             camera_translation = cam_t.copy()
                             
                             # WARNING! Discard z prediction?

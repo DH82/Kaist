@@ -190,6 +190,20 @@ def started_in_batch(request, since):
     return False
 
 
+# 겹쳐 실행(2026-12-03): 앞 에피소드가 HaMBA를 끝내고 MANO 피팅(19, VRAM 약 3GB)에 들어가면
+# 다음 에피소드 1개의 3D 복원 준비·3D 복원(VRAM 약 13GB)을 함께 시작합니다. 다음 에피소드의 MANO 피팅(HaMBA, 13~21GB)은
+# 앞 에피소드의 MANO 피팅이 끝난 뒤에만 시작하므로 HaMBA와 3D 복원은 겹치지 않습니다. KAIST_BATCH_OVERLAP=0이면 예전처럼 1개씩.
+def batch_overlap():
+    return os.environ.get('KAIST_BATCH_OVERLAP', '1') != '0'
+
+
+def hamba_done(status):
+    """MANO 피팅(hands) 작업이 18 · HaMBA를 끝내고 19 · MANO 피팅/미리보기로 넘어갔는지(진행 표시 기준)."""
+    p = status.get('progress') or {}
+    return status.get('state') == 'running' and (p.get('done') or 0) >= 1 and \
+        str(p.get('label', '')).startswith('hands · ') and not str(p.get('label', '')).startswith('hands · 18')
+
+
 def poll_mano_batch(**ctx):
     """선택한 순서대로 에피소드마다 3D 복원 준비→3D 복원→MANO 피팅→결과 검사→최종 저장을 진행합니다(이미 끝난 단계는 건너뜀).
     3D 복원 전 에피소드는 실행 고정 이후 코드가 바뀌었는지 확인해, 바뀌었으면 3D 복원 준비부터 다시 고정한 뒤 진행합니다(redo_3d 참고).
@@ -197,7 +211,8 @@ def poll_mano_batch(**ctx):
     한 에피소드가 실패하거나(단계 실패·3D 복원 미완료·작업 요청 오류) UI에서 강제 종료되면
     일괄 실행을 멈추지 않고 그 에피소드만 건너뛰어 다음 에피소드로 넘어갑니다.
     실패한 작업은 Worker가 다시 시작하지 않으므로(start는 실패 상태를 그대로 돌려줌) 다음 확인에서도 계속 건너뜁니다.
-    GPU PC 연결 오류는 에피소드 문제가 아니므로 건너뛰지 않고 다음 확인 때 다시 시도합니다."""
+    GPU PC 연결 오류는 에피소드 문제가 아니므로 건너뛰지 않고 다음 확인 때 다시 시도합니다.
+    겹쳐 실행: 앞 에피소드가 MANO 피팅의 19단계에 들어가면 다음 에피소드의 3D 복원까지만 함께 진행합니다(batch_overlap 참고)."""
     import datetime as dt
     sources = ctx['dag_run'].conf['sources']
     run_obj = ctx['dag_run']
@@ -207,6 +222,7 @@ def poll_mano_batch(**ctx):
     redo = True
     since = started_ts(run_obj)
     skipped = []
+    ahead = False   # True: 앞 에피소드가 MANO 피팅 중이라 이 에피소드는 MANO 피팅 전(3D 복원)까지만 진행
     for n, source in enumerate(sources, 1):
         conf = source['conf']
         run = source['run_id']
@@ -250,6 +266,10 @@ def poll_mano_batch(**ctx):
                 current = request(stage, 'status')
                 if current['state'] == 'success':
                     continue
+                if ahead and stage == 'hands':
+                    print(tag, '3D 복원 완료 · 앞 에피소드 MANO 피팅이 끝나면 이어서 진행합니다')
+                    outcome = 'pending'
+                    break
                 if current['state'] == 'interrupted' and current.get('stopped_by_user'):
                     skip(BATCH_LABELS[stage] + ' 강제 종료됨')
                     outcome = 'skipped'
@@ -265,7 +285,14 @@ def poll_mano_batch(**ctx):
                     break
                 if state != 'success':
                     outcome = 'pending'
+                    # 앞 에피소드가 HaMBA를 끝내고 MANO 피팅 중이면 다음 에피소드의 3D 복원을 함께 진행합니다.
+                    if stage == 'hands' and not ahead and batch_overlap() and hamba_done(result):
+                        ahead = True
+                        outcome = 'overlap'
+                        print(tag, 'HaMBA 완료 · MANO 피팅 동안 다음 에피소드의 3D 복원을 함께 진행합니다')
                     break
+            if outcome == 'overlap':
+                continue
             if outcome == 'pending':
                 return False
         except httpx.TransportError as e:
@@ -276,4 +303,7 @@ def poll_mano_batch(**ctx):
             skip('작업 요청 오류: ' + str(e)[:200])
     if skipped:
         print(f"건너뛴 에피소드 {len(skipped)}개: {', '.join(skipped)}")
+    if ahead:
+        # 앞 에피소드가 아직 MANO 피팅 중입니다(뒤 에피소드가 끝났거나 마감에 걸림). 결과 검사·최종 저장까지 기다립니다.
+        return False
     return True

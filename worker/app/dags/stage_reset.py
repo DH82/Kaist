@@ -50,6 +50,8 @@ def code_drift(cfg, pin):
     code = {str(p): rt.digest(p) for base in [scripts, expected / 'kaist-full/PhysTwin/Mono/data_process']
             for p in sorted(base.rglob('*.py')) if '__pycache__' not in p.parts}
     new, names = {}, []
+    # 결과 동일로 확인한 코드 변경(kaist_runtime.EQUIVALENT_CODE)은 차이로 치지 않습니다(실행할 때 자동으로 새 해시로 갱신).
+    pin = dict(pin, code=rt.upgrade_equivalent_code(pin.get('code'), code)[0])
     if code != pin.get('code'):
         new['code'] = code
         names += sorted(Path(k).name for k in set(code) | set(pin.get('code') or {})

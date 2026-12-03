@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -513,6 +514,72 @@ def copy_versioned_raw(pipeline, project, source, episode):
     pipeline.save(pipeline.manifest(project, episode), rec)
 
 
+# 결과가 같다고 확인한 코드 변경(옛 sha256 → 새 sha256). 업데이트 전에 시작한 실행(3D 복원·MANO 대기 등)이 이 변경
+# 때문에 'Code/config changed during run'으로 멈추거나 일괄 실행이 3D 복원부터 다시 하지 않도록, 고정 기록의 해당
+# 항목만 자동으로 새 해시로 바꿉니다(백업 *.bak-<시각>-equivalent). 표에 없는 변경은 예전처럼 막습니다.
+# 항목을 더할 때는 결과 동일 근거를 주석으로 남길 것.
+EQUIVALENT_CODE = {
+    'kaist-full/PhysTwin/Mono/data_process/Hamba/script_hand_recon.py': {
+        # 2026-12-03 손별 디버그 렌더(.png/.obj) 생략 + gc.freeze: 1카메라 40프레임 벤치에서 results.pt 차이 0.
+        '574e48b95a219afc182bbaafd815310182a36dce424e38f828f380337fa14f3f':
+            'b13787a064a6b933dc1f147cbcebfc41782065a1a28047d7d7d199d53c644117',
+    },
+}
+
+
+def equivalent_code(path, pinned_hash, current_hash):
+    p = str(path).replace(os.sep, '/')
+    return any(p.endswith('/' + rel) and table.get(pinned_hash) == current_hash
+               for rel, table in EQUIVALENT_CODE.items())
+
+
+def upgrade_equivalent_code(pinned_code, current_code):
+    """고정된 code 해시 중 결과 동일 변경만 지금 해시로 바꾼 사본과 바뀐 파일 이름 목록."""
+    out, changed = dict(pinned_code or {}), []
+    for key, old in out.items():
+        new = (current_code or {}).get(key)
+        if new and new != old and equivalent_code(key, old, new):
+            out[key] = new
+            changed.append(Path(key).name)
+    return out, changed
+
+
+def _rewrite_with_backup(path, value, label):
+    backup = path.with_name(f'{path.name}.bak-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:6]}-equivalent')
+    shutil.copy2(path, backup)
+    pending = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    pending.write_text(json.dumps(value, indent=2))
+    pending.replace(path)
+    print(f'결과 동일 코드 변경 자동 반영({label}): 고정 해시 갱신, 백업 {backup.name}', flush=True)
+
+
+def repin_equivalent(pinned, identity):
+    """실행 고정(identity.json)의 결과 동일 코드 변경만 새 해시로 바꿉니다. 다른 차이는 그대로 두어 아래 검사에서 막힙니다."""
+    if not pinned.exists():
+        return
+    previous = read(pinned)
+    if previous == identity:
+        return
+    code, changed = upgrade_equivalent_code(previous.get('code'), identity['code'])
+    if changed:
+        _rewrite_with_backup(pinned, dict(previous, code=code), 'identity: ' + ', '.join(changed))
+
+
+def repin_equivalent_hands(recon):
+    """손 단계 결과 계약(hands/_resume/contract.json)의 code 해시도 같은 표로 갱신합니다(18_fit_hands가 검사)."""
+    contract = recon / 'hands' / '_resume' / 'contract.json'
+    if not contract.is_file():
+        return
+    try:
+        saved = read(contract)
+        current = {k: digest(k) for k in (saved.get('code') or {}) if Path(k).is_file()}
+    except (OSError, ValueError):
+        return
+    code, changed = upgrade_equivalent_code(saved.get('code'), current)
+    if changed:
+        _rewrite_with_backup(contract, dict(saved, code=code), 'hands contract: ' + ', '.join(changed))
+
+
 def resume_review_identity(pinned, identity, stage):
     """검수 경계에서 코드만 갱신. 입력·설정은 고정하고 이전 코드 기록은 보존합니다."""
     if stage not in ('sam_settings_ready', 'mask_approved', 'tracking_approved') or not pinned.exists():
@@ -645,9 +712,11 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
                 raise RuntimeError('Output episode already exists without this run identity; refusing reuse: '+episode)
     if stage in ('prepare_raw', 'preflight') and not pinned.exists():
         pinned.write_text(json.dumps(identity, indent=2))
+    repin_equivalent(pinned, identity)
     resume_review_identity(pinned, identity, stage)
     if not pinned.exists() or read(pinned) != identity:
         raise RuntimeError('Code/config changed during run; restore it or start a new run')
+    repin_equivalent_hands(project / '06_reconstruction' / episode)
     env = os.environ.copy()
     env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONUNBUFFERED='1',
                PYOPENGL_PLATFORM='egl', CUDA_VISIBLE_DEVICES=cfg['gpu_uuid'])
