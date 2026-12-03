@@ -5,10 +5,20 @@ from pathlib import Path
 from datetime import datetime,timezone
 
 def now():return datetime.now(timezone.utc).isoformat()
+_DEFAULT_DB=Path(__file__).resolve().parents[1]/'intake_state/catalog.sqlite'  # 한 번만 계산(resolve는 파일 시스템을 여러 번 조회)
+def db_path():
+ v=os.environ.get('KAIST_INTAKE_DB')
+ return Path(v) if v else _DEFAULT_DB
+
+_schema_ready=set()  # 테이블을 이미 확인한 DB 파일: 연결마다 CREATE TABLE을 다시 실행하지 않습니다(목록의 줄마다 불려 느렸음).
 def db():
- p=Path(os.environ.get('KAIST_INTAKE_DB',str(Path(__file__).resolve().parents[1]/'intake_state/catalog.sqlite')));p.parent.mkdir(parents=True,exist_ok=True)
+ p=db_path();key=str(p)
+ if key not in _schema_ready or not p.exists():
+  p.parent.mkdir(parents=True,exist_ok=True);_schema_ready.discard(key)
  c=sqlite3.connect(p,timeout=20);c.row_factory=sqlite3.Row
- c.execute('CREATE TABLE IF NOT EXISTS episodes (episode TEXT PRIMARY KEY, metadata TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL, message TEXT NOT NULL, operator TEXT, worker TEXT, run_id TEXT, dag_id TEXT, updated TEXT NOT NULL)')
+ if key not in _schema_ready:
+  c.execute('CREATE TABLE IF NOT EXISTS episodes (episode TEXT PRIMARY KEY, metadata TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL, message TEXT NOT NULL, operator TEXT, worker TEXT, run_id TEXT, dag_id TEXT, updated TEXT NOT NULL)')
+  _schema_ready.add(key)
  return c
 
 def rows():

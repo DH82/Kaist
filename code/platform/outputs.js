@@ -319,7 +319,7 @@ async function rawGateOpen(e){
   if(input&&!input.disabled)input.focus({preventScroll:true});else notice(ep+' · RAW 전처리가 끝나면 분할 대상을 입력할 수 있습니다.');
   return;
  }
- if(e.gate==='batch'){show('jobs');const q=$('manoQueue');q.open=true;if(typeof loadMano==='function')loadMano();rawGateFlash(q)}
+ if(e.gate==='batch'){show('mano');rawGateFlash($('manoQueue'))}
 }
 // ---- 사람별 손 형상(MANO β) 프로필: RAW마다 지정하면 그 에피소드의 MANO 피팅이 프로필 β로 고정됩니다(NAS control/hand_profiles) ----
 let handProfiles={profiles:[],assignments:{}},handProfilesAt=0,handProfileBusy=new Set();
@@ -404,7 +404,7 @@ $('rawRows').addEventListener('click',async event=>{
  }catch(error){notice(error.message,true)}
  finally{rawExcludeBusy.delete(row.episode);renderRawTable()}
 });
-setInterval(()=>{if(currentUser&&page==='run'&&!document.hidden)refreshRawBoard()},15000);
+setInterval(()=>{if(currentUser&&page==='run'&&!document.hidden&&!rawBoardBusy&&pollReady('rawBoard'))pollTimed('rawBoard',refreshRawBoard)},15000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&currentUser&&page==='run')refreshRawBoard()});
 
 $('outputWorker').onchange=()=>{outputSeq++;outputPath='';outputRoot='project';outputRootsReady=false;openOutputExplorer()};

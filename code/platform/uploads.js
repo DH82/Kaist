@@ -1,4 +1,4 @@
-// NAS 업로드 현황 (작업 현황 화면 'NAS 업로드' 카드 · 사이드바 'NAS 업로드')
+// NAS 업로드 현황 (사이드바 메뉴 'NAS 업로드' 페이지 · 사이드바 'NAS 업로드' 진행 표시)
 // 업로드는 한 번에 하나씩 진행됩니다: 올리는 중 1개 + 순서 대기. 10초마다 갱신합니다.
 let upBusy=false,upDoneOpen=false,upWaitOpen=true,upBadOpen=true;
 const upTime=t=>t?new Date(t*1000).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}):'—';
@@ -18,9 +18,10 @@ function renderUploads(d){
    ||'<div class="actSub">순서를 기다리는 중</div>';
   if(s.remaining)$('upBody').innerHTML+='<div class="actSub">남은 양 '+fmtBytes(s.remaining)+'</div>';
  }
- // 작업 현황 카드
- $('uploadQueue').classList.toggle('hidden',!d.available||!items.length);
- if(!d.available||!items.length)return;
+ // NAS 업로드 페이지(따로 분리된 페이지라 기록이 없어도 카드는 보이고 안내만 바꿉니다)
+ if(!d.available||!items.length){
+  $('uploadSummary').textContent=!d.available?'이 PC의 업로드 기록을 읽을 수 없습니다':'최근 24시간 업로드 기록이 없습니다';
+  $('uploadBody').innerHTML='';return}
  $('uploadSummary').textContent=[cur.length?'올리는 중 '+cur.length+'개':'',wait.length?'순서 대기 '+wait.length+'개':'',bad.length?'실패 '+bad.length+'개':'','오늘 완료 '+(s.done_today||0)+'개',
   live&&s.remaining?'남은 양 '+fmtBytes(s.remaining)+(s.eta!=null?' (지금 속도면 '+upLeft(s.eta)+')':''):''].filter(Boolean).join(' · ')||'진행 중인 업로드 없음';
  if(!$('uploadQueue').open)return;
@@ -48,6 +49,7 @@ async function loadUploads(){
  finally{upBusy=false}
 }
 $('uploadQueue').ontoggle=()=>{if(upLast)renderUploads(upLast)};
-function openUploads(){show('jobs');$('uploadQueue').open=true;if(upLast)renderUploads(upLast);$('uploadQueue').scrollIntoView({behavior:'smooth',block:'start'})}
+// 페이지를 열 때 바로 새로 받아 그립니다(사이드바 표시용으로 받아 둔 값이 있으면 먼저 보여 줌).
+function openUploads(){if(page!=='uploads'){show('uploads');return}$('uploadQueue').open=true;if(upLast)renderUploads(upLast);loadUploads()}
 $('upNow').onclick=openUploads;$('upNow').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openUploads()}};
 setInterval(loadUploads,10000);document.addEventListener('visibilitychange',loadUploads);
