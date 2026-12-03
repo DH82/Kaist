@@ -6,6 +6,8 @@ FROM apache/airflow:3.3.2-python3.12 AS airflow
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-client ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY --chown=airflow:root code/ /opt/kaist/
+# UI의 손 형상 프로필 검사(hand_shape.py)가 쓰는 모듈. UI 이미지에는 pipeline/이 없습니다.
+COPY --chown=airflow:root pipeline/current/project/00_scripts/hand_profile.py /opt/kaist/platform/hand_profile.py
 COPY deploy/healthcheck.py /opt/kaist-healthcheck.py
 USER airflow
 

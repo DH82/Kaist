@@ -102,7 +102,8 @@ def _import(name, folder):
 
 
 def hand_profile():
-    return _import('hand_profile', SCRIPTS)
+    # Docker UI 이미지에는 pipeline/ 폴더가 없어 platform/ 옆 복사본(Dockerfile COPY)을 씁니다(표준 라이브러리만 사용).
+    return _import('hand_profile', SCRIPTS if (SCRIPTS / 'hand_profile.py').is_file() else HERE)
 
 
 def gpu_slots():
