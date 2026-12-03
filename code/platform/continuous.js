@@ -216,9 +216,9 @@ async function loadContMano(force=false){
  finally{contManoBusy=false}
 }
 async function contManoRun(list,what){
- const runs=list.slice(0,100);if(!runs.length||contManoStarting)return;
+ const runs=list.slice();if(!runs.length||contManoStarting)return;
  const redo=$('contManoRedo').checked;
- if(!await uiConfirm(what+' '+runs.length+'개를 3D 복원 일괄 실행합니다(3D 복원 → MANO → 저장).'+(list.length>runs.length?'\n(한 번에 최대 100개 · 나머지 '+(list.length-runs.length)+'개는 다음에 실행하세요)':'')+(redo?'\n업데이트 전 코드로 만든 3D 결과는 3D 복원부터 다시 합니다(이전 결과 보관).':'')+'\n\n실행할까요?'))return;
+ if(!await uiConfirm(what+' '+runs.length+'개를 3D 복원 일괄 실행합니다(3D 복원 → MANO → 저장).'+(redo?'\n업데이트 전 코드로 만든 3D 결과는 3D 복원부터 다시 합니다(이전 결과 보관).':'')+'\n\n실행할까요?'))return;
  contManoStarting=true;$('contManoToday').disabled=$('contManoAll').disabled=true;
  try{
   const r=await api('/api/pc1/mano',{method:'POST',body:JSON.stringify({runs,redo_3d:redo})});
@@ -231,3 +231,41 @@ $('contManoToday').onclick=()=>contManoRun(contMano.today,'오늘('+localDateKey
 $('contManoAll').onclick=()=>contManoRun(contMano.all,'일괄 실행 대기 에피소드 전체');
 $('contManoOpen').onclick=()=>{show('jobs');$('manoQueue').open=true;if(typeof loadMano==='function'){loadMano();loadManoLog()}};
 setInterval(()=>{if(page==='run'&&!document.hidden)loadContMano()},10000);
+
+// ---- 실행 대기열: 동시 실행 2개가 차 있을 때 '파이프라인 실행'으로 넣은 작업. 자리가 나면 서버가 순서대로 자동 시작 ----
+let runQueueBusy=false;
+function runQueueHtml(q){
+ return q.map(r=>{
+  const what=r.kind==='retry'?'실패 단계 다시 실행 ('+escape(r.stage||'')+'부터)':escape(r.sam_prompt||'')+(r.target_fps?' · '+r.target_fps+'fps':'');
+  const head='<b>'+escape(r.raw_episode)+'</b> <span class="help">· '+what+' · '+escape(r.operator)+'</span>';
+  let st,act='';
+  if(r.state==='waiting'){st='<span class="badge">대기 '+r.position+'번째</span>';if(r.mine)act='<button type="button" class="smallbtn" data-runq-cancel="'+r.id+'">빼기</button>'}
+  else{st='<span class="badge failed">시작 실패</span> <span class="help">'+escape(r.error||'')+'</span>';if(r.mine)act='<button type="button" class="smallbtn" data-runq-retry="'+r.id+'">다시 시도</button><button type="button" class="smallbtn" data-runq-cancel="'+r.id+'">빼기</button>'}
+  return '<div class="contQRow"><div>'+head+'<div>'+st+'</div></div><div class="contQAct">'+act+'</div></div>';
+ }).join('');
+}
+async function loadRunQueue(force=false){
+ if((runQueueBusy&&!force)||!currentUser||document.hidden)return;runQueueBusy=true;
+ try{
+  const d=await api('/api/run/queue?worker_id='+encodeURIComponent(selectedWorker()));
+  const q=d.queue||[],prev=$('runQueue').dataset.ids||'',ids=q.filter(r=>r.state==='waiting').map(r=>r.id).join(',');
+  // 내가 넣은 항목이 대기열에서 빠졌으면(시작됨) 알려 줍니다.
+  if(prev&&!force){const now=new Set(q.map(r=>String(r.id)));const gone=prev.split(',').filter(id=>id&&!now.has(id));if(gone.length)notice('실행 대기열에서 '+gone.length+'개 작업이 시작되었습니다. 작업 현황에서 확인하세요.')}
+  $('runQueue').dataset.ids=ids;
+  $('runQueueBox').hidden=!q.length;
+  const html=runQueueHtml(q);if($('runQueue').dataset.snap!==html){$('runQueue').dataset.snap=html;$('runQueue').innerHTML=html}
+ }catch(e){}
+ finally{runQueueBusy=false}
+}
+$('runQueue').addEventListener('click',async e=>{
+ const c=e.target.closest('[data-runq-cancel]'),r=e.target.closest('[data-runq-retry]');if(!c&&!r)return;
+ const b=c||r;b.disabled=true;
+ try{
+  if(c){if(!await uiConfirm('이 작업을 실행 대기열에서 뺄까요?'))return b.disabled=false;const d=await api('/api/run/queue/cancel',{method:'POST',body:JSON.stringify({id:+c.dataset.runqCancel})});notice(d.episode+' · 실행 대기열에서 뺐습니다.')}
+  else{await api('/api/run/queue/retry',{method:'POST',body:JSON.stringify({id:+r.dataset.runqRetry})});notice('실행 대기열 맨 뒤에 다시 넣었습니다.')}
+  $('runQueue').dataset.ids='';await loadRunQueue(true);
+ }catch(err){notice(err.message,true);b.disabled=false}
+});
+setInterval(()=>{if(page==='run')loadRunQueue()},10000);
+$('gpu').addEventListener('change',()=>{$('runQueue').dataset.ids='';loadRunQueue(true)});
+setTimeout(()=>loadRunQueue(true),2500);
