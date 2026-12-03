@@ -52,7 +52,7 @@ for worker_id,mode,dag_id in dag_entries():
 # 3D 복원 일괄 실행: 낮 실행(추적 검수까지 끝남)을 선택한 순서로 3D 복원 → MANO → 저장까지 이어갑니다.
 with DAG(BATCH_DAG, schedule=None, catchup=False, max_active_runs=1,
          start_date=datetime(2026,1,1,tzinfo=timezone.utc), tags=['kaist', DEFAULT_WORKER],
-         params={'sources': Param(type='array', minItems=1, maxItems=100),
+         params={'sources': Param(type='array', minItems=1),
                  # 이미 3D 복원까지 끝난 에피소드 중 업데이트 전 코드로 만든 것도 3D 복원부터 다시 함
                  'redo_3d': Param(True, type='boolean')},
          default_args={'pool':worker(DEFAULT_WORKER,False)['pool'],'retries':0}) as mano_batch:
