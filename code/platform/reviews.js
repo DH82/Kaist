@@ -167,7 +167,7 @@ async function hcDecide(decision){
  else{data.checked_views=Array(8).fill($('hcTrackingReviewed').checked);data.checked=[...document.querySelectorAll('.hcEventCheck')].map(c=>c.checked)}
  try{
   const result=await hcRequest(hcPath+'/decision',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(data)});
-  $('hcResult').textContent=result.message;$('hcSpotNav')?.remove();hcMeta.approval.status=result.status;if(result.status==='approved')hcFollowStart();hcStatus(result.status==='approved'?(hcStage==='mask'?'승인 완료. 확인이 끝나는 대로 추적을 시작합니다.':'승인 완료. 추적 검수까지만 실행한 작업은 \'3D 복원 대기\'가 되어 3D 복원 일괄 실행에서 이어지고, 전체 실행은 바로 3D 복원으로 넘어갑니다.'):'보류되었습니다. 후속 단계는 대기합니다.');loadJobs();
+  $('hcResult').textContent=result.message;$('hcSpotNav')?.remove();hcMeta.approval.status=result.status;if(result.status==='approved')hcFollowStart();if(result.status==='approved')[2500,7000].forEach(ms=>setTimeout(()=>{if(typeof loadJobs==='function')loadJobs();if(typeof refreshRawBoard==='function')refreshRawBoard(true);if(typeof loadActivity==='function')loadActivity()},ms));hcStatus(result.status==='approved'?(hcStage==='mask'?'승인 완료. 확인이 끝나는 대로 추적을 시작합니다.':'승인 완료. 추적 검수까지만 실행한 작업은 \'3D 복원 대기\'가 되어 3D 복원 일괄 실행에서 이어지고, 전체 실행은 바로 3D 복원으로 넘어갑니다.'):'보류되었습니다. 후속 단계는 대기합니다.');loadJobs();
  }catch(e){
   // 누락·빈 마스크로 승인이 거부되면 서버가 붙인 위치 목록([빈마스크:카메라,대상,프레임;...])으로 이동 버튼을 보여 주고 첫 위치로 이동합니다.
   const spots=hcParseMaskSpots(e.message);

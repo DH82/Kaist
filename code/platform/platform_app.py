@@ -34,6 +34,33 @@ def call(method,path,**kwargs):
 def forget_status_view():
  with _status_view_lock:_status_view.clear()
 
+# 화면 표시용 단계 상태는 Worker에 묻지 않고 이 PC Worker 작업 폴더(jobs/<id>/status.json)를 바로 읽습니다.
+# Worker의 상태 조회는 건마다 runner.py를 새로 띄워 1건 35~95ms가 걸리고, RAW 목록·작업 현황은 줄마다 최대 5번을
+# 차례로 물어 새로고침이 5~17초 걸렸습니다(2026-12-03). 폴더 위치는 runner.folder()와 같은 규칙입니다.
+# 진행 중(queued·running)이면 Worker가 프로세스 생존 확인(사라졌으면 interrupted로 바꿈)을 해야 하므로 Worker에 묻습니다.
+# 다른 PC Worker·폴더를 못 읽는 경우도 None → Worker에 물음. 실행·판단 경로는 그대로 Worker에 묻습니다.
+def local_job_status(stage,run_id,conf,worker_id=None):
+ if worker_id not in (None,DEFAULT_WORKER):return None
+ try:
+  root=worker_jobs_dir()
+  if not root or not root.is_dir():return None
+  req=request_for(stage,run_id,conf)
+  d=root/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
+  f=d/'status.json'
+  if not f.exists():return {'state':'not_started'}
+  st=json.loads(f.read_text())
+ except (OSError,ValueError,KeyError,TypeError):return None
+ if not isinstance(st,dict) or st.get('state') in (None,'queued','running'):return None
+ return st
+
+def display_status(stage,run_id,conf,worker_id=None,timeout=15):
+ """표시용 단계 상태(기억하지 않음): 작업 폴더에서 읽고, 못 읽거나 진행 중이면 Worker에 묻습니다."""
+ st=local_job_status(stage,run_id,conf,worker_id)
+ if st is not None:return st
+ kw={'json':request_for(stage,run_id,conf),'timeout':timeout}
+ if worker_id:kw['worker_id']=worker_id
+ return _worker_call('POST','/worker/jobs/status',**kw)
+
 def job_status_view(stage,run_id,conf,active=False,worker_id=None,timeout=None):
  """표시용 Worker 단계 상태(위 설명 참고). active: 일괄 실행 중이라 곧 바뀔 수 있는 에피소드."""
  key=(worker_id or DEFAULT_WORKER,stage,run_id);now=time.monotonic()
@@ -42,7 +69,7 @@ def job_status_view(stage,run_id,conf,active=False,worker_id=None,timeout=None):
  kw={'json':request_for(stage,run_id,conf)}
  if worker_id:kw['worker_id']=worker_id
  if timeout:kw['timeout']=timeout
- st=_worker_call('POST','/worker/jobs/status',**kw)
+ st=local_job_status(stage,run_id,conf,worker_id) or _worker_call('POST','/worker/jobs/status',**kw)
  state=st.get('state')
  ttl=STATUS_VIEW_TTL.get(state,STATUS_VIEW_ACTIVE_TTL)   # queued·running 등은 짧게
  if active and state!='success':ttl=min(ttl,STATUS_VIEW_ACTIVE_TTL)
@@ -222,6 +249,24 @@ def refresh_review_queue(pc,gen):
    review_queue_cache[worker_id]=(time.monotonic()+10,cached[1],cached[2])
  finally:
   state['refreshing'].discard(worker_id)
+
+# 검수 승인 직후 Airflow가 승인 단계를 끝내고 다음 단계를 시작하기까지 몇 초가 걸립니다. 그 사이 목록이 그대로
+# '… 승인 대기'로 보이면 작업자가 승인이 안 된 줄 압니다(2026-12-03). 승인한 에피소드·단계를 잠깐 기억해
+# RAW 목록·작업 현황에 '승인 완료 · 다음 단계 준비 중'으로 보여 주고, 표시용 상태 캐시를 비워 바로 새 상태를 읽게 합니다.
+# 표시 전용: 실행·판단에는 쓰지 않습니다.
+APPROVED_SHOW_S=90
+_approved_recent={}
+def state_is_gate(task):
+ return task['task_id'] in ('mask_approved','tracking_approved') and task['state'] not in ('failed','up_for_retry')
+
+def mark_approved(episode,stage):
+ _approved_recent[(episode,stage)]=time.monotonic()
+ forget_status_view()
+ with _tasks_view_lock:_tasks_view.clear()
+
+def just_approved(episode,stage):
+ t=_approved_recent.get((episode,stage))
+ return bool(t and time.monotonic()-t<APPROVED_SHOW_S)
 
 def nudge_gate(worker_id,episode,stage):
  """검수 승인 직후 그 에피소드 실행의 승인 대기 센서(mask_approved/tracking_approved)를 바로 다시 확인하게 합니다.
@@ -1025,7 +1070,7 @@ def recon_done(run):
  if run_id in RECON_DONE:return True
  hit=_recon_seen.get(run_id)
  if hit and time.monotonic()-hit<120*(1+(hash(run_id)%50)/100):return False
- try:ok=call('POST','/worker/jobs/status',json=request_for('reconstruct',run_id,run['conf']),timeout=15)['state']=='success'
+ try:ok=display_status('reconstruct',run_id,run['conf'])['state']=='success'
  except (httpx.HTTPError,OSError,ValueError):ok=False
  if ok:RECON_DONE.add(run_id)
  else:_recon_seen[run_id]=time.monotonic()
@@ -1074,7 +1119,7 @@ def fail_reason_of(run,key=None):
  try:
   if not key:
    for stage in reversed(BATCH_STAGES):
-    st=call('POST','/worker/jobs/status',json=request_for(stage,run_id,conf),timeout=15)
+    st=display_status(stage,run_id,conf)
     if st['state']=='not_started':continue
     if st['state'] not in ('failed','interrupted') or st.get('stopped_by_user'):return None
     key=fail_key(stage,st);break
@@ -1313,6 +1358,8 @@ def jobs(req:Request):
       entry['review_stage']=review_stage
       entry['review_invalidated']=t['state']=='success' and approval.get('status')=='needs_approval'
       entry['review_required']=entry['review_invalidated'] or needs_hc(t['state'],prior.get('state'),approval,entry.get('worker_state'))
+      if t['state']!='success' and just_approved(item['episode'],t['task_id']) and not entry['review_invalidated']:
+       entry['review_required']=False;entry['approved_pending']=True
      item['tasks'].append(entry)
     if mode=='raw' and r['state']=='success':item['prepared_path']='03_prepared/'+item['episode']
    if r['dag_run_id'] in deferred:
@@ -1328,7 +1375,7 @@ def jobs(req:Request):
      # MANO 일괄 실행 단계(손·검사·저장)도 단계 목록과 로그 창에 보이도록 Worker 상태를 붙입니다.
      if detailed:
       for stage in MANO_STAGES:
-       try:st=call('POST','/worker/jobs/status',json=request_for(stage,r['dag_run_id'],r.get('conf',{})),worker_id=wid,timeout=15)
+       try:st=display_status(stage,r['dag_run_id'],r.get('conf',{}),worker_id=wid)
        except (httpx.HTTPError,OSError,ValueError):break
        state={'success':'success','running':'running','queued':'queued','failed':'failed','interrupted':'failed'}.get(st['state'])
        entry={'task':stage,'state':state,'worker_state':st['state'],'mano':True}
@@ -1486,6 +1533,7 @@ async def review_proxy(path:str,req:Request):
    except ValueError:approve=False
    if approve:
     stage='tracking_approved' if gate.group(2) else 'mask_approved'
+    mark_approved(gate.group(1),stage)
     async def nudge():
      try:
       runs=await asyncio.to_thread(nudge_gate,wid,gate.group(1),stage)
@@ -1783,13 +1831,23 @@ def raw_episodes(req:Request):
    else:
     tasks=run_tasks_view(dag,r['dag_run_id'])
     active=next((t for t in tasks if t['state']=='failed'),None) or next((t for t in tasks if t['state'] in ('running','up_for_reschedule','up_for_retry')),None)
-    if active:
+    gate_ep=(r.get('conf') or {}).get('episode_id') or ep
+    if active and state_is_gate(active) and just_approved(gate_ep,active['task_id']):
+     progress=labels[active['task_id']]+' · 승인 완료 · 다음 단계 준비 중'
+    elif active:
      label=labels.get(active['task_id'],active['task_id']);state=active['state']
      progress=label+(' · 실패' if state=='failed' else ' · 재시도 대기' if state=='up_for_retry' else ' · 승인 대기' if active['task_id'] in ('mask_approved','tracking_approved') else ' · 진행 중')
      if state not in ('failed','up_for_retry'):
       gate={'mask_approved':'mask','tracking_approved':'tracking'}.get(active['task_id'])
       if active['task_id']=='sam_settings_ready' and not (r.get('conf') or {}).get('sam_settings_confirmed'):gate='sam'
-    else:progress='실패' if r['state']=='failed' else '실행 대기'
+    elif r['state']=='failed':progress='실패'
+    else:
+     # 앞 단계가 끝나고 다음 단계가 아직 시작 전(Airflow가 예약하는 몇 초): '실행 대기'로 보이면 처음부터 다시 기다리는 줄 압니다.
+     done_ids={t['task_id'] for t in tasks if t['state'] in ('success','skipped')}
+     nxt=next((k for k in labels if k not in done_ids and any(t['task_id']==k for t in tasks)),None)
+     if nxt and done_ids and nxt in ('mask_approved','tracking_approved') and just_approved(gate_ep,nxt):progress=labels[nxt]+' · 승인 완료 · 다음 단계 준비 중'
+     elif nxt and done_ids:progress=labels[nxt]+' · 시작 준비 중'
+     else:progress='실행 대기'
     q=rq['retries'].get(r['dag_run_id'])
     if q and r['state']=='failed':progress=labels.get(q['stage'],q['stage'])+' · 다시 실행 대기열 '+str(q['position'])+'번째';gate=None
    # 검수·설정은 담당자 본인(또는 관리자)만 할 수 있으므로 그때만 바로가기를 줍니다. 검수 화면은 실행의 에피소드 이름으로 엽니다.
