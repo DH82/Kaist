@@ -580,6 +580,7 @@ def list_profiles(fresh=False):
     try:
         hp = hand_profile()
         for p in sorted(PROFILES.glob('*.json')):
+            if p.name == 'settings.json': continue   # 켜기·자동 지정 설정(프로필 아님)
             try:
                 prof, digest = hp.load(p, ())
                 out['profiles'].append({'id': prof['profile_id'], 'sha256': digest, 'created': prof.get('created'), 'method': prof.get('method'),
@@ -629,7 +630,7 @@ def profile_marks(pc):
     """화면 표시용(MANO beta 화면을 끈 PC에서도): {'assignments': {RAW: 프로필 ID}, 'rules': [...], 'enabled': 이 PC 적용 여부}.
     지정 파일과 NAS settings.json(Worker kaist_runtime.py가 읽는 같은 파일)만 읽고, 15초 동안 기억합니다."""
     if _marks_cache['value'] and time.time() - _marks_cache['at'] < 15: return _marks_cache['value']
-    out = {'assignments': {}, 'rules': [], 'enabled': False}
+    out = {'assignments': {}, 'rules': [], 'released': [], 'profiles': [], 'enabled': False}
     try:
         for p in ASSIGN.glob('ep_*.json'):
             try: out['assignments'][p.stem] = str(json.loads(p.read_text()).get('profile') or '')
@@ -640,12 +641,52 @@ def profile_marks(pc):
         cfg = json.loads(s.read_text()) if s.is_file() else {}
         pcs = cfg.get('enabled_pcs') or []
         out['enabled'] = pcs == 'all' or str(pc or '').lower() in [str(x).lower() for x in pcs]
+        out['profiles'] = []
+        for p in sorted(PROFILES.glob('*.json')):
+            if p.name == 'settings.json' or not PID.fullmatch(p.stem): continue
+            try:
+                d = json.loads(p.read_text())
+                if d.get('profile_id') == p.stem and len((d.get('betas') or {}).get('right') or []) == 10:
+                    out['profiles'].append({'id': p.stem, 'size': d.get('hand_size'), 'note': d.get('note', '')})
+            except (OSError, ValueError): pass
         out['rules'] = [{'raw_prefix': str(r.get('raw_prefix') or ''), 'profile': str(r.get('profile') or '')}
                         for r in cfg.get('auto_assign') or [] if r.get('raw_prefix') and r.get('profile')]
     except (OSError, ValueError):
         pass
     _marks_cache.update(at=time.time(), value=out)
     return out
+
+
+def rule_for(raw):
+    """NAS settings.json 자동 지정 규칙 중 RAW 이름 앞부분이 맞는 프로필 ID(없으면 None). Worker kaist_runtime과 같은 규칙."""
+    try:
+        s = PROFILES / 'settings.json'
+        for r in (json.loads(s.read_text()).get('auto_assign') or []) if s.is_file() else []:
+            if r.get('raw_prefix') and r.get('profile') and raw.startswith(str(r['raw_prefix'])): return str(r['profile'])
+    except (OSError, ValueError): pass
+    return None
+
+
+def apply_choice(raw, choice, who):
+    """실행할 때 고른 손 형상을 RAW 지정에 남깁니다. choice: 프로필 ID 또는 ''(에피소드마다 β 보정).
+    ''인데 자동 지정 규칙에 맞는 RAW는 해제 기록(assign/history)을 남겨 Worker가 다시 자동 지정하지 않게 합니다."""
+    if not EP.fullmatch(raw): raise UserError('잘못된 RAW 에피소드입니다.')
+    path = ASSIGN / f'{raw}.json'
+    cur = None
+    if path.exists():
+        try: cur = json.loads(path.read_text())
+        except (OSError, ValueError): cur = None
+    if choice:
+        if cur and cur.get('profile') == choice and cur.get('sha256') == sha256(PROFILES / f'{choice}.json'): return cur
+        return assign(raw, choice, who)
+    if path.exists(): return assign(raw, None, who)
+    hist = ASSIGN / 'history'
+    if rule_for(raw) and not any(hist.glob(raw + '.*.json')):
+        hist.mkdir(parents=True, exist_ok=True)
+        (hist / f'{raw}.{time.strftime("%Y%m%d_%H%M%S")}.json').write_text(json.dumps(
+            {'profile': None, 'opt_out': True, 'removed_by': who, 'removed_at': time.time(), 'note': '실행할 때 에피소드마다 β 보정을 고름(자동 지정 안 함)'}, ensure_ascii=False))
+    _profile_cache['at'] = 0; _marks_cache['at'] = 0
+    return {'episode': raw, 'profile': None}
 
 
 def assign(raw, pid, who):
@@ -658,14 +699,14 @@ def assign(raw, pid, who):
             hist = ASSIGN / 'history'; hist.mkdir(exist_ok=True)
             (hist / f'{raw}.{time.strftime("%Y%m%d_%H%M%S")}.json').write_text(json.dumps(dict(old, removed_by=who, removed_at=time.time()), ensure_ascii=False))
             path.unlink()
-        _profile_cache['at'] = 0
+        _profile_cache['at'] = 0; _marks_cache['at'] = 0
         return {'episode': raw, 'profile': None}
     if not PID.fullmatch(pid) or not (PROFILES / f'{pid}.json').is_file(): raise UserError(f'프로필 {pid}이(가) 없습니다.')
     hand_profile().load(PROFILES / f'{pid}.json')   # 오른손 β 10개·형식 검사
     record = {'profile': pid, 'sha256': sha256(PROFILES / f'{pid}.json'), 'by': who, 'at': time.time(),
               'at_text': datetime.datetime.now().astimezone().isoformat(timespec='seconds')}
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp'); tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1)); tmp.replace(path)
-    _profile_cache['at'] = 0
+    _profile_cache['at'] = 0; _marks_cache['at'] = 0
     return {'episode': raw, **record}
 
 

@@ -72,7 +72,7 @@ cd code/platform && python3 -I -c "import sys;sys.path.insert(0,'.');import flee
 | `KAIST_MANO_CUDA_GRAPH` | Worker 환경 | `0`이면 MANO 피팅 CUDA graph를 끄고 예전 루프로 실행 |
 | `nas_upload_limit.json` | Worker 설정 폴더(컨테이너 안 `…/airflow/config/`, override로 마운트) | 있을 때만 정한 시간대에 NAS 업로드 속도 제한. 예: `{"mb_per_s": 8, "from": "09:30", "to": "18:30", "weekdays_only": true}` |
 | `"hand_profiles": true` | Worker 설정 json | 사람별 손 형상 프로필 적용. 없으면 에피소드마다 손 형상(β) 보정 |
-| `control/hand_profiles/settings.json` | NAS | Worker 설정을 고치지 않고(실행 고정 유지) PC별로 켜기·RAW 이름 앞부분으로 자동 지정. 예: `{"enabled_pcs": ["pc1"], "auto_assign": [{"raw_prefix": "ep_20261203_", "profile": "User2"}]}` (`"all"`이면 모든 PC). 자동 지정은 hands 단계에서 지정이 없고 해제 기록도 없는 RAW만 |
+| `control/hand_profiles/settings.json` | NAS | Worker 설정을 고치지 않고(실행 고정 유지) PC별로 켜기·RAW 이름 앞부분으로 자동 지정. 예: `{"enabled_pcs": ["pc1"], "auto_assign": [{"raw_prefix": "ep_20261203_", "profile": "User2"}]}` (`"all"`이면 모든 PC). 자동 지정은 hands 단계에서 지정이 없고 해제 기록도 없는 RAW만. 자세히: [hand-profile.md](hand-profile.md) |
 | `KAIST_HAND_PROFILE_UI=1` | UI 환경 | MANO beta 화면·RAW 손 형상 열·비교 화면 표시(기본 숨김) |
 | `KAIST_EXTRA_LOGIN_NAMES` | UI 환경 + 스택 `.env` | PC1~PC6 외에 허용할 로그인·PC 이름(예: 시험 스택 `PCT`) |
 | `KAIST_SESSION_COOKIE` | UI 환경 | 세션 쿠키 이름(기본 `kaist_session`). 한 PC에 UI가 둘이면 서로 다르게 |

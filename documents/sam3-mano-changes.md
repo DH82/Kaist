@@ -22,7 +22,7 @@
 | MANO 피팅 속도 | 프레임당 12.8–13.2 s (에피소드당 약 34분) | 프레임당 약 1.9 s (약 6.8배) |
 | MANO 알고리즘 | `mano-geometric-shared-shape-v6` | `…-v7` (손가락 시간 가중치 5e5→500, MediaPipe 크롭 재검출, 관절 ±4프레임 평활) |
 | MANO 보정 실패 | 멈춤 | 다른 기준 카메라·MediaPipe 재검출로 구제(`shape_rescue`) |
-| 손 형상 프로필 | — | 사람별 β 고정 기능 있음, 기본 꺼짐 |
+| 손 형상 프로필 | — | 사람별 β 고정. NAS `settings.json`으로 PC별 켜기(PC1만)·12-03 촬영분 `User2` 자동, 다른 날짜는 실행할 때 선택(PC 기본값) — [hand-profile.md](hand-profile.md) |
 
 ## 2. SAM3
 
@@ -137,6 +137,7 @@ elif stage == 'validate':
 | `c527fb1` | 11-26 | **MANO v7** (4.4) |
 | `ce6f756` | 11-26 | 손 형상 프로필 **기본 꺼짐**: UI는 `KAIST_HAND_PROFILE_UI=1`, Worker는 설정 `"hand_profiles": true`일 때만 |
 | `2604542` → `2198802` | 11-26 | MANO v8(다시점 삼각측량으로 첫 프레임 손 위치, 깊이 이미지 항)을 넣었다가 사용자 요청으로 **되돌림**. 현재 운영은 v7 |
+| `c8b6f1d` · `2ae8834` · 이번 커밋 | 12-03 | 손 형상 프로필을 NAS `control/hand_profiles/settings.json`으로 PC별 켜기·RAW 이름 앞부분 자동 지정(12-03 → `User2`), ✋ 배지, 실행 설정 '손 형상 (MANO β)' 선택과 PC 기본값. 피팅 계산은 그대로 |
 | `4b02b86` | 11-30 | HaMBA가 쓰는 ViTDet 손 검출 weight를 로컬에서 읽음(새 컨테이너마다 2.8 GB를 내려받던 문제). 피팅 계산은 그대로 |
 
 MANO 피팅 본체(`data_process_hands.py`)와 실행 스크립트(`18_fit_hands.py`)는 `2198802`(11-26) 이후 바뀌지 않았습니다. 11-30에 PC1 정식·시험 Worker 컨테이너의 두 파일 해시가 저장소와 같음을 확인했습니다(다른 PC는 확인하지 않음).

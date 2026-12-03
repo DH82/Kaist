@@ -325,7 +325,7 @@ async function rawGateOpen(e){
 let handMarks={assignments:{},rules:[],released:[],enabled:false},handMarksAt=0;
 async function loadHandMarks(force=false){
  if(!force&&Date.now()-handMarksAt<20000)return;handMarksAt=Date.now();
- try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
+ try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;handProfileView();if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
 }
 // RAW 이름 → [프로필 ID, 자동 규칙 예정 여부]. 지정 파일이 있으면 그것, 없으면 자동 지정 규칙(해제한 RAW 제외).
 function handMarkOf(raw){
@@ -339,6 +339,38 @@ function handMark(raw){
  return ' <span class="handMark'+(on?'':' off')+'" title="'+escape(tip)+'">✋ '+escape(m[0])+(on?'':' · 미적용')+'</span>';
 }
 setInterval(()=>{if(!document.hidden&&currentUser)loadHandMarks()},20000);
+// ---- 실행 설정 '손 형상 (MANO β)': 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 그 프로필, 이미 지정한 RAW는 지정값,
+// 나머지는 이 PC 기본값으로 미리 고릅니다. 실행할 때 고른 값이 RAW 지정(NAS)에 남고 Worker가 손 단계에서 씁니다. 이 PC에서 꺼져 있으면 숨깁니다.
+let handPickFor=null;
+function handProfileValue(){return $('handProfileBox').hidden?null:$('handProfile').value}
+function handProfileLabel(id){if(!id)return '에피소드마다 β 보정 (기본 방식)';const p=(handMarks.profiles||[]).find(p=>p.id===id);return p&&p.size?id+' · 손 길이 '+p.size.length+'mm':id}
+function handProfileSuggest(raw){
+ const m=handMarkOf(raw),rule=(handMarks.rules||[]).find(r=>raw&&raw.startsWith(r.raw_prefix));
+ if(m)return {id:m[0],why:m[1]||(rule&&rule.profile===m[0])?'rule':'assigned'};
+ if(raw&&(handMarks.released||[]).includes(raw))return {id:'',why:'released'};
+ return {id:(handMarks.default&&handMarks.default.profile)||'',why:'default'};
+}
+function handProfileView(force=false){
+ const box=$('handProfileBox'),profiles=handMarks.profiles||[];
+ box.hidden=!handMarks.enabled||!profiles.length;if(box.hidden)return;
+ const sel=$('handProfile'),ids=['',...profiles.map(p=>p.id)];
+ if(sel.options.length!==ids.length||[...sel.options].some((o,i)=>o.value!==ids[i]))sel.innerHTML=ids.map(id=>'<option value="'+escape(id)+'">'+escape(handProfileLabel(id))+'</option>').join('');
+ const raw=$('episode').value,sug=handProfileSuggest(raw);
+ if(force||handPickFor!==raw){sel.value=ids.includes(sug.id)?sug.id:'';handPickFor=raw}
+ const def=(handMarks.default&&handMarks.default.profile)||'',rule=(handMarks.rules||[]).find(r=>raw&&raw.startsWith(r.raw_prefix));
+ let note='이 PC 기본값: '+handProfileLabel(def)+'.';
+ if(sug.why==='rule')note=raw.replace(/^ep_(\d{4})(\d\d)(\d\d)_.*/,'$1-$2-$3')+' 촬영분은 '+sug.id+'가 기본입니다(자동 규칙).';
+ else if(sug.why==='assigned')note='이 RAW에는 '+sug.id+'가 지정돼 있습니다. '+note;
+ else if(sug.why==='released'&&rule)note='이 RAW는 자동 규칙('+rule.profile+')을 쓰지 않기로 했습니다. '+note;
+ if(sel.value!==sug.id)note+=' 지금 선택은 이 RAW에 적용됩니다.';
+ $('handProfileNote').textContent=note+' 전처리 일괄 실행·연속 모드는 자동 규칙 → 지정 → 이 PC 기본값 순으로 씁니다.';
+ $('handProfileSave').hidden=sel.value===def||(sug.why==='rule'&&sel.value===sug.id);
+}
+$('handProfile').onchange=()=>handProfileView();
+$('episode').addEventListener('change',()=>handProfileView());
+$('handProfileSave').onclick=async()=>{
+ try{const d=await api('/api/hand-profile-default',{method:'POST',body:JSON.stringify({profile:$('handProfile').value})});handMarks.default=d;notice('이 PC의 손 형상 기본값을 "'+handProfileLabel(d.profile)+'"(으)로 저장했습니다.');handProfileView()}catch(e){notice(e.message,true)}
+};
 // ---- 사람별 손 형상(MANO β) 프로필: RAW마다 지정하면 그 에피소드의 MANO 피팅이 프로필 β로 고정됩니다(NAS control/hand_profiles) ----
 let handProfiles={profiles:[],assignments:{}},handProfilesAt=0,handProfileBusy=new Set();
 // 사람별 손 형상 화면을 켠 PC에서만(index.html에 #manoBeta가 있을 때) RAW 표에 '손 형상' 열을 그립니다.

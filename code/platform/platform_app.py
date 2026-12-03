@@ -561,6 +561,7 @@ class Launch(BaseModel):
  sam_hand_mode:str='text'  # 손 분할: text(텍스트 기준선+손 ROI) 또는 point_track(첫 프레임 포인트 → 손 추적, 텍스트 손 분할 생략)
  sam_hand_points:dict|None=None
  target_fps:int=15  # 처리 fps: 15(기본 · 30fps 촬영에서 프레임을 하나 걸러 하나 사용) 또는 30(모든 프레임)
+ hand_profile:str|None=Field(default=None,max_length=64)  # 손 형상(MANO β): 프로필 ID, ''=에피소드마다 β 보정, None=자동(날짜 규칙 → 지정 → 이 PC 기본값)
  prep:bool=False  # True: RAW 전처리만 하고 'SAM3 설정 대기'에서 멈춤(분할 대상은 나중에 입력)
 
 gpu_cache={}
@@ -736,6 +737,38 @@ def set_sam_default(data:SamDefault,req:Request):
  access.audit(req,'sam-default '+data.mode)
  return sam_default_mode()
 
+# ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
+# 실행 화면에서 미리 선택되는 손 형상 프로필. ''=에피소드마다 β 보정(기존 방식). 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 규칙이 우선합니다.
+def hand_profile_default():
+ with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='hand_profile_default'").fetchone()
+ return {'profile':r['value'] if r else '','by':r['by'] if r else None,'at':r['at'] if r else None}
+
+class HandProfileDefault(BaseModel):
+ profile:str=Field(default='',max_length=64)
+
+@app.post('/api/hand-profile-default')
+def set_hand_profile_default(data:HandProfileDefault,req:Request):
+ guard(req);u=access.user(req)
+ pid=data.profile.strip()
+ if pid and pid not in [p['id'] for p in hand_shape.profile_marks(fleet.PC_ID).get('profiles') or []]:raise HTTPException(400,f'손 형상 프로필 {pid}이(가) 없습니다.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('hand_profile_default',?,?,?)",(pid,u.get('label') or u['name'],time.time()))
+ access.audit(req,'hand-profile-default '+(pid or '(episode)'))
+ return hand_profile_default()
+
+def hand_profile_choice(raw,explicit):
+ """실행할 RAW에 남길 손 형상: 프로필 ID, ''(에피소드마다 β 보정) 또는 None(손대지 않음). 이 PC에서 꺼져 있으면 None."""
+ marks=hand_shape.profile_marks(fleet.PC_ID)
+ if not marks.get('enabled'):return None
+ ids=[p['id'] for p in marks.get('profiles') or []]
+ if explicit is not None:
+  explicit=explicit.strip()
+  if explicit and explicit not in ids:raise HTTPException(400,f'손 형상 프로필 {explicit}이(가) 없습니다.')
+  return explicit
+ # 자동(일괄 실행·연속 모드·예전 화면): 날짜 규칙이나 이미 지정한 RAW는 그대로, 아니면 이 PC 기본값
+ if hand_shape.rule_for(raw) or raw in (marks.get('assignments') or {}):return None
+ d=hand_profile_default()['profile']
+ return d if d in ids else None
+
 def object_points(value):
  # 선택 옵션: 첫 프레임 포인트(카메라 1~4 → 0~3, [x,y,label] 정규화, label 1=포함 0=제외). Worker에서도 다시 검사합니다.
  if not isinstance(value,dict) or sorted(value)!=['0','1','2','3']:raise HTTPException(400,'포인트 물체 추적은 카메라 4대 모두 첫 프레임에서 물체를 클릭해야 합니다.')
@@ -871,7 +904,12 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if bboxes:conf.update(sam_object_mode='bbox_track',sam_object_bboxes=bboxes)
    if points:conf.update(sam_object_mode='point_track',sam_object_points=points)
    if hands:conf.update(sam_hand_mode='point_track',sam_hand_points=hands)
+  hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
+  if hand_choice is not None:
+   # 손 형상 선택을 RAW 지정(NAS control/hand_profiles/assign)에 남깁니다. Worker가 손 단계에서 읽습니다.
+   try:hand_shape.apply_choice(data.episode_id,hand_choice,access.user(req)['name'])
+   except (hand_shape.UserError,OSError) as e:raise HTTPException(409,'손 형상 지정 실패: '+str(e))
   ensure_worker_pool(pc)
   local_api('PATCH',f'/api/v2/dags/{dag}',json={'is_paused':False})
   now=datetime.now(timezone.utc);run='ui_'+now.strftime('%Y%m%dT%H%M%S_')+secrets.token_hex(3)
@@ -3692,7 +3730,7 @@ hand_shape.setup(app,guard,access,CSRF)
 def hand_profile_marks(req:Request):
  """RAW 목록·작업 현황의 '✋ 손 형상' 표시용. MANO beta 화면을 끈 PC에서도 씁니다(읽기 전용)."""
  guard(req)
- return hand_shape.profile_marks(fleet.PC_ID)
+ return {**hand_shape.profile_marks(fleet.PC_ID),'default':hand_profile_default()}
 
 # ==== 실행 대기열 ====
 # '파이프라인 실행'을 눌렀는데 그 PC의 동시 실행(MAX_PARALLEL_RUNS개)이 모두 차 있으면 거절하지 않고 여기에 넣습니다.
