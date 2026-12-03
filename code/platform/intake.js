@@ -22,6 +22,7 @@ async function scanIntake(manual){if(intakeScanning)return;intakeScanning=true;c
   if(status.error)throw new Error(status.error);
   await loadIntake()
  }catch(e){if(manual)notice(e.message,true)}finally{intakeScanning=false;if(manual)b.disabled=false}};
-setInterval(()=>{if(page==='mywork')loadIntake()},15000);
+let intakeBusy=false;
+setInterval(async()=>{if(page!=='mywork'||document.hidden||intakeBusy)return;intakeBusy=true;try{await loadIntake()}catch(e){}finally{intakeBusy=false}},15000);
 
 setInterval(()=>{if(page==='intake'&&!document.hidden&&!intakeScanning)scanIntake(false)},20000);

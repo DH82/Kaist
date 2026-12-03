@@ -223,13 +223,13 @@ async function contManoRun(list,what){
  try{
   const r=await api('/api/pc1/mano',{method:'POST',body:JSON.stringify({runs,redo_3d:redo})});
   notice(r.count+'개 에피소드의 3D 복원 일괄 실행을 시작했습니다.'+(r.redo_3d?' · 업데이트 전 3D 결과는 3D 복원부터 다시 합니다.':''));
-  if(typeof loadMano==='function'&&$('manoQueue').open)loadMano();
+  if(typeof loadMano==='function'&&page==='mano')loadMano();
  }catch(e){notice(e.message,true)}
  finally{contManoStarting=false;loadContMano(true)}
 }
 $('contManoToday').onclick=()=>contManoRun(contMano.today,'오늘('+localDateKey(new Date())+') 3D 복원 대기가 된 에피소드');
 $('contManoAll').onclick=()=>contManoRun(contMano.all,'일괄 실행 대기 에피소드 전체');
-$('contManoOpen').onclick=()=>{show('jobs');$('manoQueue').open=true;if(typeof loadMano==='function'){loadMano();loadManoLog()}};
+$('contManoOpen').onclick=()=>show('mano');
 setInterval(()=>{if(page==='run'&&!document.hidden)loadContMano()},10000);
 
 // ---- 실행 대기열: 동시 실행 2개가 차 있을 때 '파이프라인 실행'으로 넣은 작업. 자리가 나면 서버가 순서대로 자동 시작 ----

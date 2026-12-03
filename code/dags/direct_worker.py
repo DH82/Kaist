@@ -20,11 +20,30 @@ def token(worker_id=DEFAULT_WORKER):
   else:raise ValueError('GPU PC token file is not configured: '+worker_id)
  return _SECRETS[key]
 
+# Worker 주소마다 연결 하나를 만들어 두고 계속 씁니다(httpx.Client는 여러 스레드에서 같이 써도 됩니다).
+# 부를 때마다 새로 만들면 SSL 설정을 매번 다시 읽어 1번에 약 13ms씩 CPU를 써서, 목록 화면(실행마다 상태 조회)이 느려졌습니다.
+# keepalive_expiry 4초: Worker(uvicorn)가 쉬는 연결을 5초 뒤 닫으므로, 그보다 먼저 버려 닫힌 연결을 다시 쓰지 않게 합니다.
+# 쿠키는 저장하지 않습니다: 여러 사용자 요청이 같은 연결을 쓰므로, 한 사람 응답의 쿠키가 다른 사람 요청에 섞이면 안 됩니다.
+_CLIENTS={};_CLIENTS_LOCK=threading.Lock()
+
+def no_cookie_jar():
+ import http.cookiejar
+ return http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+
+def worker_client(worker_id=DEFAULT_WORKER):
+ url=worker(worker_id)['url']
+ client=_CLIENTS.get(url)
+ if client is None:
+  with _CLIENTS_LOCK:
+   client=_CLIENTS.get(url)
+   if client is None:
+    client=_CLIENTS[url]=httpx.Client(base_url=url,trust_env=False,timeout=150,cookies=no_cookie_jar(),
+                                       limits=httpx.Limits(max_connections=64,max_keepalive_connections=16,keepalive_expiry=4))
+ return client
+
 def call(method,path,worker_id=DEFAULT_WORKER,**kwargs):
- pc=worker(worker_id)
- with httpx.Client(base_url=pc['url'],trust_env=False,timeout=150) as client:
-  r=client.request(method,path,headers={'Authorization':'Bearer '+token(worker_id)},**kwargs)
-  r.raise_for_status();return r.json()
+ r=worker_client(worker_id).request(method,path,headers={'Authorization':'Bearer '+token(worker_id)},**kwargs)
+ r.raise_for_status();return r.json()
 
 def request_for(stage,run_id,params):
  req={'stage':stage,'episode':params['episode_id'],'run_id':run_id,'sam_prompt':params.get('sam_prompt',''),

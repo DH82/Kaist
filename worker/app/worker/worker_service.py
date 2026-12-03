@@ -1,4 +1,5 @@
 """Authenticated mask review, mounted inside the existing Airflow API server."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,17 @@ def config_for(dag_id):
     except RuntimeError as error:
         raise HTTPException(503, str(error)) from error
     return config
+
+
+# async 핸들러 안에서 subprocess.run을 바로 부르면 그동안 이벤트 루프가 멈춰, Worker가 모든 요청(검수 사진 포함)을
+# 한 번에 1건씩만 처리했습니다(2026-12-03: 상태 조회가 2분에 1,300~2,000건 몰려 포화, 마스크 저장 중엔 다른 사람 화면도 멈춤).
+# 하위 프로세스는 별도 스레드에서 실행합니다. 동시 실행 안전성은 각 스크립트의 파일 잠금이 맡습니다
+# (runner.py launch.lock, review_backend/mask_editor episode_lock).
+# runner.py(상태 조회 등)는 한꺼번에 몰리므로 동시에 KAIST_WORKER_RUNNER_CONCURRENCY개(기본 8)까지만 띄웁니다.
+RUNNER_SLOTS=asyncio.Semaphore(max(1,int(os.environ.get('KAIST_WORKER_RUNNER_CONCURRENCY','8'))))
+
+async def in_thread(fn,*args,**kwargs):
+    return await asyncio.to_thread(fn,*args,**kwargs)
 
 
 def backend(dag_id, episode, action, extra=(), data=None):
@@ -105,7 +117,7 @@ async def decision(dag_id: str, episode: str, request: Request, user: GetUserDep
     if not isinstance(data,dict) or data.get('decision') not in ('approve','hold'):
         raise HTTPException(400,'Invalid decision')
     data['operator']=user.get_name()
-    return backend(dag_id,episode,'decision',data=data)
+    return await in_thread(backend,dag_id,episode,'decision',data=data)
 
 
 @app.get('/dags/{dag_id}/queue', dependencies=[Depends(requires_access_dag(method='GET'))])
@@ -139,7 +151,7 @@ async def tracking_decision(dag_id: str, episode: str, request: Request, user: G
     if not isinstance(data,dict) or data.get('decision') not in ('approve','hold'):
         raise HTTPException(400,'Invalid decision')
     data['operator']=user.get_name()
-    return backend(dag_id,episode,'tracking_decision',data=data)
+    return await in_thread(backend,dag_id,episode,'tracking_decision',data=data)
 
 
 
@@ -166,7 +178,7 @@ async def edit_save(dag_id:str,episode:str,request:Request,user:GetUserDep):
     except ValueError:raise HTTPException(400,'Invalid JSON')
     if not isinstance(data,dict):raise HTTPException(400,'Invalid mask request')
     data['operator']=user.get_name()
-    return edit_backend(dag_id,episode,'save',data=data)
+    return await in_thread(edit_backend,dag_id,episode,'save',data=data)
 
 # ---- SAM3 마법봉 ----
 # sam-env에서 SAM3.1을 상주시키는 하위 프로세스(sam_wand_server.py)를 필요할 때만 띄웁니다.
@@ -281,7 +293,7 @@ async def wand_segment(dag_id:str,episode:str,request:Request,user:GetUserDep):
     except (KeyError,TypeError,ValueError):raise HTTPException(400,'Invalid wand request')
     if not points or not any(l==1 for _,_,l in points) or any(not(0<=x<=1 and 0<=y<=1) for x,y,_ in points):
         raise HTTPException(400,'포함할 위치를 한 번 이상 클릭하세요.')
-    source=edit_backend(dag_id,episode,'wand_source',['--cam',str(cam),'--frame',str(frame)])
+    source=await in_thread(edit_backend,dag_id,episode,'wand_source',['--cam',str(cam),'--frame',str(frame)])
     cfg=json.loads(config_for(dag_id).read_text())
     import asyncio
     return await asyncio.to_thread(wand.segment,cfg,{'image':source['rgb'],'points':points,'text':text,'threshold':threshold})
@@ -323,7 +335,7 @@ async def wand_track_start(dag_id:str,episode:str,request:Request,user:GetUserDe
     except (KeyError,TypeError,ValueError):raise HTTPException(400,'Invalid track request')
     if obj not in (0,1) or not points or not any(l==1 for _,_,l in points) or any(not(0<=x<=1 and 0<=y<=1) for x,y,_ in points):
         raise HTTPException(400,'포함할 위치를 한 번 이상 클릭하세요.')
-    source=edit_backend(dag_id,episode,'track_source',['--cam',str(cam),'--frame',str(frame)])
+    source=await in_thread(edit_backend,dag_id,episode,'track_source',['--cam',str(cam),'--frame',str(frame)])
     n=source['frames'];a=max(0,min(a,n-1));b=max(0,min(b,n-1))
     if a>b:a,b=b,a
     if not a<=frame<=b:raise HTTPException(400,'클릭한 프레임이 적용 구간 안에 있어야 합니다.')
@@ -491,7 +503,8 @@ async def jobs(action:str,request:Request):
     if action not in ('start','status','retry','rewind','stop','skip','sync','sync-status','sam-settings','reset','reset-status','drift','stop-all','purge','purge-status'):raise HTTPException(404)
     raw=await request.body()
     if len(raw)>8192:raise HTTPException(413)
-    r=subprocess.run(['/usr/bin/python3',str(WORKER_ROOT/'runner.py'),action],input=raw,capture_output=True,timeout=20)
+    async with RUNNER_SLOTS:
+        r=await in_thread(subprocess.run,['/usr/bin/python3',str(WORKER_ROOT/'runner.py'),action],input=raw,capture_output=True,timeout=20)
     if r.returncode:raise HTTPException(409,r.stderr.decode(errors='replace')[-1200:])
     return json.loads(r.stdout)
 
@@ -500,7 +513,8 @@ async def job_log(request:Request):
     import importlib.util
     spec=importlib.util.spec_from_file_location('runner',WORKER_ROOT/'runner.py');mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
     req=await request.json();p=mod.folder(req)/'job.log'
-    return {'log':p.read_text(errors='replace')[-16000:] if p.exists() else ''}
+    def tail():return p.read_text(errors='replace')[-16000:] if p.exists() else ''
+    return {'log':await in_thread(tail)}
 
 from output_browser import router as outputs_router
 app.include_router(outputs_router)

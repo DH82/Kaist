@@ -14,7 +14,42 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(Path(__file__).parent))
 import intake,access,re,fleet,hand_shape,fail_reason
 sys.path.insert(0,str(ROOT/'dags'))
-from direct_worker import call,token,request_for,MANO_STAGES,mano_cutoff,MANO_CUTOFF_HOUR,REDO_STAGES,REDO_LABELS,REDO_START,BATCH_STAGES,BATCH_LABELS
+from direct_worker import call,worker_client,no_cookie_jar,token,request_for,MANO_STAGES,mano_cutoff,MANO_CUTOFF_HOUR,REDO_STAGES,REDO_LABELS,REDO_START,BATCH_STAGES,BATCH_LABELS
+
+# ---- Worker 단계 상태 조회(표시용) 기억 ----
+# Worker는 상태 조회를 한 번에 1건씩 처리합니다(요청마다 runner.py를 새로 띄움). 목록 화면들(작업 현황·RAW 목록·3D 복원 대기·
+# 일괄 실행 로그·PC 관제)이 실행마다 단계별로 물어 2분에 1,300~2,000건이 몰려 Worker가 꽉 찼습니다(2026-12-03 측정).
+# 화면 표시용 조회는 결과 상태에 따라 잠깐 기억합니다. 끝난 단계(success·failed)는 사람이 다시 실행·초기화하기 전에는 바뀌지 않으므로 길게,
+# 진행 중이거나 곧 시작할 수 있는 단계는 짧게. 이 화면에서 Worker 작업을 바꾸는 요청(retry·reset·stop·skip 등)을 보내거나
+# 3D 복원 일괄 실행을 시작하면 전부 잊고 다시 묻습니다. 실행·재시도 판단에는 쓰지 말고 call()로 바로 물으세요.
+STATUS_VIEW_TTL={'success':300,'failed':120,'interrupted':120,'not_started':30,'waiting':10}
+STATUS_VIEW_ACTIVE_TTL=5   # 일괄 실행 중인 에피소드·진행 중 단계: 곧 바뀔 수 있음
+_status_view={};_status_view_lock=threading.Lock()
+_READONLY_ACTIONS=('/worker/jobs/status','/worker/jobs/sync-status','/worker/jobs/reset-status','/worker/jobs/purge-status')
+_worker_call=call
+def call(method,path,**kwargs):
+ if path.startswith('/worker/jobs/') and path not in _READONLY_ACTIONS:forget_status_view()
+ return _worker_call(method,path,**kwargs)
+
+def forget_status_view():
+ with _status_view_lock:_status_view.clear()
+
+def job_status_view(stage,run_id,conf,active=False,worker_id=None,timeout=None):
+ """표시용 Worker 단계 상태(위 설명 참고). active: 일괄 실행 중이라 곧 바뀔 수 있는 에피소드."""
+ key=(worker_id or DEFAULT_WORKER,stage,run_id);now=time.monotonic()
+ with _status_view_lock:hit=_status_view.get(key)
+ if hit and now<hit[0]:return hit[1]
+ kw={'json':request_for(stage,run_id,conf)}
+ if worker_id:kw['worker_id']=worker_id
+ if timeout:kw['timeout']=timeout
+ st=_worker_call('POST','/worker/jobs/status',**kw)
+ state=st.get('state')
+ ttl=STATUS_VIEW_TTL.get(state,STATUS_VIEW_ACTIVE_TTL)   # queued·running 등은 짧게
+ if active and state!='success':ttl=min(ttl,STATUS_VIEW_ACTIVE_TTL)
+ with _status_view_lock:
+  if len(_status_view)>5000:_status_view.clear()
+  _status_view[key]=(time.monotonic()+ttl*(1+(hash(key)%30)/100),st)   # 만료가 한꺼번에 몰리지 않게 조금씩 다르게
+ return st
 from workers import workers,worker,dag_entries,dag_worker,DEFAULT_WORKER,DAY_DAG,BATCH_DAG,MAX_PARALLEL_RUNS,POOL_SLOTS
 DIRECT_DAGS={"test":"kaist_mac_to_4090_test","pipeline":"kaist_direct_pipeline_4090","raw":"kaist_direct_raw_4090"}
 if os.environ.get('KAIST_GPU_TEST_ENABLED','true').lower()=='false':DIRECT_DAGS.pop('test')
@@ -553,6 +588,21 @@ def episode_prepared_frames(ep,cache):
   cache[ep]=n
  return cache[ep]
 
+# 작업 폴더(jobs/<id>)의 status.json·request.json을 읽은 값. status.json 수정 시각·크기가 그대로면 다시 읽지 않습니다.
+# (정식 PC1은 작업 폴더가 수천 개라, 진행 상황 표시가 5초마다 전부 다시 읽어 CPU를 많이 썼음)
+_job_status_cache={}
+def _job_status(d):
+ try:sig=(d/'status.json').stat();sig=(sig.st_mtime_ns,sig.st_size)
+ except OSError:_job_status_cache.pop(str(d),None);return None,None
+ hit=_job_status_cache.get(str(d))
+ if hit and hit[0]==sig:return hit[1],hit[2]
+ try:st=json.loads((d/'status.json').read_text())
+ except (OSError,ValueError):return None,None
+ try:rq=json.loads((d/'request.json').read_text())
+ except (OSError,ValueError):rq=None
+ if rq is not None:_job_status_cache[str(d)]=(sig,st,rq)  # request.json이 아직 없으면 기억하지 않고 다음에 다시 읽음
+ return st,rq
+
 @app.get('/api/activity')
 def activity(req:Request):
  guard(req)
@@ -561,17 +611,15 @@ def activity(req:Request):
  now=time.time();items=[];frame_cache={};ready_today=set()
  t=time.localtime(now);midnight=time.mktime((t.tm_year,t.tm_mon,t.tm_mday,0,0,0,0,0,-1))
  for d in _job_dirs():
-  try:st=json.loads((d/'status.json').read_text())
-  except (OSError,ValueError):continue
+  st,rq=_job_status(d)
+  if st is None:continue
   # 오늘(이 PC 시간대 0시 이후) 추적 검수까지 통과 = 첫 실행을 끝내 3D 복원 일괄 실행 대기가 된 에피소드(같은 에피소드 재실행은 1개로 셈)
   if st.get('stage')=='tracking_approved' and st.get('state')=='success' and (st.get('finished') or 0)>=midnight:
-   try:ready_today.add(json.loads((d/'request.json').read_text()).get('episode'))
-   except (OSError,ValueError):pass
+   if rq is not None:ready_today.add(rq.get('episode'))
    continue
   if st.get('state') not in ('running','queued') or st.get('stage') in ESTIMATE_SKIP:continue
   if now-(st.get('started') or st.get('created') or 0)>ACTIVITY_STALE_SECONDS:continue
-  try:rq=json.loads((d/'request.json').read_text())
-  except (OSError,ValueError):continue
+  if rq is None:continue
   items.append({'episode':rq.get('episode'),'stage':rq.get('stage'),'run_id':rq.get('run_id'),'state':st['state'],
                 'created':st.get('created'),'started':st.get('started') if st['state']=='running' else None,
                 'gpu_slot':st.get('gpu_slot'),'progress':st.get('progress')})
@@ -840,7 +888,8 @@ def batch_history():
 # MANO 일괄 실행은 이 PC Worker(DEFAULT_WORKER)에서만 하므로 그 PC의 전체 파이프라인 실행만 해당합니다.
 def deferred_db():
  c=access.db()
- c.execute('CREATE TABLE IF NOT EXISTS mano_deferred (run_id TEXT PRIMARY KEY,dag_id TEXT NOT NULL,at REAL)')
+ if access.schema_pending('mano_deferred'):
+  c.execute('CREATE TABLE IF NOT EXISTS mano_deferred (run_id TEXT PRIMARY KEY,dag_id TEXT NOT NULL,at REAL)');access.schema_done('mano_deferred')
  return c
 
 def deferred_runs():
@@ -929,7 +978,8 @@ def fleet_redo_apply():
 # ---- MANO 일괄 실행 대기열에서 에피소드 하나 제거 ----
 def mano_removed_db():
  c=access.db()
- c.execute('CREATE TABLE IF NOT EXISTS mano_removed (batch_run_id TEXT NOT NULL,run_id TEXT NOT NULL,episode TEXT,name TEXT,at REAL,PRIMARY KEY(batch_run_id,run_id))')
+ if access.schema_pending('mano_removed'):
+  c.execute('CREATE TABLE IF NOT EXISTS mano_removed (batch_run_id TEXT NOT NULL,run_id TEXT NOT NULL,episode TEXT,name TEXT,at REAL,PRIMARY KEY(batch_run_id,run_id))');access.schema_done('mano_removed')
  return c
 
 def mano_removed(batch_run_id=None):
@@ -997,7 +1047,7 @@ def mano_progress(run,history):
  in_batch=state in ('running','queued')
  status='not_started'
  for stage in reversed(BATCH_STAGES):
-  st=call('POST','/worker/jobs/status',json=request_for(stage,run_id,run['conf']))
+  st=job_status_view(stage,run_id,run['conf'],active=in_batch)
   status=st['state'];label=BATCH_LABELS[stage]
   if status in ('failed','interrupted'):
    _fail_seen[run_id]=fail_key(stage,st)
@@ -1076,6 +1126,16 @@ def mano_candidates(req:Request):
                'reason':fail_summary(reason)})
  return list(reversed(rows))
 
+def purge_status_view(episode):
+ """표시용 삭제 진행 상태. 삭제가 끝난(success) 항목은 다시 묻지 않고 10분 기억, 진행 중·실패는 5초.
+ (제거한 항목이 수십 개라 목록을 그릴 때마다 Worker에 항목 수만큼 물었음) 삭제를 다시 시작하면 call()이 기억을 지웁니다."""
+ key=('purge',episode);now=time.monotonic()
+ with _status_view_lock:hit=_status_view.get(key)
+ if hit and now<hit[0]:return hit[1]
+ st=worker_action('purge-status',{'episode':episode},DEFAULT_WORKER)
+ with _status_view_lock:_status_view[key]=(time.monotonic()+(600 if st.get('state')=='success' else 5),st)
+ return st
+
 @app.get('/api/pc1/mano/deleted')
 def mano_deleted(req:Request):
  """대기 목록에서 제거(데이터 삭제)한 에피소드와 삭제 진행 상태. 최근 30일."""
@@ -1086,7 +1146,7 @@ def mano_deleted(req:Request):
   if not access.allowed(req,r['episode']):continue
   if not r['dag_id']:  # 목록에서만 제외해 둔 것: 데이터는 그대로
    out.append({'run':r['run_id'],'episode':r['episode'],'by':r['name'],'at':r['at'],'state':'listed_only'});continue
-  try:st=worker_action('purge-status',{'episode':r['episode']},DEFAULT_WORKER)
+  try:st=purge_status_view(r['episode'])
   except Exception as e:st={'state':'unknown','error':str(getattr(e,'detail',e))[:200]}
   out.append({'run':r['run_id'],'episode':r['episode'],'by':r['name'],'at':r['at'],'state':st.get('state'),'bytes':st.get('bytes'),'error':st.get('error')})
  return out
@@ -1138,7 +1198,7 @@ def mano_restore(data:ManoDelete,req:Request):
 
 @app.post('/api/pc1/mano')
 def launch_mano(data:ManoSelection,req:Request):
- guard(req);update_block()
+ guard(req);update_block();forget_status_view()
  if len(set(data.runs))!=len(data.runs):raise HTTPException(400,'중복된 실행입니다.')
  if set(data.runs)&mano_excluded():raise HTTPException(409,'대기 목록에서 제거한 에피소드가 들어 있습니다. 목록을 새로고침하세요.')
  if set(data.runs)&redo_superseded(fresh=True):raise HTTPException(409,'다시 검수로 대체된 실행입니다. 이 RAW는 공용 대기열에서 새로 시작하세요.')
@@ -1175,6 +1235,21 @@ def needs_hc(state,predecessor_state,approval,worker_state=None):
 
 def run_tasks(dag,run_id):
  return local_api('GET',f'/api/v2/dags/{dag}/dagRuns/'+quote(run_id,safe='')+'/taskInstances')['task_instances']
+
+# 화면 표시 전용: 진행 중인 실행의 단계 상태를 4초 동안 기억합니다. 작업 현황·RAW 목록이 같은 실행을 묻고,
+# 탭을 여러 개 열면 같은 질문이 몇 배로 늘어 Airflow 응답을 기다리는 시간이 길어졌습니다(자동 갱신 간격 5초보다 짧게).
+# 실행·재시도 판단에는 쓰지 말고 run_tasks를 쓰세요.
+_tasks_view={};_tasks_view_lock=threading.Lock()
+def run_tasks_view(dag,run_id):
+ key=(dag,run_id);now=time.monotonic()
+ with _tasks_view_lock:
+  hit=_tasks_view.get(key)
+  if hit and now-hit[0]<4:return hit[1]
+ tasks=run_tasks(dag,run_id)
+ with _tasks_view_lock:
+  if len(_tasks_view)>2000:_tasks_view.clear()
+  _tasks_view[key]=(time.monotonic(),tasks)
+ return tasks
 
 @lru_cache(maxsize=256)
 def finished_tasks(dag,run_id,state,end_date,refresh_window):
@@ -1216,13 +1291,13 @@ def jobs(req:Request):
     elif r['state'] in ('success','failed'):
      tasks=finished_tasks(dag,r['dag_run_id'],r['state'],r.get('end_date'),int(time.monotonic()//30))
     else:
-     tasks=run_tasks(dag,r['dag_run_id'])
+     tasks=run_tasks_view(dag,r['dag_run_id'])
     item['tasks']=[]
     for t in tasks:
      entry={'task':t['task_id'],'state':t['state']}
      if t['state'] in ('up_for_reschedule','running'):
       try:
-       st=call('POST','/worker/jobs/status',json=request_for(t['task_id'],r['dag_run_id'],r.get('conf',{})),worker_id=wid,timeout=15)
+       st=job_status_view(t['task_id'],r['dag_run_id'],r.get('conf',{}),active=True,worker_id=wid,timeout=15)
        entry['worker_state']=st['state']
        if st.get('progress'):entry['progress']=st['progress']
        if st['state']=='waiting':entry['state']='review_waiting'
@@ -1355,10 +1430,8 @@ def stage_log(wid,stage,run_id,conf):
    if path.startswith(project):
     rel=path[len(project):]
     # 로그는 계속 커지므로 파일 '끝부분'만 Range 요청으로 읽습니다(텍스트 미리보기는 앞 256KB만 돌려줌).
-    pc=worker(wid)
-    with httpx.Client(base_url=pc['url'],trust_env=False,timeout=15) as client:
-     resp=client.get('/worker/outputs/file',params={'root':'project','path':rel},headers={'Authorization':'Bearer '+token(wid),'Range':'bytes=-80000'})
-     resp.raise_for_status()
+    resp=worker_client(wid).get('/worker/outputs/file',params={'root':'project','path':rel},headers={'Authorization':'Bearer '+token(wid),'Range':'bytes=-80000'},timeout=15)
+    resp.raise_for_status()
     tail=resp.content.decode('utf-8',errors='replace')
     if resp.status_code==206 and '\n' in tail:tail=tail.split('\n',1)[1]  # 잘린 첫 줄은 버림
     slines,sbars=clean_log(tail,250)
@@ -1367,6 +1440,16 @@ def stage_log(wid,stage,run_id,conf):
     out['sub']={'path':rel,'log':slines,'bars':sbars}
   except (httpx.HTTPError,HTTPException,KeyError,ValueError):pass   # 세부 로그만 생략(본 로그는 그대로 보여 줌)
  return out
+
+# 검수·결과 화면 프록시가 Worker로 보내는 연결(주소마다 하나, 계속 재사용). 요청마다 새로 만들면 SSL 설정을
+# 다시 읽느라 이벤트 루프가 1번에 약 13ms씩 멈춰, 검수 화면 사진(프레임마다 여러 장)이 몰릴 때 화면 전체가 느려졌습니다.
+_async_clients={}
+def worker_async_client(remote):
+ client=_async_clients.get(remote)
+ if client is None:
+  client=_async_clients[remote]=httpx.AsyncClient(base_url=remote,trust_env=False,timeout=120,cookies=no_cookie_jar(),
+                                                  limits=httpx.Limits(max_connections=64,max_keepalive_connections=16,keepalive_expiry=4))
+ return client
 
 @app.api_route('/kaist-review/{path:path}',methods=['GET','POST'])
 async def review_proxy(path:str,req:Request):
@@ -1387,7 +1470,7 @@ async def review_proxy(path:str,req:Request):
  headers={'Authorization':'Bearer '+token(wid),'Origin':remote,'Host':urlsplit(remote).netloc}
  for k in ['cookie','content-type','x-csrf-token','range']:
   if req.headers.get(k):headers[k]=req.headers[k]
- client=httpx.AsyncClient(base_url=remote,trust_env=False,timeout=120)
+ client=worker_async_client(remote)
  target='/kaist-review/'+path.replace('kaist_revising_gpu_4090_a',pc['review_dag'],1)
  upstream=client.build_request(req.method,target,params=req.query_params,headers=headers,content=await req.body())
  r=await client.send(upstream,stream=True)
@@ -1412,14 +1495,14 @@ async def review_proxy(path:str,req:Request):
     asyncio.get_running_loop().create_task(nudge())
  if access.user(req)['role']!='admin' and (path.endswith('/queue') or path==''):
   body=await r.aread();headers_out={k:v for k,v in r.headers.items() if k.lower() in ('set-cookie',)}
-  await r.aclose();await client.aclose()
+  await r.aclose()
   if r.status_code!=200:return Response(body,status_code=r.status_code,media_type=r.headers.get('content-type'))
   if path.endswith('/queue'):
    d=json.loads(body);d['reviews']=[x for x in d['reviews'] if access.allowed(req,x['episode'])];return Response(json.dumps(d),media_type='application/json',headers=headers_out)
   match=re.search(r"const token='([^']+)'",body.decode())
   return HTMLResponse("<script>const token='"+(match.group(1) if match else '')+"'</script>",headers=headers_out)
  response_headers={k:v for k,v in r.headers.items() if k.lower() in ('content-type','content-length','content-encoding','vary','content-range','accept-ranges','set-cookie','cache-control','content-security-policy')}
- async def close():await r.aclose();await client.aclose()
+ async def close():await r.aclose()
  return StreamingResponse(r.aiter_raw(),status_code=r.status_code,headers=response_headers,background=BackgroundTask(close))
 
 
@@ -1475,11 +1558,11 @@ async def output_proxy(action:str,req:Request):
  if action not in ('catalog','list','text','file','preview-info','preview','roots','picker'):raise HTTPException(404)
  headers={'Authorization':'Bearer '+token(wid)}
  if req.headers.get('range'):headers['Range']=req.headers['range']
- client=httpx.AsyncClient(base_url=remote,trust_env=False,timeout=90)
- upstream=client.build_request('GET','/worker/outputs/'+action,params=req.query_params,headers=headers)
+ client=worker_async_client(remote)
+ upstream=client.build_request('GET','/worker/outputs/'+action,params=req.query_params,headers=headers,timeout=90)
  r=await client.send(upstream,stream=True)
  forwarded={k:v for k,v in r.headers.items() if k.lower() in ('content-type','content-length','content-encoding','vary','content-range','accept-ranges','content-disposition','x-content-type-options','cache-control','x-frame-index')}
- async def close():await r.aclose();await client.aclose()
+ async def close():await r.aclose()
  return StreamingResponse(r.aiter_raw(),status_code=r.status_code,headers=forwarded,background=BackgroundTask(close))
 
 
@@ -1504,7 +1587,7 @@ def operator_output(action,req):
  # Preserve range and binary responses, using the same trusted Worker endpoint.
  headers={'Authorization':'Bearer '+token(wid)}
  if req.headers.get('range'):headers['Range']=req.headers['range']
- r=httpx.get(remote+'/worker/outputs/'+action,params=req.query_params,headers=headers,timeout=90,trust_env=False)
+ r=worker_client(wid).get('/worker/outputs/'+action,params=req.query_params,headers=headers,timeout=90)
  return Response(r.content,status_code=r.status_code,headers={k:v for k,v in r.headers.items() if k.lower() in ('content-type','content-range','accept-ranges','content-disposition','x-frame-index')})
 
 @app.get('/assets/outputs.js')
@@ -1698,7 +1781,7 @@ def raw_episodes(req:Request):
     if ready:gate='batch'
    elif r['state']=='success':progress='RAW 전처리 완료' if mode=='raw' else '전체 완료'
    else:
-    tasks=local_api('GET',f"/api/v2/dags/{dag}/dagRuns/"+quote(r['dag_run_id'],safe='')+'/taskInstances')['task_instances']
+    tasks=run_tasks_view(dag,r['dag_run_id'])
     active=next((t for t in tasks if t['state']=='failed'),None) or next((t for t in tasks if t['state'] in ('running','up_for_reschedule','up_for_retry')),None)
     if active:
      label=labels.get(active['task_id'],active['task_id']);state=active['state']
@@ -2292,13 +2375,13 @@ def hidden_set(data:HideRequest,req:Request):
 MANO_LABELS=dict(BATCH_LABELS)  # 3D 복원 일괄 실행 단계 표시
 MANO_ALL_STAGES=REDO_STAGES+MANO_STAGES  # 강제 종료·대기열 제거 대상(3D 복원 다시 포함)
 
-def mano_source_state(src,redo=False):
+def mano_source_state(src,redo=False,active=True):
  """일괄 실행 안 한 에피소드의 단계 상태(3D 복원 준비 → 3D 복원 → MANO 피팅 → 결과 검사 → 최종 저장).
  처음 시작 전인 단계에서 멈춰 그 뒤는 묻지 않고, 끝난 에피소드는 다시 묻지 않습니다."""
  if src['run_id'] in MANO_DONE:return {s:{'state':'success'} for s in BATCH_STAGES}
  states={}
  for stage in BATCH_STAGES:
-  st=call('POST','/worker/jobs/status',json=request_for(stage,src['run_id'],src['conf']),timeout=15)
+  st=job_status_view(stage,src['run_id'],src['conf'],active=active,timeout=15)
   states[stage]=st
   if st['state']=='not_started':
    for rest in BATCH_STAGES[BATCH_STAGES.index(stage)+1:]:states[rest]={'state':'not_started'}
@@ -2312,7 +2395,7 @@ def mano_source_state_view(src,redo,active):
  if active:return mano_source_state(src,redo)
  key=(src['run_id'],redo);hit=_mano_state_cache.get(key);now=time.monotonic()
  if hit and now<hit[0]:return hit[1]
- states=mano_source_state(src,redo)
+ states=mano_source_state(src,redo,active=False)
  if len(_mano_state_cache)>2000:_mano_state_cache.clear()
  _mano_state_cache[key]=(now+30*(1+(hash(src['run_id'])%50)/100),states)
  return states
@@ -2400,7 +2483,7 @@ def mano_remove(data:ManoRemove,req:Request):
   if not src:raise HTTPException(404,'이 일괄 실행에 없는 에피소드입니다.')
   ep=src['conf'].get('episode_id','');access.require(req,ep)
   if (data.run_id,data.source_run_id) in mano_removed(data.run_id):return {'ok':True,'episode':ep,'stopped':[],'already':True}
-  states=mano_source_state(src)
+  forget_status_view();states=mano_source_state(src)   # 판단용: 기억해 둔 표시용 상태 대신 Worker에 바로 물음
   if states['publish']['state']=='success':raise HTTPException(409,'이미 MANO까지 끝난 에피소드입니다.')
   # 3D 복원 다시 준비(결과 보관·작업 되돌리기) 중에 빼면, 준비가 끝나며 건너뜀 표시까지 되돌려 일괄 실행이 이어서 진행합니다.
   if b['conf'].get('redo_3d') and worker_action('reset-status',{'episode':ep,'run_id':src['run_id'],'start':REDO_START},DEFAULT_WORKER).get('state')=='running':
@@ -2454,9 +2537,11 @@ _published_cache=[0,[]]
 
 def fleet_db():
  c=access.db()
- c.execute('CREATE TABLE IF NOT EXISTS fleet_tasks (id TEXT PRIMARY KEY,type TEXT,payload TEXT,state TEXT,step TEXT,message TEXT,created REAL,updated REAL)')
- # 다른 PC로 이관한(또는 이관 중인) MANO 대기 실행. 여기에 있으면 이 PC의 MANO 대기·일괄 실행에서 빠집니다.
- c.execute('CREATE TABLE IF NOT EXISTS mano_transfers (run_id TEXT PRIMARY KEY,episode TEXT,target TEXT,state TEXT,task_id TEXT,at REAL)')
+ if access.schema_pending('fleet'):  # 테이블 확인은 처음 한 번만(mano_transfer_of가 대기 목록의 줄마다 부름)
+  c.execute('CREATE TABLE IF NOT EXISTS fleet_tasks (id TEXT PRIMARY KEY,type TEXT,payload TEXT,state TEXT,step TEXT,message TEXT,created REAL,updated REAL)')
+  # 다른 PC로 이관한(또는 이관 중인) MANO 대기 실행. 여기에 있으면 이 PC의 MANO 대기·일괄 실행에서 빠집니다.
+  c.execute('CREATE TABLE IF NOT EXISTS mano_transfers (run_id TEXT PRIMARY KEY,episode TEXT,target TEXT,state TEXT,task_id TEXT,at REAL)')
+  access.schema_done('fleet')
  return c
 
 def mano_transfer_of(run_id):
@@ -2475,6 +2560,7 @@ def mano_progress(run,history,fresh=False):
  if t:return ('다른 PC로 이관 중 → '+t['target'] if t['state']=='exporting' else '이관됨 → '+t['target']+' (MANO는 그 PC에서 실행)'),False
  state=history.get(run_id);now=time.monotonic();hit=_mano_progress_cache.get(run_id)
  if hit and not fresh and hit[0]==state and now<hit[1]:return hit[2]
+ if fresh:forget_status_view()   # 판단용(제거·이관): Worker에 바로 물음
  out=_mano_progress_base(run,history)
  if state:
   ttl=MANO_PROGRESS_TTL[0 if state in ('running','queued') else 1]
@@ -2687,10 +2773,12 @@ def stage_frames(root,ep):
 
 def frames_db():
  c=access.db()
- c.execute('CREATE TABLE IF NOT EXISTS episode_frames (episode TEXT PRIMARY KEY,raw_episode TEXT,synced INTEGER,prepared INTEGER,masks INTEGER,object_frames INTEGER,at REAL)')
- if 'fps' not in {r[1] for r in c.execute('PRAGMA table_info(episode_frames)')}:
-  try:c.execute('ALTER TABLE episode_frames ADD COLUMN fps INTEGER')   # 처리 fps. 없으면(이전 기록) 30
-  except sqlite3.OperationalError:pass
+ if access.schema_pending('episode_frames'):
+  c.execute('CREATE TABLE IF NOT EXISTS episode_frames (episode TEXT PRIMARY KEY,raw_episode TEXT,synced INTEGER,prepared INTEGER,masks INTEGER,object_frames INTEGER,at REAL)')
+  if 'fps' not in {r[1] for r in c.execute('PRAGMA table_info(episode_frames)')}:
+   try:c.execute('ALTER TABLE episode_frames ADD COLUMN fps INTEGER')   # 처리 fps. 없으면(이전 기록) 30
+   except sqlite3.OperationalError:pass
+  access.schema_done('episode_frames')
  return c
 
 def episode_frame_rows(job_eps=()):

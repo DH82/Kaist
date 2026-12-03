@@ -3,8 +3,22 @@ import secrets,time,json,threading,re,os
 import intake
 from fastapi import HTTPException
 
+_schema_ready=set()  # intake.db와 같은 이유: 이 테이블들도 DB 파일마다 처음 한 번만 확인합니다.
 def db():
+ path=intake.db_path();key=str(path)
+ if not path.exists():_schema_ready.discard(key);_extra_ready.clear()  # DB 파일이 새로 생기면 테이블을 다시 만듭니다.
  c=intake.db()
+ if key not in _schema_ready:_schema(c);_schema_ready.add(key)
+ return c
+
+# 다른 모듈(platform_app 등)이 같은 DB에 만드는 테이블도 처음 한 번만 확인하게 합니다.
+_extra_ready=set()
+def schema_pending(name):
+ return (str(intake.db_path()),name) not in _extra_ready
+def schema_done(name):
+ _extra_ready.add((str(intake.db_path()),name))
+
+def _schema(c):
  c.execute('CREATE TABLE IF NOT EXISTS ui_sessions (token TEXT PRIMARY KEY,name TEXT,role TEXT,expires REAL)')
  c.execute('CREATE TABLE IF NOT EXISTS episode_owners (episode TEXT PRIMARY KEY,operator TEXT)')
  c.execute('CREATE TABLE IF NOT EXISTS execution_versions (run_id TEXT PRIMARY KEY, raw_episode TEXT NOT NULL, episode TEXT UNIQUE NOT NULL, number INTEGER NOT NULL, operator TEXT NOT NULL, UNIQUE(raw_episode,number))')
@@ -18,7 +32,6 @@ def db():
  # 다시 검수(NAS control/redo): 이 PC에 반영한 표시(raw_redo)와 그때 대체된 실행(raw_redo_runs). 대체된 실행은 담당·진행 판단에서 빠집니다.
  c.execute('CREATE TABLE IF NOT EXISTS raw_redo (episode TEXT PRIMARY KEY,at REAL NOT NULL,applied REAL,runs INTEGER)')
  c.execute('CREATE TABLE IF NOT EXISTS raw_redo_runs (run_id TEXT PRIMARY KEY,raw_episode TEXT NOT NULL,at REAL)')
- return c
 
 # 로그인 이름은 PC1~PC6만 허용합니다. 이 이름(소문자)이 NAS 결과 폴더 results/pc1~pc6이 됩니다.
 PC_NAMES=tuple(f'PC{i}' for i in range(1,7))
@@ -51,6 +64,17 @@ def login(name,role):
  return token
 
 def user(req):
+ # 한 요청 안에서는 처음 확인한 로그인을 다시 씁니다(목록의 줄마다 allowed()가 불러 DB를 반복 조회했음).
+ state=getattr(req,'state',None)
+ cached=getattr(state,'kaist_user',None) if state is not None else None
+ if cached is not None:return dict(cached)
+ u=_user(req)
+ if state is not None:
+  try:state.kaist_user=dict(u)
+  except AttributeError:pass
+ return u
+
+def _user(req):
  with db() as c:r=c.execute('SELECT name,role FROM ui_sessions WHERE token=? AND expires>?',(req.cookies.get(SESSION_COOKIE,''),time.time())).fetchone()
  if r and r['role']=='admin' and r['name']==ADMIN_NAME:
   return {'name':here_pc(),'role':'admin','label':ADMIN_NAME,'admin_login':True}
@@ -66,13 +90,30 @@ def admin(req):
  if u['role']!='admin':raise HTTPException(403,'관리자만 사용할 수 있습니다.')
  return u
 
+# owners()는 목록의 줄마다(권한 확인 allowed 포함) 불립니다. DB 파일이 바뀌지 않았으면 직전에 읽은 값을 그대로 씁니다.
+# DB는 롤백 저널 방식이라 어느 연결이든 기록(commit)하면 파일 수정 시각·크기가 바뀝니다 → 그때만 다시 읽음.
+# 1초가 지나도 다시 읽습니다(시각 해상도 등으로 변화를 놓치는 경우 대비).
+_owners_cache={'sig':None,'at':0.0,'data':{}};_owners_lock=threading.Lock()
+
+def _db_signature():
+ p=intake.db_path();sig=[]
+ for f in (p,p.with_name(p.name+'-wal'),p.with_name(p.name+'-journal')):
+  try:st=f.stat();sig.append((st.st_mtime_ns,st.st_size))
+  except OSError:sig.append(None)
+ return (str(p),tuple(sig))
+
 def owners():
- with db() as c:out={r['episode']:r['operator'] for r in c.execute('SELECT * FROM episode_owners')}
- # 다시 검수로 대체된 실행은 담당 근거가 아닙니다(그 RAW는 공용 대기열로 돌아감).
- with db() as c:out.update({r['episode']:r['operator'] for r in c.execute('SELECT episode,operator FROM execution_versions WHERE run_id NOT IN (SELECT run_id FROM raw_redo_runs)')})
- # 입고 명세(metadata, 파일별 해시라 큼)는 읽지 않습니다. 이 함수는 목록의 행마다 불립니다.
- with db() as c:out.update({r['episode']:r['operator'] for r in c.execute("SELECT episode,operator FROM episodes WHERE operator IS NOT NULL AND operator!='' ORDER BY updated")})
- return out
+ with _owners_lock:
+  sig=_db_signature()
+  if sig==_owners_cache['sig'] and time.monotonic()-_owners_cache['at']<1:return dict(_owners_cache['data'])
+  with db() as c:
+   out={r['episode']:r['operator'] for r in c.execute('SELECT * FROM episode_owners')}
+   # 다시 검수로 대체된 실행은 담당 근거가 아닙니다(그 RAW는 공용 대기열로 돌아감).
+   out.update({r['episode']:r['operator'] for r in c.execute('SELECT episode,operator FROM execution_versions WHERE run_id NOT IN (SELECT run_id FROM raw_redo_runs)')})
+   # 입고 명세(metadata, 파일별 해시라 큼)는 읽지 않습니다.
+   out.update({r['episode']:r['operator'] for r in c.execute("SELECT episode,operator FROM episodes WHERE operator IS NOT NULL AND operator!='' ORDER BY updated")})
+  _owners_cache.update(sig=sig,at=time.monotonic(),data=out)
+  return dict(out)
 
 def allowed(req,episode):
  u=user(req)
