@@ -471,7 +471,7 @@ function renderJobs(){
  $('jobGroups').querySelectorAll('details[data-mano-day]').forEach(el=>el.ontoggle=()=>{const [gi,day]=el.dataset.manoDay.split('|');openManoDays.set(groups[+gi].key+'|'+day,el.open)});
  $('jobGroups').querySelectorAll('[data-open-mano]').forEach(b=>b.onclick=()=>show('mano'));
  $('jobGroups').querySelectorAll('details[data-done-day]').forEach(el=>el.ontoggle=()=>{const [gi,day]=el.dataset.doneDay.split('|');openDoneDays.set(groups[+gi].key+'|'+day,el.open)});
- $('jobGroups').querySelectorAll('[data-detail]').forEach(b=>b.onclick=()=>{const key=jobKey(jobs[Number(b.dataset.detail)]);expandedJobRuns.has(key)?expandedJobRuns.delete(key):expandedJobRuns.add(key);const index=b.dataset.detail;renderJobs();if(expandedJobRuns.has(key))loadJobs();$('jobGroups').querySelector('[data-detail="'+index+'"]')?.focus()});bindReviewLinks($('jobGroups'));bindEpisodeActions($('jobGroups'),()=>{renderJobs();loadJobs()});bindJobLogs();$('jobGroups').querySelectorAll('[data-retry]').forEach(b=>b.onclick=()=>openRetry(jobs[Number(b.dataset.retry)]));$('jobGroups').querySelectorAll('[data-reset]').forEach(b=>b.onclick=()=>openReset(jobs[Number(b.dataset.reset)]));
+ $('jobGroups').querySelectorAll('[data-detail]').forEach(b=>b.onclick=()=>{const key=jobKey(jobs[Number(b.dataset.detail)]);expandedJobRuns.has(key)?expandedJobRuns.delete(key):expandedJobRuns.add(key);const index=b.dataset.detail;renderJobs();if(expandedJobRuns.has(key))loadJobs();$('jobGroups').querySelector('[data-detail="'+index+'"]')?.focus()});bindReviewLinks($('jobGroups'));bindEpisodeActions($('jobGroups'),()=>{renderJobs();loadJobs()});bindJobLogs();$('jobGroups').querySelectorAll('[data-retry]').forEach(b=>b.onclick=()=>openRetry(jobs[Number(b.dataset.retry)]));$('jobGroups').querySelectorAll('[data-reset]').forEach(b=>b.onclick=()=>openReset(jobs[Number(b.dataset.reset)]));$('jobGroups').querySelectorAll('[data-raw-redo]').forEach(b=>b.onclick=()=>rawRedo(jobs[Number(b.dataset.rawRedo)],b));
 
 }
 let loadingJobs=false, jobsChanged=false;
@@ -501,6 +501,8 @@ function details(j){
  if(j.can_retry)html+='<p><button class="smallbtn" data-retry="'+jobs.indexOf(j)+'">↻ 실패 단계 다시 실행</button></p>';
  if(j.reset)html+='<p class="help">⟲ 단계 초기화 ('+escape(taskName[j.reset.stage]||j.reset.stage)+'부터) · '+escape({running:'진행 중',success:'완료',failed:'실패'}[j.reset.state]||j.reset.state)+(j.reset.message?' · '+escape(j.reset.message):'')+'</p>';
  if(j.reset_stages&&j.reset_stages.length&&!(j.reset&&j.reset.state==='running'))html+='<p><button class="smallbtn" data-reset="'+jobs.indexOf(j)+'">⟲ 단계 초기화 · 다시 실행</button></p>';
+ if(j.raw_redo)html+='<p class="help">⟲ 처음부터 다시 (RAW로 되돌리기) · '+escape({running:'진행 중',success:'완료',failed:'실패'}[j.raw_redo.state]||j.raw_redo.state)+(j.raw_redo.message?' · '+escape(j.raw_redo.message):'')+(j.raw_redo.state==='success'&&j.raw_redo.calfix?' · <b>11-26 보정값: 마스크 승인 뒤 교체본 적용 필요</b>':'')+'</p>';
+ if(j.can_raw_redo)html+='<p><button class="smallbtn bad" data-raw-redo="'+jobs.indexOf(j)+'" title="작업 데이터를 지우고 RAW 목록으로 되돌립니다. 같은 설정으로 계속 실패할 때 사용하세요.">⟲ 처음부터 다시 (RAW로 되돌리기)</button></p>';
  if(j.result){html+='<strong>GPU 실제 연산 확인 완료</strong><br>실행 호스트: '+escape(j.result.hostname)+'<br>GPU: '+escape(j.result.gpu)+'<br>CUDA 연산: '+(j.result.cuda_success?'정상':'실패')+'<br>서버 저장 경로: <code>'+escape(j.result.remote_result)+'</code>'}
  else if(j.tasks){
   if(j.prepared_path)html+='<strong>RAW 전처리 완료</strong><br>서버 저장 경로: <code>'+escape(j.prepared_path)+'</code><p>후속 SAM3·추적·MANO 단계는 실행하지 않았습니다.</p>';
@@ -623,6 +625,15 @@ $('resetAccept').onclick=async()=>{
  catch(e){$('resetError').textContent=e.message}
  finally{resetBusy=false;$('resetAccept').disabled=false;$('resetCancel').disabled=false;$('resetAccept').textContent='초기화하고 다시 실행'}
 };
+// ⟲ 처음부터 다시 (RAW로 되돌리기): 실패한 실행의 작업 데이터를 지우고 RAW를 처음 상태로 돌립니다(되돌릴 수 없음).
+async function rawRedo(job,b){
+ if(!job||!job.can_raw_redo)return;
+ if(!await uiConfirm(job.episode+'\n\n이 실행을 버리고 RAW를 처음 상태로 되돌립니다. 같은 설정으로 계속 실패할 때 사용하세요.\n\n· 삭제: 이 PC 작업 폴더와 NAS 작업 사본(RAW 복사본·전처리·마스크·추적·3D 결과)\n· 유지: NAS의 RAW 원본, 이미 저장된 NAS 최종 결과, 작업 현황 기록\n· RAW 목록에 "배정됨 · 실행 전"으로 돌아오고, 담당 작업자('+(job.operator||'—')+')에게 다시 배정됩니다.\n· SAM 설정(포인트 등)은 새로 해야 합니다.'+(job.raw_redo_calfix?'\n· 보정값 교체본이 있는 촬영분(11-26 등)입니다: 다시 실행해 마스크 승인 뒤 교체본을 다시 적용해야 합니다.':'')+'\n\n삭제한 작업 데이터는 되돌릴 수 없습니다. 진행할까요?',{title:'처음부터 다시 (RAW로 되돌리기)',ok:'삭제하고 RAW로 되돌리기'}))return;
+ b.disabled=true;b.textContent='되돌리는 중…';
+ try{const r=await api('/api/jobs/raw-redo',{method:'POST',body:JSON.stringify({dag_id:job.dag_id,run_id:job.run_id})});
+  notice(r.raw+' · 작업 데이터를 지우는 중입니다. 끝나면 RAW 목록에 다시 나타납니다'+(r.assigned_to?' ('+r.assigned_to+' 배정)':'')+'.'+(r.calfix?' 11-26 촬영분이라 마스크 승인 뒤 보정값 교체본을 다시 적용해야 합니다.':''));loadJobs()}
+ catch(e){notice(e.message,true);b.disabled=false;b.textContent='⟲ 처음부터 다시 (RAW로 되돌리기)'}
+}
 let retryTarget=null,retryBusy=false;
 function openRetry(job){
  if(retryBusy||!job.can_retry)return;

@@ -1314,7 +1314,7 @@ def jobs(req:Request):
   if wid not in reviews:
    reviews[wid]={(x['episode'],x['stage']):x for x in all_review_items(wid) if not x.get('unavailable')}
   return reviews[wid].get((episode,stage),{})
- history=None;deferred=deferred_runs();rq=run_queue_view()
+ history=None;deferred=deferred_runs();rq=run_queue_view();superseded=redo_superseded()
  entries=active_dags()+([(DEFAULT_WORKER,'test',DIRECT_DAGS['test'])] if 'test' in DIRECT_DAGS else [])
  for wid,mode,dag in entries:
   d=local_api('GET',f'/api/v2/dags/{dag}/dagRuns',params={'limit':JOB_LIST_LIMIT,'order_by':'-logical_date'})
@@ -1387,6 +1387,10 @@ def jobs(req:Request):
     item['reset_stages']=resettable_stages(item.get('tasks',[]))
    if r['dag_run_id'] in RESETS:item['reset']=RESETS[r['dag_run_id']]
    item['can_retry']=bool(r['state']=='failed' and (owners.get(item['episode']) or r.get('conf',{}).get('operator_id'))==user['name'] and any(t.get('state')=='failed' for t in item.get('tasks',[])))
+   # ⟲ 처음부터 다시 (RAW로 되돌리기): 진행 상황과 버튼 표시 여부
+   if r['dag_run_id'] in RAW_REDOS:item['raw_redo']=RAW_REDOS[r['dag_run_id']]
+   item['can_raw_redo']=raw_redo_allowed(r['state'],mode,owners.get(item['episode']) or r.get('conf',{}).get('operator_id'),user,r['dag_run_id'] in superseded,RAW_REDOS.get(r['dag_run_id']))
+   if item['can_raw_redo']:item['raw_redo_calfix']=calfix_pending(r.get('conf',{}).get('raw_episode_id') or item['episode'])
    if mode!='test' and summary and not detailed:
     item['tasks']=[t for t in item['tasks'] if t['state'] not in ('success','skipped')]
     item['summary_only']=True
@@ -2186,6 +2190,91 @@ def worker_action(action,payload,wid):
  r=subprocess.run(['/usr/bin/python3',str(runner),action],input=json.dumps(payload).encode(),capture_output=True,timeout=60)
  if r.returncode:raise HTTPException(409,'GPU PC 처리 실패: '+(r.stderr.decode(errors='replace').strip().splitlines() or [''])[-1][-300:])
  return json.loads(r.stdout)
+
+# ---- ⟲ 처음부터 다시 (RAW로 되돌리기): 실패한 실행의 작업 데이터를 지우고 RAW를 처음 상태로 돌립니다 ----
+# 같은 설정으로는 계속 실패하는 실행(예: 2026-12-03 SAM 물체 포인트 문제)을 작업자가 UI에서 처음부터 다시 하게 합니다.
+#  1) Worker purge: 이 PC 작업 폴더와 NAS 작업 사본의 이 에피소드만 지웁니다(RAW 원본·NAS 최종 결과는 유지, '⊘ 제거'와 같은 본체).
+#  2) 삭제가 끝나면 다시 검수 표시(NAS control/redo): 이 RAW의 예전 실행은 모든 PC에서 '대체됨'이 됩니다.
+#  3) 담당은 풀리지만, 시작 전 배정으로 원래 담당 작업자에게 다시 줍니다(포인트를 고쳐 다시 할 사람).
+# '⊘ 제거'와 달리 RAW를 제외하지 않습니다. 삭제가 실패하면 RAW로 되돌리지 않습니다(남은 데이터로 다시 시작하지 않게).
+RAW_REDOS={}  # run_id → {'state':'running'|'success'|'failed','message','at','calfix'} (작업 상세 표시용)
+RAW_REDO_POLL=2.0
+RAW_REDO_TIMEOUT=1800
+
+def raw_redo_allowed(state,mode,owner,user,superseded,progress):
+ """작업 현황에 '⟲ 처음부터 다시' 버튼을 낼지: 실패(강제 종료 포함)한 실행, 담당 작업자 또는 관리자, 아직 되돌리지 않은 것."""
+ if mode=='test' or state!='failed' or superseded:return False
+ if progress and progress.get('state') in ('running','success'):return False
+ return user['role']=='admin' or owner==user['name']
+
+def calfix_pending(raw):
+ """보정값 교체본(NAS control/calfix_*/fixes/<RAW>)이 있는 RAW: 다시 실행하면 마스크 승인 뒤 교체본을 다시 적용해야 합니다."""
+ try:return any((d/'fixes'/raw).is_dir() for d in fleet.CONTROL.glob('calfix_*'))
+ except OSError:return False
+
+class RawRedo(BaseModel):
+ dag_id:str
+ run_id:str=Field(min_length=1,max_length=250)
+
+def raw_redo_finish(run_id,ep,raw,owner,wid,who):
+ """Worker 삭제가 끝나기를 기다렸다가 RAW를 되돌립니다(백그라운드)."""
+ rec=RAW_REDOS[run_id]
+ try:
+  deadline=time.monotonic()+RAW_REDO_TIMEOUT
+  while True:
+   st=worker_action('purge-status',{'episode':ep},wid)
+   if st.get('state')=='success':break
+   if st.get('state')!='running':raise RuntimeError('작업 데이터 삭제 실패: '+str(st.get('error') or st.get('state')))
+   if time.monotonic()>deadline:raise RuntimeError('작업 데이터 삭제가 30분 안에 끝나지 않았습니다.')
+   time.sleep(RAW_REDO_POLL)
+  fleet.raw_redo_mark(raw,who,'⟲ 처음부터 다시 (작업 현황 '+run_id+')')
+  fleet_redo_apply()
+  if owner:
+   with access._assign_lock:
+    with access.db() as c:c.execute('INSERT OR REPLACE INTO raw_assignments VALUES(?,?,?,?)',(raw,owner,wid,time.time()))
+   try:fleet.raw_claim(raw)
+   except Exception:pass
+  forget('nas:claims','nas:taken','nas:started')
+  rec.update(state='success',message=f'작업 데이터 {(st.get("bytes") or 0)/1e9:.2f} GB 삭제 · RAW 목록으로 되돌림'+(f' · {owner}에게 다시 배정' if owner else ''),at=time.time())
+ except Exception as e:
+  rec.update(state='failed',message=str(getattr(e,'detail',e))[-300:],at=time.time())
+  print('처음부터 다시 실패:',run_id,rec['message'],flush=True)
+
+@app.post('/api/jobs/raw-redo')
+def raw_redo(data:RawRedo,req:Request):
+ guard(req)
+ if not fleet.available():raise HTTPException(503,'NAS가 연결되어 있어야 RAW로 되돌릴 수 있습니다(모든 PC에 반영).')
+ user=access.user(req)
+ with lock:
+  entry=next(((w,m) for w,m,d in active_dags() if d==data.dag_id),None)
+  if not entry:raise HTTPException(400,'실행 종류를 확인하세요.')
+  wid,mode=entry
+  if data.run_id in redo_superseded(fresh=True):raise HTTPException(409,'이미 RAW로 되돌린 실행입니다. 목록을 새로고침하세요.')
+  if RAW_REDOS.get(data.run_id,{}).get('state')=='running':raise HTTPException(409,'이 실행은 RAW로 되돌리는 중입니다.')
+  try:run=local_api('GET',f'/api/v2/dags/{data.dag_id}/dagRuns/'+quote(data.run_id,safe=''))
+  except (httpx.HTTPStatusError,StopIteration):raise HTTPException(404,'실행을 찾지 못했습니다. 목록을 새로고침하세요.')
+  conf=run.get('conf') or {};ep=conf.get('episode_id','');raw=conf.get('raw_episode_id') or ep
+  owner=owner_of(conf)
+  if user['role']!='admin' and owner!=user['name']:raise HTTPException(403,'본인 담당 실행만 RAW로 되돌릴 수 있습니다.')
+  if run['state']!='failed':raise HTTPException(409,'실패했거나 강제 종료된 실행만 RAW로 되돌릴 수 있습니다.')
+  reset_busy(data.run_id)
+  if active_runs(ep) or active_batch_sources(episode=ep):raise HTTPException(409,'이 에피소드의 대기·실행 중인 작업이 있습니다. 먼저 강제 종료하세요.')
+  rq=run_queue_view()
+  if data.run_id in rq['retries'] or raw in rq['launches']:raise HTTPException(409,'실행 대기열에 들어 있습니다. 대기열에서 뺀 뒤 다시 시도하세요.')
+  # 이 RAW의 더 최근 실행이 있으면 거절합니다: 다시 검수 표시는 표시 전에 시작한 실행을 모두 대체하기 때문입니다.
+  mine=run_started_at(run);gone=redo_superseded()
+  for _w,_m,dag in active_dags():
+   for r in airflow_runs(dag):
+    c=r.get('conf') or {}
+    if r['dag_run_id']!=data.run_id and r['dag_run_id'] not in gone and (c.get('raw_episode_id') or c.get('episode_id'))==raw and run_started_at(r)>=mine:
+     raise HTTPException(409,'이 RAW의 더 최근 실행('+r['dag_run_id']+')이 있습니다. 그 실행에서 진행하세요.')
+  # Worker가 실행 중인 단계·업로드·초기화를 다시 확인한 뒤 삭제를 시작합니다. 거절되면 아무것도 바꾸지 않습니다.
+  worker_action('purge',{'episode':ep},wid)
+  who=user['name']
+  RAW_REDOS[data.run_id]={'state':'running','message':'작업 데이터 삭제 중','at':time.time(),'calfix':calfix_pending(raw)}
+  access.audit(req,'raw-redo '+ep+' '+data.run_id)
+ threading.Thread(target=raw_redo_finish,args=(data.run_id,ep,raw,owner,wid,who),daemon=True).start()
+ return {'ok':True,'episode':ep,'raw':raw,'assigned_to':owner,'calfix':RAW_REDOS[data.run_id]['calfix']}
 
 def owner_of(conf):
  # 담당자 DB(이전된 담당자 포함)를 Airflow 실행 기록보다 먼저 봅니다.
