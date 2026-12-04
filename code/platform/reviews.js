@@ -88,7 +88,7 @@ async function openReview(episode,stage='mask'){
  if(page!=='review')hcReturnPage=page;
  else if(!$('hcQueuePanel').classList.contains('hidden'))hcReturnPage='review';
  $('hcList').hidden=hcReturnPage==='review';$('hcBack').textContent=hcReturnPage==='review'?'← 검수 목록':hcReturnPage==='jobs'?(currentUser.role==='admin'?'← 전체 작업 현황':'← 내 작업 현황'):'← 이전 화면';
- const generation=++hcLoadGeneration;hcStop();hcFrameLoading=false;hcMeta=null;hcStage=stage;hcEpoch++;$('hcQueuePanel').classList.add('hidden');$('hcWorkspace').classList.remove('hidden');show('review');rememberPage('review/'+encodeURIComponent(episode)+'/'+stage);$('hcMedia').classList.add('hidden');$('hcDecision').classList.add('hidden');$('hcResult').textContent='';$('hcSpotNav')?.remove();hcFollowStop();$('hcNote').value='';
+ const generation=++hcLoadGeneration;hcStop();hcFrameLoading=false;hcFramePending=null;hcMeta=null;hcStage=stage;hcEpoch++;$('hcQueuePanel').classList.add('hidden');$('hcWorkspace').classList.remove('hidden');show('review');rememberPage('review/'+encodeURIComponent(episode)+'/'+stage);$('hcMedia').classList.add('hidden');$('hcDecision').classList.add('hidden');$('hcResult').textContent='';$('hcSpotNav')?.remove();hcFollowStop();$('hcNote').value='';
  $('hcState').textContent='검수 대상 확인 중';$('hcState').className='badge';$('hcEpisode').textContent=episode;$('hcTitle').textContent=stage==='mask'?'마스크 HC 검수':'추적 HC 검수';hcStatus('검수 대상과 최신 승인 상태를 확인하는 중…');
  try{
   const path=HC_BASE+'/episodes/'+encodeURIComponent(episode)+(stage==='tracking'?'/tracking':'');
@@ -123,11 +123,17 @@ async function openReview(episode,stage='mask'){
   if(hcApproved())hcFollowStart();else hcFollowStop();
  }catch(e){if(generation!==hcLoadGeneration)return;hcMeta=null;hcStatus(e.message,true);$('hcDecision').classList.add('hidden')}
 }
+// 프레임 슬라이더: 불러오는 동안 슬라이더를 끄면 끌던 손잡이가 첫 칸에서 놓이고(한 칸씩만 움직임) 그동안의 클릭도 무시됐습니다.
+// 이제 슬라이더는 켜 둔 채, 불러오는 중에 옮긴 위치는 hcFramePending에 기억했다가 지금 프레임을 다 불러오면 마지막 위치로 이어서 갑니다.
+let hcFramePending=null,hcFrameAsking=false;
 async function hcShowFrame(value,skipEditCheck=false,keepEditsUntilLoaded=false){
- if(!hcMeta||hcFrameLoading)return;
+ if(!hcMeta)return;
+ if(hcFrameLoading||hcFrameAsking){hcFramePending=Number(value);return}
  if(hcBatch.running){$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;hcStatus('마법봉 일괄 적용 중에는 프레임을 옮길 수 없습니다. 끝나거나 일괄 중지를 누른 뒤 이동하세요.',true);return}
- if(!skipEditCheck&&hcEditDirty()){hcStop();if(!await hcEditResolve()){$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;return}if(!hcMeta||hcFrameLoading)return}
- if(!keepEditsUntilLoaded)hcEditReset();hcShownMode=$('hcMaskMode').value;hcFrameLoading=true;hcFrame=Math.max(0,Math.min(hcMeta.frames-1,Number(value)));$('hcSlider').value=hcFrame;$('hcFrameLabel').textContent=(hcFrame+1)+' / '+hcMeta.frames+'프레임';['hcPrevFrame','hcNextFrame','hcFirst','hcMiddle','hcLast','hcSlider','hcMaskMode'].forEach(id=>$(id).disabled=true);
+ if(!skipEditCheck&&hcEditDirty()){hcStop();hcFrameAsking=true;let ok;try{ok=await hcEditResolve()}finally{hcFrameAsking=false}
+  if(!ok){hcFramePending=null;$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;return}if(!hcMeta||hcFrameLoading)return
+  if(hcFramePending!==null){value=hcFramePending;hcFramePending=null}}
+ if(!keepEditsUntilLoaded)hcEditReset();hcShownMode=$('hcMaskMode').value;hcFrameLoading=true;hcFrame=Math.max(0,Math.min(hcMeta.frames-1,Number(value)));$('hcSlider').value=hcFrame;$('hcFrameLabel').textContent=(hcFrame+1)+' / '+hcMeta.frames+'프레임';['hcPrevFrame','hcNextFrame','hcFirst','hcMiddle','hcLast','hcMaskMode'].forEach(id=>$(id).disabled=true);
  const epoch=++hcEpoch,frame=hcFrame,mode=$('hcMaskMode').value;
  await Promise.all([0,1,2,3].map(cam=>new Promise(resolve=>{
   const img=$('hcImage'+cam),url=hcImageUrl(cam,frame,mode);
@@ -138,6 +144,7 @@ async function hcShowFrame(value,skipEditCheck=false,keepEditsUntilLoaded=false)
  if(epoch!==hcEpoch)return;hcFrameLoading=false;if(keepEditsUntilLoaded)hcEditReset();if(typeof hcEditWarm==="function")hcEditWarm();
  ['hcFirst','hcMiddle','hcLast','hcSlider','hcMaskMode'].forEach(id=>$(id).disabled=false);
  $('hcPrevFrame').disabled=hcFrame===0;$('hcNextFrame').disabled=hcFrame===hcMeta.frames-1;hcEnable();
+ if(hcFramePending!==null){const next=hcFramePending;hcFramePending=null;if(next!==hcFrame)hcShowFrame(next,true)}
 }
 function hcSeek(frame){hcStop();if(!hcMeta)return;hcVideos().forEach(v=>{if(v.readyState>=1)v.currentTime=Math.min(frame/hcMeta.fps,Math.max(0,v.duration-.03))})}
 let hcConfirmPending=false;

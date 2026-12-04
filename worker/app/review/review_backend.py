@@ -1,5 +1,6 @@
 """Runs under server Python, using the existing mask approval implementation."""
 import argparse
+import os
 import hashlib
 import io
 import json
@@ -340,8 +341,35 @@ def queue_items(review, project):
             save_digests()
 
 
+JOBS = Path(__file__).resolve().parent.parent / 'worker' / 'jobs'
+
+
+def sam3_busy_episodes(max_age=6 * 3600):
+    """SAM3 작업(자동 정리 포함)이 아직 끝나지 않은 에피소드. state.json은 손·물체 계산이 끝나면 바로
+    mask_review_pending이 되지만, 그 뒤 빈 마스크 채우기·손목·빈틈·겹침 정리가 끝나 Worker 작업이 성공으로 바뀌기 전까지는
+    마스크를 수정할 수 없습니다(mask_editor.idle()). 그동안은 검수 목록·알림에 넣지 않습니다.
+    작업 폴더가 수천 개라 status.json이 최근(max_age)에 바뀐 것만 읽습니다(실행·대기 중인 작업은 시작할 때 status.json을 씀)."""
+    busy, now = set(), time.time()
+    try:
+        entries = list(os.scandir(JOBS))
+    except OSError:
+        return busy
+    for entry in entries:
+        try:
+            if now - os.stat(os.path.join(entry.path, 'status.json')).st_mtime > max_age:
+                continue
+            status = json.loads(Path(entry.path, 'status.json').read_text())
+            if status.get('stage') != 'sam3' or status.get('state') not in ('queued', 'running'):
+                continue
+            busy.add(json.loads(Path(entry.path, 'request.json').read_text())['episode'])
+        except (OSError, ValueError, KeyError):
+            continue
+    return busy
+
+
 def scan_queue(review, project):
     items = []
+    busy = sam3_busy_episodes()
     for prepared in sorted((project/'03_prepared').glob('ep_*')):
         ep = prepared.name
         if not (prepared/'metadata.json').is_file():
@@ -350,7 +378,7 @@ def scan_queue(review, project):
         d = review.root(project, ep)
         if (d/'state.json').is_file():
             state = json.loads((d/'state.json').read_text())
-            if state.get('status') == 'mask_review_pending':
+            if state.get('status') == 'mask_review_pending' and ep not in busy:
                 approval = review.approval_summary(project, ep)
                 items.append({'episode':ep, 'stage':'mask', 'frames':frames,
                               'status':approval['status'], 'ready':True,
