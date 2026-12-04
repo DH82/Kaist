@@ -16,9 +16,14 @@ def idle(episode):
   req=json.loads((job/'request.json').read_text());status=json.loads((job/'status.json').read_text())
   if req.get('episode')==episode and req.get('stage') in computing and status.get('state') in ('queued','running','interrupted'):
    raise ValueError('이 에피소드의 계산이 진행 중이거나 상태 확인이 필요합니다. 완료 후 마스크를 수정하세요.')
-def target(review,project,ep,cam,obj,frame):
+def target(review,project,ep,cam,obj,frame,checked=False):
+ """checked=True: 같은 episode_lock 안에서 이미 한 번 target(checked=False)으로 초안·입력 확인(prepare_draft)을 마쳤을 때 씁니다.
+ prepare_draft는 부를 때마다 SAM3 원본 마스크 1,200개를 모두 해시해 확인하므로, 수백 장을 저장할 때 파일마다 부르면
+ 그 확인만 1분 넘게 걸립니다(12-04 측정: 손목 정리 556장 저장에 81초). 잠금을 쥐고 있는 동안은 원본이 바뀌지 않으므로
+ 처음 한 번만 확인하고, 이후에는 경로만 계산합니다(승인 해제로 폴더가 옮겨질 수 있어 root는 매번 계산)."""
  if any(type(v) is not int for v in (cam,obj,frame)):raise ValueError('Invalid mask coordinates')
- draft=review.prepare_draft(project,ep);d=review.root(project,ep)
+ if checked:d=review.root(project,ep);draft=d/'review/draft'
+ else:draft=review.prepare_draft(project,ep);d=review.root(project,ep)
  meta=json.loads((review.source(d)/'metadata.json').read_text())
  if cam not in range(4) or obj not in (0,1) or frame not in range(meta['frame_num']):raise ValueError('Invalid mask coordinates')
  p=draft/f'mask/{cam}/{obj}/{frame}.png'
@@ -294,14 +299,17 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
    with tempfile.TemporaryFile(mode='w+') as err:
     proc=subprocess.Popen([_sam_python(config),str(ROOT/script)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True)
     proc.stdin.write(json.dumps({'jobs':jobs,'out':str(out)}));proc.stdin.close()
-    last=0
+    last=0;fracs=[0.0]*4
     for line in proc.stdout:  # 스크립트가 10프레임마다 {"p":{"cam","frac"}}, 카메라마다 {"job"}, 끝에 {"ok"}를 씁니다
      if time.time()-started>900:proc.kill();raise ValueError(script+' 계산 시간 초과(15분)')
      try:msg=json.loads(line)
      except ValueError:continue
-     if 'p' in msg and time.time()-last>0.5:
-      cam,frac=msg['p']['cam'],msg['p']['frac'];last=time.time()
-      note('compute',80*(cam+frac)/4,f'계산 중 · 카메라 {cam+1}/4 · {round(frac*100)}%')
+     if 'p' in msg:  # 카메라 4대를 동시에 계산하므로 카메라별 진행률을 모아 평균으로 보여 줍니다
+      fracs[msg['p']['cam']]=msg['p']['frac']
+      if time.time()-last>0.5:
+       last=time.time();done=sum(fracs)/4
+       note('compute',80*done,f'계산 중 · 카메라 4대 동시 · {round(done*100)}%')
+     elif 'job' in msg:fracs[msg['job']['cam']]=1.0
      elif 'ok' in msg:res=msg
     proc.wait();err.seek(0);errtext=err.read()
    if proc.returncode or not res.get('ok'):raise ValueError(script+' 계산 실패: '+errtext.strip()[-600:])
@@ -309,14 +317,14 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
    targets=[]
    for m in files:  # 저장 전에 모두 확인(중간에 멈춰 일부만 저장되지 않게)
     cam,f=int(m[1]),int(m[2])
-    _,_,path,_=target(review,project,ep,cam,obj,f)
+    _,_,path,_=target(review,project,ep,cam,obj,f,checked=True)
     if not path.is_file():continue  # 그 사이 지워진 마스크는 건드리지 않습니다
     targets.append((cam,f,out/m[0]))
    event=uuid.uuid4().hex;history=None
    note('save',80,f'저장 중 · 0/{len(targets)}장')
    for i,(cam,f,new) in enumerate(targets):
     if i%10==0:note('save',80+20*i/max(1,len(targets)),f'저장 중 · {i}/{len(targets)}장')
-    _,_,path,_=target(review,project,ep,cam,obj,f)  # 첫 저장에서 승인 해제로 폴더가 옮겨질 수 있어 매번 계산
+    _,_,path,_=target(review,project,ep,cam,obj,f,checked=True)  # 첫 저장에서 승인 해제로 폴더가 옮겨질 수 있어 매번 계산
     before=path.read_bytes()
     with Image.open(new) as im:mask=im.convert('L').point(lambda v:255 if v else 0)
     d=review.root(project,ep);history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True,exist_ok=True)
@@ -393,10 +401,10 @@ def apply_fill(review,project,ep,data):
  with episode_lock(project,ep):
   d=review.root(project,ep)
   if json.loads((d/'state.json').read_text()).get('status')!='mask_review_pending' or (d/'review/approved.json').exists():return {'saved':0,'skipped':len(files),'reason':'검수 대기 상태가 아님'}
-  event=uuid.uuid4().hex;history=None;saved=[];skipped=0
+  event=uuid.uuid4().hex;history=None;saved=[];skipped=0;checked=False
   for m in files:
    cam,obj,f=int(m[1]),int(m[2]),int(m[3])
-   d,draft,path,meta=target(review,project,ep,cam,obj,f)
+   d,draft,path,meta=target(review,project,ep,cam,obj,f,checked=checked);checked=True  # 입력 확인은 처음 한 번만
    before=None
    if path.exists():
     before=path.read_bytes()

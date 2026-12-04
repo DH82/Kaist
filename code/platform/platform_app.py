@@ -3535,10 +3535,15 @@ def save_sam_settings(data:SamSettings,req:Request):
 
 # ==== SAM3 연속 모드 ====
 # 작업자가 분배·배정받은 RAW마다 첫 프레임 4장(카메라 1~4)에 포인트(카메라당 최대 20개)와 분할 대상 텍스트를 넣고 '완료'하면
-# 대기열(sam_queue)에 쌓이고, 아래 스레드가 완료한 순서대로 하나씩 실행합니다. 앞 실행의 RAW 전처리~SAM3가 끝나야 다음을 시작하며,
+# 대기열(sam_queue)에 쌓이고, 아래 스레드가 완료한 순서대로 실행합니다. 한 개를 앞서 준비합니다: 앞 실행이 SAM3 단계에 들어가면
+# 다음 실행의 RAW 전처리를 시작해, 앞 SAM3가 GPU 자리를 돌려주는 즉시(SAM3 후 CPU 자동 정리 시작 시점) 다음 SAM3가 이어서 돕니다.
+# RAW 전처리~SAM3 구간에 있는 실행은 최대 CONT_AHEAD개(SAM3 1개 + 준비 1개)이고, 전처리·설정 단계는 한 번에 1개만 둡니다.
+# (12-04 측정: 앞 SAM3가 끝난 뒤에야 다음 RAW 전처리(약 35초)를 시작해 SAM3 사이에 매번 약 50초씩 GPU가 쉬었음)
 # PC당 동시 실행 한도(MAX_PARALLEL_RUNS)는 적용하지 않습니다. SAM3 뒤는 일반 실행과 같습니다(마스크 검수 대기).
 # 분배: 관리자가 남은 RAW 전체를 고른 PC(=작업자, PC 이름으로 로그인)에 균등 분배 → NAS control/distributed + claims.
 CONT_BUSY_STAGES=('prepare_raw','sam_settings_ready','sam3')
+CONT_PRE_SAM_STAGES=('prepare_raw','sam_settings_ready')
+CONT_AHEAD=2   # RAW 전처리~SAM3 구간에 동시에 둘 연속 모드 실행 수(1 = 예전처럼 하나씩)
 CONT_TICK_SECONDS=10
 _cont_lock=threading.Lock();_cont_stop=threading.Event()
 
@@ -3585,8 +3590,9 @@ def raw_object(ep,cache=None):
 def cont_settle(c):
  """연속 모드로 시작한 실행(state='started')을 확인해, 연속 모드가 맡은 구간(RAW 전처리~SAM3)이 끝났거나 실행이 끝난 것은
  'done'으로 바꿔 대기열 목록에서 내립니다(이후 진행은 작업 현황·검수 목록에서 봅니다).
- 반환: 아직 그 구간에 있는 실행이 있으면 True(확인할 수 없어도 True → 다음 실행을 시작하지 않고 기다림)."""
- busy=False;done=[]
+ 반환: 다음 실행을 지금 시작하면 안 되면 True. 그 구간 실행이 CONT_AHEAD개 이상이거나, 전처리·설정 단계(SAM3 전)에 실행이 있거나,
+ 상태를 확인할 수 없는 실행이 있으면(→ 기다림) True."""
+ busy=False;done=[];inside=0
  for r in c.execute("SELECT id,run_id,dag_id,started FROM sam_queue WHERE state='started'").fetchall():
   if (r['started'] or 0)<time.time()-2*86400:done.append(r['id']);continue   # 오래된 기록은 조회 없이 정리
   try:
@@ -3594,10 +3600,12 @@ def cont_settle(c):
    if run['state'] not in ('queued','running'):done.append(r['id']);continue
    stage,state=current_stage(r['dag_id'],r['run_id'])
   except Exception:busy=True;continue
-  if stage in CONT_BUSY_STAGES and state not in ('failed','upstream_failed'):busy=True
+  if stage in CONT_BUSY_STAGES and state not in ('failed','upstream_failed'):
+   inside+=1
+   if stage in CONT_PRE_SAM_STAGES:busy=True   # 준비 중인 실행이 이미 있음: 한 번에 하나만 앞서 준비
   else:done.append(r['id'])
  if done:c.executemany("UPDATE sam_queue SET state='done' WHERE id=? AND state='started'",[(i,) for i in done])
- return busy
+ return busy or inside>=CONT_AHEAD
 
 def cont_fail(row_id,msg):
  with cont_db() as c:c.execute("UPDATE sam_queue SET state='failed',error=? WHERE id=?",(str(msg)[:500],row_id))

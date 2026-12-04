@@ -372,14 +372,27 @@ def run_job(job, out_dir):
     return st
 
 
+def _init_worker():
+    cv2.setNumThreads(1)  # 카메라마다 프로세스 1개: OpenCV 내부 스레드까지 겹치지 않게
+
+
+def _run(args):
+    return run_job(*args)
+
+
 def main():
+    # 카메라(작업)별 계산은 서로 독립이라 프로세스를 나눠 동시에 돌립니다(결과는 순서대로 출력, 내용은 순차 실행과 같음).
     req = json.load(sys.stdin)
     out = req['out']
     os.makedirs(out, exist_ok=False)
+    jobs = req['jobs']
     res = []
-    for job in req['jobs']:
-        res.append(run_job(job, out))
-        print(json.dumps({'job': res[-1]}, ensure_ascii=False), flush=True)
+    if jobs:
+        import multiprocessing as mp
+        with mp.get_context('fork').Pool(min(len(jobs), 4, os.cpu_count() or 1), initializer=_init_worker) as pool:
+            for r in pool.imap(_run, [(job, out) for job in jobs]):
+                res.append(r)
+                print(json.dumps({'job': r}, ensure_ascii=False), flush=True)
     print(json.dumps({'ok': True, 'jobs': res}, ensure_ascii=False), flush=True)
 
 

@@ -227,6 +227,14 @@ def run(p):
    # 순서: 빈 마스크 채우기 → 손목 경계 정리 → 손가락 사이 빈틈 채우기 → 겹침 정리
    # (손목을 먼저 잘라야 잘린 팔뚝 옆 빈틈이 생기고, 빈틈은 물체로만 채우므로 마지막 겹침 정리와 충돌하지 않습니다).
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):empty_fill_auto(req)
+   if req['stage']=='sam3' and result.returncode==0 and any(req.get(k) for k in ('sam_wrist_clean','sam_gap_fill','sam_overlap_clean')):
+    # 아래 세 정리는 CPU만 씁니다. GPU 자리·SAM3 자리를 여기서 돌려줘 다음 SAM3가 바로 시작하게 합니다
+    # (12-04 측정: 자리를 쥔 채 정리하면 SAM3 한 건마다 약 90초씩 다음 SAM3가 기다렸음). 성공 기록은 정리가 끝난 뒤라
+    # 검수 화면은 지금처럼 정리된 마스크로 열립니다. 잠금은 열린 파일에 붙어 있어 닫으면 바로 풀립니다(SAM3 프로세스는 이미 끝남).
+    for f in (lock,sam_lock):
+     if f:f.close()
+    write(p/'status.json',{**status(p),'gpu_slot':None,'progress':{'label':'SAM3 후 자동 정리(CPU, GPU 반납)','updated':time.time()}})
+    print('SAM3 후 자동 정리는 CPU만 쓰므로 GPU 자리를 돌려줬습니다(다음 SAM3가 바로 시작할 수 있음).',flush=True)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_gap_fill'):gap_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
