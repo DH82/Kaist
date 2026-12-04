@@ -290,13 +290,16 @@ async def wand_segment(dag_id:str,episode:str,request:Request,user:GetUserDep):
         points=[[float(x),float(y),1 if int(l)==1 else 0] for x,y,l in data['points']][:20]
         text=str(data.get('text') or '').strip()[:120]
         threshold=min(0.95,max(0.05,float(data.get('threshold',0.5))))
+        near=data.get('near') is True  # 빈 마스크 이어 붙이기: 점 위치에 없으면 가장 가까운 검출 선택
     except (KeyError,TypeError,ValueError):raise HTTPException(400,'Invalid wand request')
     if not points or not any(l==1 for _,_,l in points) or any(not(0<=x<=1 and 0<=y<=1) for x,y,_ in points):
         raise HTTPException(400,'포함할 위치를 한 번 이상 클릭하세요.')
     source=await in_thread(edit_backend,dag_id,episode,'wand_source',['--cam',str(cam),'--frame',str(frame)])
     cfg=json.loads(config_for(dag_id).read_text())
     import asyncio
-    return await asyncio.to_thread(wand.segment,cfg,{'image':source['rgb'],'points':points,'text':text,'threshold':threshold})
+    req={'image':source['rgb'],'points':points,'text':text,'threshold':threshold}
+    if near:req['near']=True
+    return await asyncio.to_thread(wand.segment,cfg,req)
 
 # ---- 추적 일괄 교체: 클릭한 프레임의 마법봉 시드를 SAM3 트래커로 앞뒤 전파해, 구간의 손/물체 마스크를 교체 ----
 # 수백 프레임이라 백그라운드로 실행하고, 화면은 상태(진행률)를 조회합니다. 한 번에 하나만 실행합니다.

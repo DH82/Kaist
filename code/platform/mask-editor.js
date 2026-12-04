@@ -5,6 +5,7 @@
 //   Backspace(또는 Ctrl+Z) = 마지막 점 하나 취소, Esc = 마지막으로 누른 카메라의 점 지우기, '모든 점 초기화' = 모든 카메라의 점·결과 지우기
 //   클릭은 기다리지 않고 바로 분할을 시작합니다. 더블클릭(크게 보기)이면 방금 찍은 점을 되돌립니다.
 //   '빈 마스크 일괄 적용' = 마지막으로 누른 카메라의 점 프롬프트로, 같은 카메라에서 마스크가 비어 있는 프레임들을 일괄 분할·저장
+//     (이웃 프레임 마스크 안쪽으로 점을 옮겨 가며 이어 붙임 — 움직이는 손도 따라감)
 // - 타일을 더블클릭하면 그 카메라만 크게 보고, 다시 더블클릭(또는 Esc)하면 2×2로 돌아갑니다.
 // - 마스크 좌표와 브러시 반경은 원본 해상도 기준이며, 원본 RGB는 바꾸지 않습니다.
 const hcEdit={cams:[null,null,null,null],history:[],future:[],stroke:null,tap:null,saving:false,solo:null,
@@ -481,7 +482,10 @@ window.addEventListener('beforeunload',e=>{if(hcEditDirty()||hcBatch.running){e.
 
 // ---- 마법봉 일괄 적용 ----
 // 한 프레임에서 점(포함/제외)과 이름으로 결과를 확인한 뒤, 같은 카메라·같은 대상(손/물체)에서 마스크가 비어 있는
-// 프레임들에 같은 프롬프트를 차례로 적용하고 바로 저장합니다. 점은 화면 비율 좌표라 모든 프레임에 같은 자리로 들어갑니다.
+// 프레임들에 차례로 적용하고 바로 저장합니다. 손·물체가 움직여도 따라가도록 '이어 붙이기'를 씁니다: 기준 프레임(점을 찍은
+// 프레임)에서 시작해 앞뒤로 진행하며, 이웃 프레임(HC_CHAIN_GAP 이내)에 이미 있거나 방금 채운 마스크의 안쪽 위치로 점을 옮겨 찍고
+// (그 점에 대상이 없으면 Worker가 가장 가까운 검출을 고름), 결과가 그 이웃 마스크와 겹치지 않으면(다른 손일 수 있음) 건너뜁니다.
+// 이웃 마스크가 없으면 처음 찍은 점을 같은 화면 위치로 씁니다.
 // 마스크가 기준 px 이상 있는 프레임은 건드리지 않고(기준 미만 잡음은 새 결과로 교체), SAM3가 아무것도 찾지 못한 프레임은 건너뜁니다.
 function hcPngPixels(b64,width,height){
  return hcEditImage('data:image/png;base64,'+b64).then(im=>{
@@ -502,6 +506,25 @@ async function hcOverlapRatio(resultB64,otherB64,width,height){
  return area?inside/area:0;
 }
 const HC_BATCH_MAX_OVERLAP=0.5;
+const HC_CHAIN_GAP=10;           // 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
+const HC_CHAIN_MIN_OVERLAP=0.1;  // 결과와 이웃 마스크의 겹침(작은 쪽 면적 대비)이 이보다 작으면 다른 대상으로 보고 건너뜁니다.
+// 마스크 안쪽의 점(정규화 좌표): 무게중심에서 가장 가까운 마스크 픽셀. 손 모양이 오목해도 점이 마스크 안에 떨어집니다.
+async function hcMaskAnchor(b64){
+ const {canvas,px}=await hcPngPixels(b64),W=canvas.width,H=canvas.height,d=px.data;
+ let n=0,sx=0,sy=0;
+ for(let y=0,i=0;y<H;y++)for(let x=0;x<W;x++,i+=4)if(d[i]>0){n++;sx+=x;sy+=y}
+ if(!n)return null;
+ const cx=sx/n,cy=sy/n;let best=Infinity,bx=0,by=0;
+ for(let y=0,i=0;y<H;y++)for(let x=0;x<W;x++,i+=4)if(d[i]>0){const q=(x-cx)*(x-cx)+(y-cy)*(y-cy);if(q<best){best=q;bx=x;by=y}}
+ return [(bx+0.5)/W,(by+0.5)/H];
+}
+// 두 마스크의 겹침 = 교집합 / 작은 쪽 면적.
+async function hcMaskOverlap(resultB64,anchorB64,width,height){
+ const [a,b]=await Promise.all([hcPngPixels(resultB64,width,height),hcPngPixels(anchorB64,width,height)]);
+ let na=0,nb=0,both=0;
+ for(let i=0;i<a.px.data.length;i+=4){const x=a.px.data[i]>127,y=b.px.data[i]>0;if(x)na++;if(y)nb++;if(x&&y)both++}
+ return Math.min(na,nb)?both/Math.min(na,nb):0;
+}
 // 마법봉 결과를 원본 해상도의 0/255 불투명 PNG로 바꿉니다(저장 API 형식).
 async function hcBinaryPng(b64,width,height){
  const {canvas,ctx,px}=await hcPngPixels(b64,width,height);
@@ -531,49 +554,69 @@ async function hcBatchRun(){
  if(!e?.wand?.points.some(x=>x[2]===1)){hcWandMessage('먼저 기준이 될 카메라·프레임에서 마법봉 점을 찍어 결과를 확인하세요. 그 점으로 일괄 적용합니다.',true);return}
  if(!await hcWandSettle(e,'빈 마스크 채우기')||!e.wand?.points.some(x=>x[2]===1)){hcWandMessage('마법봉 결과가 바뀌었습니다. 노란 결과를 확인한 뒤 다시 눌러 주세요.',true);return}
  // 저장하지 않은 수정을 저장하면 프레임을 다시 불러와 점이 지워지므로, 프롬프트를 먼저 복사해 둡니다.
- const {cam,points,threshold}=hcWandRequestBody(e),obj=e.obj,path=hcPath,token=hcToken,episode=hcMeta.episode;
- const [from,to]=hcBatchRange(),minPx=hcBatchMinPx(),objName=obj===0?'물체':'손',otherName=obj===0?'손':'물체';
+ const {cam,frame:refFrame,points,threshold}=hcWandRequestBody(e),obj=e.obj,path=hcPath,token=hcToken,episode=hcMeta.episode;
+ const [from,to]=hcBatchRange(),ref=Math.min(to,Math.max(from,refFrame)),minPx=hcBatchMinPx(),objName=obj===0?'물체':'손',otherName=obj===0?'손':'물체';
  // 손·물체 구분: 일괄 적용은 '이름으로 찾기'를 반드시 씁니다. 클릭만으로는 점 아래 무엇이든(손이면 천도) 잡히기 때문입니다.
  // 이름은 대상별 이름(손 = hand, 물체 = 이 에피소드의 SAM3 프롬프트)을 씁니다.
  const text=String(hcEdit.names[obj]||(obj===1?'hand':'')).trim();
  if(!text){hcWandMessage(objName+' 이름을 물체 이름 칸에 입력한 뒤 일괄 적용하세요. 일괄 적용은 이름으로 대상을 찾은 결과만 저장합니다.',true);return}
- if(!await hcAsk('빈 '+objName+' 마스크 프레임 채우기','카메라 '+(cam+1)+' · '+objName+' 마스크\n프레임 '+(from+1)+'~'+(to+1)+' 중 마스크가 비어 있는(없거나 '+minPx+'px 미만) 프레임에, 현재 마법봉 점 '+points.length+'개'+(text?' + 이름 "'+text+'"':'')+'로 SAM3 분할을 일괄 적용하고 바로 저장합니다.\n\n· "'+text+'"(으)로 찾은 결과만 저장합니다. 이름으로 못 찾아 클릭만으로 분할된 프레임, 결과가 '+otherName+' 마스크와 대부분 겹치는 프레임은 건너뜁니다.\n· '+minPx+'px 미만으로 남은 잡음은 새 결과로 바꿉니다. 그 이상 마스크가 있는 프레임은 바꾸지 않습니다.\n· 점은 모든 프레임에 같은 화면 위치로 들어갑니다. 물체가 크게 움직인 프레임은 결과를 꼭 확인하세요.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
+ if(!await hcAsk('빈 '+objName+' 마스크 프레임 채우기','카메라 '+(cam+1)+' · '+objName+' 마스크\n프레임 '+(from+1)+'~'+(to+1)+' 중 마스크가 비어 있는(없거나 '+minPx+'px 미만) 프레임에, 현재 마법봉 점 '+points.length+'개'+(text?' + 이름 "'+text+'"':'')+'로 SAM3 분할을 일괄 적용하고 바로 저장합니다.\n\n· "'+text+'"(으)로 찾은 결과만 저장합니다. 이름으로 못 찾아 클릭만으로 분할된 프레임, 결과가 '+otherName+' 마스크와 대부분 겹치는 프레임은 건너뜁니다.\n· '+minPx+'px 미만으로 남은 잡음은 새 결과로 바꿉니다. 그 이상 마스크가 있는 프레임은 바꾸지 않습니다.\n· 프레임 '+(ref+1)+'(점을 찍은 프레임)에서 시작해 앞뒤로 이어 갑니다. '+objName+'이 움직여도 따라가도록 '+HC_CHAIN_GAP+'프레임 안의 이웃 마스크(원래 있거나 방금 채운 것) 안쪽으로 점을 옮겨 찍고, 그 마스크와 겹치지 않는 결과(다른 '+objName+'일 수 있음)는 건너뜁니다.\n· 이웃 마스크가 없는 프레임은 지금 찍은 점을 같은 화면 위치로 씁니다. 결과를 꼭 넘겨 보며 확인하세요.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
  if(!await hcEditResolve('일괄 적용'))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.stop=false;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
- const headers={'Content-Type':'application/json','X-CSRF-Token':token},targets=[],failed=[];let saved=0,notFound=0,changed=0,clickOnly=0,otherTarget=0;
+ const headers={'Content-Type':'application/json','X-CSRF-Token':token},targets=[],failed=[];let saved=0,notFound=0,changed=0,clickOnly=0,otherTarget=0,chained=0,lowOverlap=0;
  const gen=hcLoadGeneration,handled=new Set(),why=new Map();  // why: 적용되지 않은 프레임 → 이유
  hcEmptyNav.stop=true;  // 찾는 중이던 빈 마스크 목록은 일괄 저장으로 달라지므로 버립니다.
  try{
   // 1) 범위 안에서 마스크가 비어 있거나 없는 프레임 찾기
   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 빈 '+objName+' 마스크 찾는 중…');
-  const areas=await hcAreas(obj,from,to,[cam]);
-  if(areas)areas[cam].forEach((a,i)=>{if(a<minPx)targets.push(from+i)});
+  const areas=await hcAreas(obj,from,to,[cam]),area=new Map();  // area: 프레임 → 지금 마스크 면적(이어 붙이기 기준 찾기용)
+  if(areas)areas[cam].forEach((a,i)=>{area.set(from+i,a);if(a<minPx)targets.push(from+i)});
   else for(let f=from;f<=to&&!hcBatch.stop;f++){
    hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 빈 '+objName+' 마스크 찾는 중 '+(f-from+1)+'/'+(to-from+1));
    const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f}));
-   if(d.missing||await hcPngArea(d.mask_png)<minPx)targets.push(f);
+   const a=d.missing?0:await hcPngArea(d.mask_png);area.set(f,a);
+   if(a<minPx)targets.push(f);
   }
+  // 이어 붙이기 순서: 기준 프레임부터 뒤로(오름차순), 그다음 기준 프레임 앞을 거꾸로(내림차순).
+  const order=[...targets.filter(f=>f>=ref),...targets.filter(f=>f<ref).reverse()],masks=new Map();  // masks: 프레임 → 마스크 PNG(받아 둔 것)
+  const maskOf=async g=>{if(!masks.has(g)){const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:g}));masks.set(g,d.missing?null:d.mask_png)}return masks.get(g)};
+  // 이웃 마스크: 기준 프레임 쪽(방금 처리한 쪽)을 먼저, HC_CHAIN_GAP 프레임 안에서 마스크가 기준 px 이상인 가장 가까운 프레임.
+  const anchorFor=async f=>{
+   if(f===ref)return null;  // 기준 프레임은 직접 찍은 점을 씁니다.
+   const back=f>ref?-1:1;
+   for(let d=1;d<=HC_CHAIN_GAP;d++)for(const g of [f+back*d,f-back*d]){
+    if(g<from||g>to||!((area.get(g)||0)>=minPx))continue;
+    const png=await maskOf(g),pt=png&&await hcMaskAnchor(png);
+    if(pt)return {frame:g,png,pt};
+   }
+   return null;
+  };
   // 2) 프레임마다 SAM3 분할 → 저장 직전에 다시 비어 있는지 확인 → 저장
-  for(const [i,f] of targets.entries()){
+  for(const [i,f] of order.entries()){
    if(hcBatch.stop)break;
-   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 프레임 '+(f+1)+' 분할 중 ('+(i+1)+'/'+targets.length+') · 저장 '+saved+(hcEdit.wandLoaded?'':' · 처음 한 번은 모델을 불러오느라 10~20초 걸립니다'));
+   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 프레임 '+(f+1)+' 분할 중 ('+(i+1)+'/'+order.length+') · 저장 '+saved+(hcEdit.wandLoaded?'':' · 처음 한 번은 모델을 불러오느라 10~20초 걸립니다'));
    try{
-    const r=await hcRequest(path+'/wand',{method:'POST',headers,body:JSON.stringify({cam,frame:f,points,text,threshold})});
+    const anchor=await anchorFor(f);
+    const req=anchor?{cam,frame:f,points:[[anchor.pt[0],anchor.pt[1],1]],text,threshold,near:true}:{cam,frame:f,points,text,threshold};
+    const r=await hcRequest(path+'/wand',{method:'POST',headers,body:JSON.stringify(req)});
     if(hcBatch.stop)break;hcEdit.wandLoaded=true;
     if(!r.area){notFound++;why.set(f,'SAM3 미검출');continue}
     // 이름으로 찾지 못해 클릭만으로 분할한 결과는 다른 대상일 수 있으므로 저장하지 않습니다.
-    if(!String(r.method||'').startsWith('text')){clickOnly++;why.set(f,'"'+text+'"(으)로 못 찾음');continue}
+    if(!String(r.method||'').startsWith('text')){clickOnly++;why.set(f,'"'+text+'"(으)로 못 찾음'+(anchor?' (프레임 '+(anchor.frame+1)+' 마스크 근처에 없음)':''));continue}
     const [fresh,other]=await Promise.all([hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f})),hcRequest(path+'/edit?'+new URLSearchParams({cam,obj:1-obj,frame:f}))]);
     // 결과가 다른 대상(손↔물체)의 기존 마스크와 대부분 겹치면 그 대상을 잡은 것이므로 건너뜁니다.
     if(!other.missing&&await hcOverlapRatio(r.mask_png,other.mask_png,fresh.width,fresh.height)>HC_BATCH_MAX_OVERLAP){otherTarget++;why.set(f,otherName+' 마스크와 겹침');continue}
-    if(!(fresh.missing||await hcPngArea(fresh.mask_png)<minPx)){changed++;handled.add(f);continue}  // 그 사이 다른 곳에서 수정됨
+    // 이어 붙인 결과가 이웃 마스크와 거의 겹치지 않으면 다른 손(물체)을 잡은 것일 수 있어 건너뜁니다.
+    if(anchor&&await hcMaskOverlap(r.mask_png,anchor.png,fresh.width,fresh.height)<HC_CHAIN_MIN_OVERLAP){lowOverlap++;why.set(f,'프레임 '+(anchor.frame+1)+' '+objName+'과 겹침 부족(다른 '+objName+'일 수 있음)');continue}
+    if(!(fresh.missing||await hcPngArea(fresh.mask_png)<minPx)){changed++;handled.add(f);area.set(f,minPx);masks.set(f,fresh.mask_png||null);continue}  // 그 사이 다른 곳에서 수정됨
     const png=await hcBinaryPng(r.mask_png,fresh.width,fresh.height);
     const res=await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({cam,obj,frame:f,basis:fresh.basis,file_sha256:fresh.file_sha256,mask_png:png})});
     if(res.changed===false){notFound++;why.set(f,'새 결과가 기존과 같음');continue}
-    saved++;handled.add(f);
-    const area=await hcPngArea(png).catch(()=>minPx);hcEmptySaved(cam,obj,f,area);
-    if(area<minPx)why.set(f,'저장했지만 '+area+'px로 기준 미만');
+    saved++;handled.add(f);if(anchor)chained++;
+    const a=await hcPngArea(png).catch(()=>minPx);hcEmptySaved(cam,obj,f,a);
+    area.set(f,a);masks.set(f,png);  // 다음 프레임의 이웃 마스크가 됩니다.
+    if(a<minPx)why.set(f,'저장했지만 '+a+'px로 기준 미만');
    }catch(err){why.set(f,'실패: '+err.message.slice(0,60));failed.push((f+1)+'('+err.message.slice(0,60)+')')}
   }
  }catch(err){failed.push(err.message)}
@@ -587,8 +630,8 @@ async function hcBatchRun(){
   hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();
  }
  hcEditControls();
- const summary='일괄 적용 '+(hcBatch.stop?'중지':'완료')+' · 카메라 '+(cam+1)+' '+objName+' · 빈 프레임('+minPx+'px 미만) '+targets.length+'개 중 저장 '+saved+'개'+
-  (notFound?' · SAM3 미검출 '+notFound+'개':'')+(clickOnly?' · "'+text+'"(으)로 못 찾아 건너뜀 '+clickOnly+'개':'')+(otherTarget?' · '+otherName+'과 겹쳐 건너뜀 '+otherTarget+'개':'')+(changed?' · 그 사이 수정돼 건너뜀 '+changed+'개':'')+(failed.length?' · 실패: '+failed.join(', '):'')+
+ const summary='일괄 적용 '+(hcBatch.stop?'중지':'완료')+' · 카메라 '+(cam+1)+' '+objName+' · 빈 프레임('+minPx+'px 미만) '+targets.length+'개 중 저장 '+saved+'개'+(chained?'(이웃 마스크로 이어 붙임 '+chained+'개)':'')+
+  (notFound?' · SAM3 미검출 '+notFound+'개':'')+(clickOnly?' · "'+text+'"(으)로 못 찾아 건너뜀 '+clickOnly+'개':'')+(otherTarget?' · '+otherName+'과 겹쳐 건너뜀 '+otherTarget+'개':'')+(lowOverlap?' · 이웃 '+objName+'과 겹침 부족으로 건너뜀 '+lowOverlap+'개':'')+(changed?' · 그 사이 수정돼 건너뜀 '+changed+'개':'')+(failed.length?' · 실패: '+failed.join(', '):'')+
   (targets.length?'':' (범위 안에 빈 마스크 프레임이 없습니다)')+
   (left.length?' · 적용되지 않은 '+left.length+'개 프레임은 위의 이전 / 다음 빈 마스크 버튼으로 바로 이동할 수 있습니다.':'');
  hcWandMessage(summary,failed.length>0);hcBatch.stop=false;

@@ -7,6 +7,8 @@ GPU 잠금과 유휴 종료는 이 프로세스를 띄운 worker_service가 관�
   - x, y는 0~1 정규화 좌표, label 1=포함(양성) 0=제외(음성)
   - text가 있으면 SAM3 개념(텍스트) 검출로 같은 종류의 물체를 모두 찾은 뒤, 첫 양성 클릭이 들어간 물체를 고르고
     나머지 클릭으로 그 물체를 다듬습니다. 클릭 위치에 해당 물체가 없으면 클릭만으로 분할합니다.
+  - "near": true(빈 마스크 이어 붙이기)면 클릭 위치에 물체가 없을 때 가장 가까운 검출을 고릅니다
+    (화면 대각선의 "near_max" 비율 이내, 기본 0.08). method = "text-near".
 응답: {"ok": true, "mask_png": base64, "width", "height", "method", "score", "instances", "message"}
 
 추적 일괄 교체 요청: {"type": "track", "color_dir": "<.../color/<cam>>", "start": f, "from": a, "to": b, "fps": 30,
@@ -140,6 +142,26 @@ def seed_mask(req):
                 except Exception as e:  # 다듬기 실패 시 텍스트 결과를 그대로 씁니다.
                     log('refine failed:', e)
                     message += ' (클릭 다듬기는 실패해 이름 검출 결과를 사용)'
+        elif req.get('near') and found:
+            # 빈 마스크 이어 붙이기: 점은 이웃 프레임 마스크에서 옮겨 온 위치라 손이 조금 움직이면 손 밖에 떨어집니다.
+            # 그때는 점에서 가장 가까운 검출을 고르되, 화면 대각선의 near_max(기본 8%) 안에 있을 때만 씁니다.
+            limit = float(req.get('near_max') or 0.08) * (W * W + H * H) ** 0.5
+            best = None
+            for f in found:
+                if f[1].shape != (H, W):
+                    continue
+                ys, xs = np.nonzero(f[1])
+                if not len(xs):
+                    continue
+                d = float(np.sqrt(((xs - px) ** 2 + (ys - py) ** 2).min()))
+                if best is None or d < best[0]:
+                    best = (d, f)
+            if best and best[0] <= limit:
+                _, mask, score = best[1]
+                method = 'text-near'
+                message = f'"{text}" 검출 {instances}개 중 점에서 가장 가까운 것({best[0]:.0f}px)을 선택했습니다.'
+            else:
+                message = (f'"{text}"(으)로 {instances}개를 찾았지만 점 근처에 없어 클릭만으로 분할했습니다.')
         else:
             message = (f'"{text}"(으)로 {instances}개를 찾았지만 클릭 위치에 없어 클릭만으로 분할했습니다.'
                        if instances else f'"{text}"(으)로 찾지 못해 클릭만으로 분할했습니다.')
