@@ -220,7 +220,7 @@ function autoFixView(){
   const v=autoFix[f.key];
   if(!v){$(f.sel+'Note').textContent='';continue}
   $(f.sel).value=v.mode;
-  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손 지우기':'손 위의 물체 지우기')+')':''));
+  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손':'손 위의 물체')+')':''));
   $(f.sel+'Note').textContent=v.by?v.by+' 변경':'';
  }
  const loaded=AUTO_FIX.some(f=>autoFix[f.key]);

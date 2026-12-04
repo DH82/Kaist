@@ -740,7 +740,7 @@ def set_sam_default(data:SamDefault,req:Request):
 # ---- SAM3 후 손·물체 겹침 자동 정리(이 PC 설정) ----
 # 켜 두면 이후 이 PC에서 시작하는 모든 파이프라인 실행(연속 모드·전처리 일괄·대기열 포함)이 SAM3 직후 겹친 부분을 한쪽에서 지웁니다.
 # 설정 기록이 없으면 끔입니다(작업자가 실행 설정의 'SAM3 후 자동 정리'에서 이 PC 기본값을 바꿉니다).
-OVERLAP_MODES={'off':'끔 (기본)','object':'손 위의 물체 자동 지우기','hand':'물체 위의 손 자동 지우기'}
+OVERLAP_MODES={'off':'끔 (기본)','object':'손 위의 물체','hand':'물체 위의 손'}
 def overlap_clean_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='overlap_clean_auto'").fetchone()
  mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'off'
