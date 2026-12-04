@@ -633,7 +633,7 @@ async function hcBatchRun(){
  const summary='일괄 적용 '+(hcBatch.stop?'중지':'완료')+' · 카메라 '+(cam+1)+' '+objName+' · 빈 프레임('+minPx+'px 미만) '+targets.length+'개 중 저장 '+saved+'개'+(chained?'(이웃 마스크로 이어 붙임 '+chained+'개)':'')+
   (notFound?' · SAM3 미검출 '+notFound+'개':'')+(clickOnly?' · "'+text+'"(으)로 못 찾아 건너뜀 '+clickOnly+'개':'')+(otherTarget?' · '+otherName+'과 겹쳐 건너뜀 '+otherTarget+'개':'')+(lowOverlap?' · 이웃 '+objName+'과 겹침 부족으로 건너뜀 '+lowOverlap+'개':'')+(changed?' · 그 사이 수정돼 건너뜀 '+changed+'개':'')+(failed.length?' · 실패: '+failed.join(', '):'')+
   (targets.length?'':' (범위 안에 빈 마스크 프레임이 없습니다)')+
-  (left.length?' · 적용되지 않은 '+left.length+'개 프레임은 위의 이전 / 다음 빈 마스크 버튼으로 바로 이동할 수 있습니다.':'');
+  (left.length?' · 적용되지 않은 '+left.length+'개 프레임은 정리 도구의 ① 빈 마스크 ◀ 이전 / 다음 ▶ 버튼으로 바로 이동할 수 있습니다.':'');
  hcWandMessage(summary,failed.length>0);hcBatch.stop=false;
 }
 
@@ -650,9 +650,9 @@ function hcEmptyList(){
 }
 function hcEmptyNavControls(){
  const off=hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask',list=off?null:hcEmptyList(),items=list?.items||[];
- $('hcEmptyFind').disabled=off;$('hcEmptyFind').textContent=hcEmptyNav.running?'찾는 중…':list?'빈 마스크 다시 찾기':'빈 마스크 찾기';
+ $('hcEmptyFind').disabled=off;$('hcEmptyFind').textContent=hcEmptyNav.running?'찾는 중…':list?'다시 찾기':'찾기';
  $('hcEmptyPrev').disabled=$('hcEmptyNext').disabled=!items.length;$('hcEmptyStop').hidden=!hcEmptyNav.running;
- const at=items.findIndex(x=>x.frame===hcFrame),label=list?.batch?'일괄 미적용 ':'빈 마스크 ';
+ const at=items.findIndex(x=>x.frame===hcFrame),label=list?.batch?'미적용 ':'';
  $('hcEmptyCount').textContent=!list?'':label+(at>=0?(at+1)+' / ':'')+items.length+'개';
  $('hcEmptyCount').classList.toggle('hcEmptyBatch',Boolean(list?.batch&&items.length));
 }
