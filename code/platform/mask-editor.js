@@ -49,7 +49,7 @@ function hcEditControls(){
  $('hcWandUndo').disabled=busy||!we?.wand.points.length;
  hcEmptyNavControls();
  $('hcBatchApply').textContent='빈 '+($('hcEditObj').value==='0'?'물체':'손')+' 마스크 프레임만 채우기';
- $('hcOverlapRun').disabled=busy||hcBatch.running;
+ $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=busy||hcBatch.running;
  $('hcBatchApply').disabled=busy||hcBatch.running;  // 조건이 안 맞으면 누를 때 이유를 보여 줍니다(꺼 두면 '반응 없음'처럼 보임)
  $('hcBatchStop').hidden=!hcBatch.running||hcBatch.track;
  // 추적 일괄 교체는 '마스크 수정 → 대상'에서 고른 마스크(손 / 물체)에만 진행합니다.
@@ -450,7 +450,7 @@ $('hcWandUndo').onclick=hcWandUndoPoint;
 $('hcBatchFrom').oninput=$('hcBatchTo').oninput=hcEditControls;
 $('hcEditUndo').onclick=hcEditUndo;$('hcEditRedo').onclick=hcEditRedo;
 $('hcDiscardEdits').onclick=hcEditDiscard;$('hcSaveEdits').onclick=()=>hcSaveEdits();
-$('hcOverlapRun').onclick=hcOverlapRun;$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
+$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
 $('hcWandText').oninput=()=>{hcEdit.names[Number($('hcEditObj').value)]=$('hcWandText').value};
 $('hcWandText').onchange=hcWandRerun;$('hcWandPrompt').onchange=()=>{$('hcWandText').disabled=$('hcWandPrompt').value!=='name';hcWandRerun()};$('hcWandThr').onchange=hcWandRerun;
 let hcEditObjValue=$('hcEditObj').value;
@@ -725,13 +725,14 @@ function hcRenderMaskSpots(){
 // ---- 손·물체 겹침 정리 ----
 // 같은 카메라·프레임에서 손과 물체 마스크가 함께 칠한 픽셀을 고른 쪽(0=물체, 1=손)에서 지웁니다.
 // 범위: 마법봉 일괄 영역의 프레임 구간(비우면 전체) × 카메라 4대. 먼저 겹침을 조회해 보여 주고 확인을 받은 뒤 워커에서 한 번에 저장합니다.
-async function hcOverlapRun(){
+// single=true: 현재 프레임 하나만. 확인창 없이 바로 저장합니다(승인된 에피소드만 승인 해제를 묻습니다).
+async function hcOverlapRun(single=false){
  if(hcBatch.running||hcEdit.saving||hcBusy||!hcMeta)return;
  const blocked=hcEditBlocked();if(blocked){hcStatus(blocked,true);return}
  if(!await hcEditResolve('겹침 정리'))return;
  const drop=Number($('hcOverlapDrop').value),dropName=drop===0?'물체':'손',keepName=drop===0?'손':'물체',episode=hcMeta.episode;
- const [from,to]=hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
- const span='프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)');
+ const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
+ const span=single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)');
  hcStatus('손·물체 겹침 찾는 중… '+span);
  let scan;
  try{scan=await hcPost({op:'overlap_scan',from,to})}catch(err){hcStatus('겹침을 찾지 못했습니다: '+err.message,true);return}
@@ -739,7 +740,7 @@ async function hcOverlapRun(){
  if(!scan.frames.length){hcStatus(span+'에 손·물체 마스크가 겹친 곳이 없습니다.');return}
  const perCam=[0,0,0,0];let most=0;
  for(const f of scan.frames)for(const c of f.cams){perCam[c.cam]++;most=Math.max(most,c.px)}
- if(!await hcAsk('손·물체 겹침 정리',span+'\n겹친 프레임 '+scan.frames.length+'개 · 겹친 픽셀 합 '+scan.total_px.toLocaleString()+'px (한 장에 가장 많은 곳 '+most.toLocaleString()+'px)\n카메라별 겹친 프레임: '+perCam.map((n,i)=>(i+1)+'번 '+n+'개').join(' · ')+'\n\n겹친 부분을 '+dropName+' 마스크에서 지웁니다. '+keepName+' 마스크는 바뀌지 않습니다.\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),'겹친 부분 '+dropName+'에서 지우기'))return;
+ if(single?hcApproved()&&!await hcAsk('손·물체 겹침 정리 · 현재 프레임',span+'의 겹친 부분을 '+dropName+' 마스크에서 지웁니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.','겹친 부분 '+dropName+'에서 지우기'):!await hcAsk('손·물체 겹침 정리',span+'\n겹친 프레임 '+scan.frames.length+'개 · 겹친 픽셀 합 '+scan.total_px.toLocaleString()+'px (한 장에 가장 많은 곳 '+most.toLocaleString()+'px)\n카메라별 겹친 프레임: '+perCam.map((n,i)=>(i+1)+'번 '+n+'개').join(' · ')+'\n\n겹친 부분을 '+dropName+' 마스크에서 지웁니다. '+keepName+' 마스크는 바뀌지 않습니다.\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),'겹친 부분 '+dropName+'에서 지우기'))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
  let summary='',error=false;
