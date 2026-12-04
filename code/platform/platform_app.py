@@ -3334,7 +3334,8 @@ def raw_frame_info(d):
  start,stop=_iso_epoch(cap.get('startedAt')),_iso_epoch(cap.get('stoppedAt'))
  return {'episode':d.name,'at':at,'object':obj.get('name') or obj.get('label') or obj.get('prompt') or (meta.get('task') or {}).get('taskName'),
          'interaction':obj.get('interaction'),'cameras':cams,'frames':{c:counts.get(c) for c in cams},'failed':[str(x) for x in cap.get('failed') or []],
-         'duration':stop-start if start and stop and stop>=start else None,'source':source if counts else None}
+         'duration':stop-start if start and stop and stop>=start else None,'source':source if counts else None,
+         'actor':str(meta.get('actor') or '').strip() or None}  # 촬영한 사람(촬영 앱 12-04부터): 손 형상 actor 자동 지정 규칙에 씀
 
 _raw_frames_lock=threading.Lock()
 
@@ -3364,6 +3365,18 @@ def _raw_frames_scan():
   rows.append(hit[1])
  rows.sort(key=lambda r:r['at'],reverse=True)
  _raw_frames_cache[:]=[time.monotonic(),rows]
+ # 손 형상 actor 규칙(NAS hand_profiles/settings.json): 맞는 RAW는 올라오자마자 NAS에 지정 → 모든 PC Worker가 손 단계에서 씀
+ try:hand_shape.assign_by_actor(rows,fleet.PC_ID)
+ except Exception as e:print('손 형상 actor 자동 지정 실패:',e,flush=True)
+
+def _hand_actor_loop():
+ # actor 규칙이 있을 때만 화면을 아무도 안 봐도 RAW 목록을 주기적으로 훑습니다(바뀐 RAW 폴더만 다시 읽음).
+ while True:
+  time.sleep(RAW_FRAME_RESCAN)
+  try:
+   if hand_shape.actor_rules():raw_frames()
+  except Exception as e:print('손 형상 actor 확인 실패:',e,flush=True)
+threading.Thread(target=_hand_actor_loop,name='kaist-hand-actor',daemon=True).start()
 
 class FleetUpdate(BaseModel):
  pcs:list[str]=Field(min_length=1,max_length=6)

@@ -157,7 +157,7 @@ def worker_pc(cfg):
 
 def hand_profile_settings(cfg):
     """NAS control/hand_profiles/settings.json (없으면 {}).
-    {"enabled_pcs": ["pc1"] 또는 "all", "auto_assign": [{"raw_prefix": "ep_20261203_", "profile": "User2"}]}
+    {"enabled_pcs": ["pc1"] 또는 "all", "auto_assign": [{"raw_prefix": "ep_20261203_", "profile": "User2"}, {"actor": "Jaeyun", "profile": "User2"}]}
     Worker 설정 파일을 고치면 실행 고정(identity)이 깨지므로, 켜기·자동 지정은 NAS 파일로 정합니다."""
     path = hand_profile_dir(cfg) / 'settings.json'
     return read(path) if path.is_file() else {}
@@ -172,21 +172,35 @@ def hand_profiles_enabled(cfg):
 
 
 def auto_assign_hand_profile(cfg, raw_episode):
-    """지정이 없는 RAW가 settings.json auto_assign 규칙(raw_prefix)에 맞으면 지정 파일을 만듭니다(RAW 목록에도 보임).
+    """지정이 없는 RAW가 settings.json auto_assign 규칙(raw_prefix 또는 촬영 기록 actor)에 맞으면 지정 파일을 만듭니다(RAW 목록에도 보임).
     이미 지정·해제한 RAW는 건드리지 않습니다(assign/history에 기록이 있으면 사람이 해제한 것)."""
     base = hand_profile_dir(cfg)
     path = base / 'assign' / (raw_episode + '.json')
     if path.exists() or any((base / 'assign' / 'history').glob(raw_episode + '.*.json')):
         return
+    actor = None
     for rule in hand_profile_settings(cfg).get('auto_assign') or []:
         prefix, pid = str(rule.get('raw_prefix') or ''), str(rule.get('profile') or '')
-        if not prefix or not raw_episode.startswith(prefix):
+        want = str(rule.get('actor') or '').strip()
+        if want and not prefix:
+            # 촬영 기록(NAS rgbd_raw/<RAW>/rgbd_episode.json)의 "actor"가 같으면(대소문자 무시) 지정. UI가 RAW 도착 때 먼저 지정하고, 이건 빠진 경우 대비.
+            if actor is None:
+                try:
+                    actor = str(read(Path(cfg['nas_mount']) / 'rgbd_raw' / raw_episode / 'rgbd_episode.json').get('actor') or '').strip()
+                except (OSError, ValueError, AttributeError):
+                    actor = ''
+            if not actor or actor.lower() != want.lower():
+                continue
+            label = f'actor={actor}'
+        elif not prefix or not raw_episode.startswith(prefix):
             continue
+        else:
+            label = prefix + '*'
         if not HAND_PROFILE_ID.fullmatch(pid) or not (base / (pid + '.json')).is_file():
             raise FileNotFoundError(f'자동 지정 규칙의 손 형상 프로필이 없습니다: {pid}')
         import time
         now = time.time()
-        record = {'profile': pid, 'sha256': digest(base / (pid + '.json')), 'by': f'자동 규칙 {prefix}* ({worker_pc(cfg).upper()})',
+        record = {'profile': pid, 'sha256': digest(base / (pid + '.json')), 'by': f'자동 규칙 {label} ({worker_pc(cfg).upper()})',
                   'at': now, 'at_text': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now))}
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')

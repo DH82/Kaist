@@ -578,6 +578,7 @@ def list_profiles(fresh=False):
     """{'profiles': [...], 'assignments': {RAW: {...}}, 'error': None|str}. NAS를 10초 동안 기억합니다."""
     if not fresh and _profile_cache['value'] and time.time() - _profile_cache['at'] < 10: return _profile_cache['value']
     out = {'profiles': [], 'assignments': {}, 'error': None, 'root': str(PROFILES)}
+    names = display_names()
     try:
         hp = hand_profile()
         for p in sorted(PROFILES.glob('*.json')):
@@ -586,7 +587,8 @@ def list_profiles(fresh=False):
                 prof, digest = hp.load(p, ())
                 out['profiles'].append({'id': prof['profile_id'], 'sha256': digest, 'created': prof.get('created'), 'method': prof.get('method'),
                                         'note': prof.get('note', ''), 'betas': prof.get('betas'), 'size': prof.get('hand_size'),
-                                        'episodes': [Path(s).parts[-3] for s in (prof.get('sources') or {})], 'by': prof.get('created_by')})
+                                        'episodes': [Path(s).parts[-3] for s in (prof.get('sources') or {})], 'by': prof.get('created_by'),
+                                        'name': names.get(prof['profile_id'], '')})
             except (OSError, ValueError, KeyError) as e:
                 out['profiles'].append({'id': p.stem, 'invalid': str(e)})
         for p in sorted(ASSIGN.glob('ep_*.json')):
@@ -631,7 +633,7 @@ def profile_marks(pc):
     """화면 표시용(MANO beta 화면을 끈 PC에서도): {'assignments': {RAW: 프로필 ID}, 'rules': [...], 'enabled': 이 PC 적용 여부}.
     지정 파일과 NAS settings.json(Worker kaist_runtime.py가 읽는 같은 파일)만 읽고, 15초 동안 기억합니다."""
     if _marks_cache['value'] and time.time() - _marks_cache['at'] < 15: return _marks_cache['value']
-    out = {'assignments': {}, 'rules': [], 'released': [], 'profiles': [], 'enabled': False}
+    out = {'assignments': {}, 'rules': [], 'released': [], 'profiles': [], 'enabled': False, 'names': {}, 'actor_rules': []}
     try:
         for p in ASSIGN.glob('ep_*.json'):
             try: out['assignments'][p.stem] = str(json.loads(p.read_text()).get('profile') or '')
@@ -652,20 +654,83 @@ def profile_marks(pc):
             except (OSError, ValueError): pass
         out['rules'] = [{'raw_prefix': str(r.get('raw_prefix') or ''), 'profile': str(r.get('profile') or '')}
                         for r in cfg.get('auto_assign') or [] if r.get('raw_prefix') and r.get('profile')]
+        out['names'] = display_names(cfg)
+        out['actor_rules'] = [{'actor': a, 'profile': pid} for a, pid in actor_rules(cfg)]
     except (OSError, ValueError):
         pass
     _marks_cache.update(at=time.time(), value=out)
     return out
 
 
+def _settings():
+    s = PROFILES / 'settings.json'
+    return json.loads(s.read_text()) if s.is_file() else {}
+
+
+def display_names(cfg=None):
+    """화면에 보일 이름 {프로필 ID: 이름} (settings.json display_names). 프로필 ID·파일은 그대로라 지정·실행 고정에는 영향 없음."""
+    try: cfg = _settings() if cfg is None else cfg
+    except (OSError, ValueError): return {}
+    return {str(k): str(v).strip() for k, v in (cfg.get('display_names') or {}).items() if PID.fullmatch(str(k)) and str(v).strip()}
+
+
+def actor_rules(cfg=None):
+    """촬영 기록(rgbd_episode.json) "actor" 규칙 [(actor 소문자, 프로필 ID)]. settings.json auto_assign {"actor": ..., "profile": ...}."""
+    try: cfg = _settings() if cfg is None else cfg
+    except (OSError, ValueError): return []
+    return [(str(r['actor']).strip().lower(), str(r['profile'])) for r in cfg.get('auto_assign') or []
+            if str(r.get('actor') or '').strip() and r.get('profile') and not r.get('raw_prefix')]
+
+
+def raw_actor(raw):
+    """NAS rgbd_raw/<RAW>/rgbd_episode.json의 "actor"(촬영한 사람), 없으면 ''."""
+    try: return str(json.loads((NAS / 'rgbd_raw' / raw / 'rgbd_episode.json').read_text()).get('actor') or '').strip()
+    except (OSError, ValueError, AttributeError): return ''
+
+
 def rule_for(raw):
-    """NAS settings.json 자동 지정 규칙 중 RAW 이름 앞부분이 맞는 프로필 ID(없으면 None). Worker kaist_runtime과 같은 규칙."""
+    """NAS settings.json 자동 지정 규칙(RAW 이름 앞부분 또는 촬영 기록 actor)이 맞는 프로필 ID(없으면 None). Worker kaist_runtime과 같은 규칙."""
     try:
-        s = PROFILES / 'settings.json'
-        for r in (json.loads(s.read_text()).get('auto_assign') or []) if s.is_file() else []:
+        cfg = _settings()
+        for r in cfg.get('auto_assign') or []:
             if r.get('raw_prefix') and r.get('profile') and raw.startswith(str(r['raw_prefix'])): return str(r['profile'])
+        rules = actor_rules(cfg)
+        if rules:
+            actor = raw_actor(raw).lower()
+            for a, pid in rules:
+                if actor == a: return pid
     except (OSError, ValueError): pass
     return None
+
+
+def assign_by_actor(rows, pc):
+    """RAW 목록(platform_app RAW 스캔, 각 줄 'episode'·'actor')에서 actor 규칙에 맞고 아직 지정·해제 기록이 없는 RAW를 바로 지정합니다.
+    지정 파일은 NAS라 모든 PC의 Worker가 손 단계에서 그대로 씁니다(예전 코드 PC 포함). 사람이 해제한 RAW(history)는 건드리지 않습니다."""
+    rules = actor_rules()
+    if not rules: return 0
+    want = {}
+    for r in rows or []:
+        actor = str(r.get('actor') or '').strip().lower()
+        pid = next((p for a, p in rules if a == actor), None) if actor else None
+        if pid and EP.fullmatch(str(r.get('episode') or '')): want[r['episode']] = (pid, r.get('actor'))
+    if not want: return 0
+    have = {p.stem for p in ASSIGN.glob('ep_*.json')} | {p.name.split('.')[0] for p in (ASSIGN / 'history').glob('ep_*.json')}
+    todo = {raw: v for raw, v in want.items() if raw not in have}
+    done, checked = 0, {}
+    for raw, (pid, actor) in sorted(todo.items()):
+        if pid not in checked:
+            try: hand_profile().load(PROFILES / f'{pid}.json'); checked[pid] = sha256(PROFILES / f'{pid}.json')
+            except (OSError, ValueError, KeyError) as e: print(f'손 형상 actor 규칙: 프로필 {pid}을(를) 쓸 수 없습니다: {e}', flush=True); checked[pid] = None
+        if not checked[pid] or (ASSIGN / f'{raw}.json').exists(): continue
+        record = {'profile': pid, 'sha256': checked[pid], 'by': f'자동 규칙 actor={actor} ({str(pc or "").upper()})', 'at': time.time(),
+                  'at_text': datetime.datetime.now().astimezone().isoformat(timespec='seconds')}
+        ASSIGN.mkdir(parents=True, exist_ok=True)
+        path = ASSIGN / f'{raw}.json'; tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1)); tmp.replace(path); done += 1
+    if done:
+        _profile_cache['at'] = 0; _marks_cache['at'] = 0
+        print(f'손 형상 actor 규칙으로 {done}개 RAW 지정', flush=True)
+    return done
 
 
 def apply_choice(raw, choice, who):

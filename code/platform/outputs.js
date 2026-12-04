@@ -351,7 +351,9 @@ async function rawGateOpen(e){
  if(e.gate==='batch'){show('mano');rawGateFlash($('manoQueue'))}
 }
 // ---- '✋ 손 형상' 표시: 프로필 β로 MANO를 피팅할(한) RAW·실행에 붙입니다. MANO beta 화면을 끈 PC에서도 보입니다(/api/hand-profile-marks). ----
-let handMarks={assignments:{},rules:[],released:[],enabled:false},handMarksAt=0;
+let handMarks={assignments:{},rules:[],released:[],enabled:false,names:{}},handMarksAt=0;
+// 화면에 보일 이름(NAS settings.json display_names, 예: User2 → Jaeyun). 지정·실행에는 프로필 ID를 그대로 씁니다.
+function handName(id){return (handMarks.names||{})[id]||id}
 async function loadHandMarks(force=false){
  if(!force&&Date.now()-handMarksAt<20000)return;handMarksAt=Date.now();
  try{const m=await api('/api/hand-profile-marks');const changed=JSON.stringify(m)!==JSON.stringify(handMarks);handMarks=m;handProfileView();if(typeof contHandProfileView==='function')contHandProfileView();if(changed){renderRawTable();if(typeof renderJobs==='function'&&typeof jobs!=='undefined'&&jobs.length)renderJobs()}}catch(e){}
@@ -364,15 +366,15 @@ function handMarkOf(raw){
 }
 function handMark(raw){
  const m=handMarkOf(raw);if(!m)return '';
- const on=handMarks.enabled,tip=on?('MANO 피팅에 손 형상 프로필 '+m[0]+'의 β를 고정해서 씁니다'+(m[1]?' (손 단계에서 자동 지정 규칙으로 지정 예정)':'')+'.'):('프로필 '+m[0]+'이(가) 지정됐지만 이 PC는 손 형상 프로필이 꺼져 있어 에피소드마다 β를 보정합니다.');
- return ' <span class="handMark'+(on?'':' off')+'" title="'+escape(tip)+'">✋ '+escape(m[0])+(on?'':' · 미적용')+'</span>';
+ const on=handMarks.enabled,tip=on?('MANO 피팅에 손 형상 프로필 '+handName(m[0])+(handName(m[0])!==m[0]?' (프로필 '+m[0]+')':'')+'의 β를 고정해서 씁니다'+(m[1]?' (손 단계에서 자동 지정 규칙으로 지정 예정)':'')+'.'):('프로필 '+handName(m[0])+'이(가) 지정됐지만 이 PC는 손 형상 프로필이 꺼져 있어 에피소드마다 β를 보정합니다.');
+ return ' <span class="handMark'+(on?'':' off')+'" title="'+escape(tip)+'">✋ '+escape(handName(m[0]))+(on?'':' · 미적용')+'</span>';
 }
 setInterval(()=>{if(!document.hidden&&currentUser)loadHandMarks()},20000);
 // ---- 실행 설정 '손 형상 (MANO β)': 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 그 프로필, 이미 지정한 RAW는 지정값,
 // 나머지는 이 PC 기본값으로 미리 고릅니다. 실행할 때 고른 값이 RAW 지정(NAS)에 남고 Worker가 손 단계에서 씁니다. 이 PC에서 꺼져 있으면 숨깁니다.
 let handPickFor=null;
 function handProfileValue(){return $('handProfileBox').hidden?null:$('handProfile').value}
-function handProfileLabel(id){if(!id)return '에피소드마다 β 보정 (기본 방식)';const p=(handMarks.profiles||[]).find(p=>p.id===id);return p&&p.size?id+' · 손 길이 '+p.size.length+'mm':id}
+function handProfileLabel(id){if(!id)return '에피소드마다 β 보정 (기본 방식)';const p=(handMarks.profiles||[]).find(p=>p.id===id);return p&&p.size?handName(id)+' · 손 길이 '+p.size.length+'mm':handName(id)}
 function handProfileSuggest(raw){
  const m=handMarkOf(raw),rule=(handMarks.rules||[]).find(r=>raw&&raw.startsWith(r.raw_prefix));
  if(m)return {id:m[0],why:m[1]||(rule&&rule.profile===m[0])?'rule':'assigned'};
@@ -388,9 +390,9 @@ function handProfileView(force=false){
  if(force||handPickFor!==raw){sel.value=ids.includes(sug.id)?sug.id:'';handPickFor=raw}
  const def=(handMarks.default&&handMarks.default.profile)||'',rule=(handMarks.rules||[]).find(r=>raw&&raw.startsWith(r.raw_prefix));
  let note='이 PC 기본값: '+handProfileLabel(def)+'.';
- if(sug.why==='rule')note=raw.replace(/^ep_(\d{4})(\d\d)(\d\d)_.*/,'$1-$2-$3')+' 촬영분은 '+sug.id+'가 기본입니다(자동 규칙).';
- else if(sug.why==='assigned')note='이 RAW에는 '+sug.id+'가 지정돼 있습니다. '+note;
- else if(sug.why==='released'&&rule)note='이 RAW는 자동 규칙('+rule.profile+')을 쓰지 않기로 했습니다. '+note;
+ if(sug.why==='rule')note=raw.replace(/^ep_(\d{4})(\d\d)(\d\d)_.*/,'$1-$2-$3')+' 촬영분은 '+handName(sug.id)+'가 기본입니다(자동 규칙).';
+ else if(sug.why==='assigned')note='이 RAW에는 '+handName(sug.id)+'가 지정돼 있습니다. '+note;
+ else if(sug.why==='released'&&rule)note='이 RAW는 자동 규칙('+handName(rule.profile)+')을 쓰지 않기로 했습니다. '+note;
  if(sel.value!==sug.id)note+=' 지금 선택은 이 RAW에 적용됩니다.';
  $('handProfileNote').textContent=note+' 전처리 일괄 실행·연속 모드는 자동 규칙 → 지정 → 이 PC 기본값 순으로 씁니다.';
  $('handProfileSave').hidden=sel.value===def||(sug.why==='rule'&&sel.value===sug.id);
@@ -417,7 +419,7 @@ function handProfileCell(e){
  const tip=a?'지정: '+(a.by||'')+' · '+String(a.at_text||'').replace('T',' ').slice(0,16):'지정하지 않으면 에피소드마다 공유 형상 보정(기존 방식)';
  if(!can)return '<span class="help" title="'+escape(tip)+'">'+escape(cur||'기본')+'</span>';
  return '<select class="handProfileSel" style="min-width:92px;max-width:130px;padding:5px 4px;margin:0" data-hand-profile="'+escape(e.episode)+'" title="'+escape(tip)+'" aria-label="'+escape(e.episode)+' 손 형상 프로필"><option value="">기본</option>'+
-  ok.map(p=>'<option value="'+escape(p.id)+'"'+(p.id===cur?' selected':'')+'>'+escape(p.id)+'</option>').join('')+
+  ok.map(p=>'<option value="'+escape(p.id)+'"'+(p.id===cur?' selected':'')+'>'+escape(p.name||p.id)+'</option>').join('')+
   (cur&&!ok.some(p=>p.id===cur)?'<option value="'+escape(cur)+'" selected>'+escape(cur)+' (없음)</option>':'')+'</select>';
 }
 $('rawRows').addEventListener('change',async ev=>{
