@@ -232,6 +232,19 @@ $('emptyFillAuto').onchange=async()=>{
  catch(e){notice(e.message,true)}
  emptyFillAutoView();
 };
+// SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
+let wristCleanAuto=null;
+function wristCleanAutoView(){
+ if(!wristCleanAuto){$('wristCleanAutoNote').textContent='';return}
+ $('wristCleanAuto').value=wristCleanAuto.mode;
+ $('wristCleanAutoNote').textContent='이 PC 설정 · '+(wristCleanAuto.mode==='off'?'꺼짐':'켜짐 · 연속 모드·전처리 일괄 실행에도 적용')+(wristCleanAuto.by?' · '+wristCleanAuto.by+' 변경':'');
+}
+async function loadWristCleanAuto(){try{wristCleanAuto=await api('/api/wrist-clean-default')}catch(e){wristCleanAuto=null}wristCleanAutoView()}
+$('wristCleanAuto').onchange=async()=>{
+ try{wristCleanAuto=await api('/api/wrist-clean-default',{method:'POST',body:JSON.stringify({mode:$('wristCleanAuto').value})});notice('SAM3 후 손목 경계 자동 정리를 "'+wristCleanAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
+ catch(e){notice(e.message,true)}
+ wristCleanAutoView();
+};
 $('samDefaultSave').onclick=async()=>{
  try{samDefault=await api('/api/sam-default',{method:'POST',body:JSON.stringify({mode:samMode()})});notice('이 PC의 기본 분할 방식을 "'+samDefault.label+'"(으)로 저장했습니다.');samDefaultView();if(typeof contHandView==='function')contHandView()}
  catch(e){notice(e.message,true)}

@@ -253,6 +253,68 @@ def overlap_auto(review,project,ep,drop):
  meta=json.loads((review.source(d)/'metadata.json').read_text())
  return overlap_clean(review,project,ep,{'drop':drop,'from':0,'to':meta['frame_num']-1},'자동(SAM3 후 겹침 정리)',auto=True)
 
+# ---- 손목 경계 정리 ----
+# 손 마스크(1)의 들쭉날쭉한 손목 경계를 팔 축에 수직인 직선으로 자르고 앞뒤 프레임과 위치·기울기를 맞춥니다(wrist_cut.py).
+# 계산은 cv2·numpy가 있는 sam-env python에서 하고(control python에는 없음), 저장은 여기서 mask_review.write_mask로 합니다.
+# 손목이 안 보이거나 판단이 애매한 프레임은 그대로 둡니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind wrist_clean).
+def _sam_python(config):
+ import shlex
+ cfg=json.loads(Path(config).read_text())
+ root=Path(json.loads((Path(cfg['scripts_dir'])/'runtime.local.json').read_text())['pipeline_root'])
+ for line in (root/'kaist-full/config.env').read_text().splitlines():
+  if line.startswith('KP_PY_SAM3='):return ' '.join(shlex.split(line.split('=',1)[1]))
+ raise ValueError('sam-env python을 찾지 못했습니다 (config.env KP_PY_SAM3).')
+def wrist_clean(review,project,ep,data,operator,config,auto=False):
+ if not str(operator).strip():raise ValueError('검수자 정보가 필요합니다.')
+ import shutil,subprocess
+ with episode_lock(project,ep):
+  if not auto:idle(ep)
+  d,draft,meta,a,b=_overlap_range(review,project,ep,data)
+  src=review.source(d)
+  jobs=[{'cam':cam,'mask_dir':str(draft/f'mask/{cam}/1'),'color_dir':str(src/f'color/{cam}'),'from':a,'to':b} for cam in range(4)]
+  out=ROOT/'wrist_clean'/(ep+'_'+uuid.uuid4().hex[:8])
+  out.parent.mkdir(exist_ok=True)
+  try:
+   r=subprocess.run([_sam_python(config),str(ROOT/'wrist_cut.py')],input=json.dumps({'jobs':jobs,'out':str(out)}),
+                    capture_output=True,text=True,timeout=900)
+   lines=[l for l in r.stdout.splitlines() if l.startswith('{')]
+   res=json.loads(lines[-1]) if lines else {}
+   if r.returncode or not res.get('ok'):raise ValueError('손목 경계 계산 실패: '+(r.stderr.strip()[-600:] or r.stdout.strip()[-300:]))
+   import re
+   files=sorted((m for m in (re.fullmatch(r'([0-3])_(\d+)\.png',p.name) for p in out.glob('*.png')) if m),key=lambda m:(int(m[1]),int(m[2])))
+   targets=[]
+   for m in files:  # 저장 전에 모두 확인(중간에 멈춰 일부만 저장되지 않게)
+    cam,f=int(m[1]),int(m[2])
+    _,_,path,_=target(review,project,ep,cam,1,f)
+    if not path.is_file():continue  # 그 사이 지워진 마스크는 건드리지 않습니다
+    targets.append((cam,f,out/m[0]))
+   event=uuid.uuid4().hex;history=None;changed=[]
+   for cam,f,new in targets:
+    _,_,path,_=target(review,project,ep,cam,1,f)  # 첫 저장에서 승인 해제로 폴더가 옮겨질 수 있어 매번 계산
+    before=path.read_bytes()
+    with Image.open(new) as im:mask=im.convert('L').point(lambda v:255 if v else 0)
+    d=review.root(project,ep);history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True,exist_ok=True)
+    (history/'before'/f'{cam}_{f}.png').write_bytes(before)
+    review.write_mask(project,ep,cam,1,f,mask);changed.append([cam,f])
+   if history is not None:
+    d=review.root(project,ep);history=d/'review/edit_history'/event
+    audit={'event':event,'kind':'wrist_clean','episode':ep,'object':1,'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],
+           'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
+    (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
+  finally:shutil.rmtree(out,ignore_errors=True)
+  per=[0,0,0,0]
+  for cam,_ in changed:per[cam]+=1
+  return {'changed':len(changed),'frames':len({f for _,f in changed}),'per_cam':per,'from':a,'to':b,
+          'analysed':sum(j['analysed'] for j in res['jobs']),'approval':review.approval_summary(project,ep)}
+def wrist_auto(review,project,ep,config):
+ # SAM3 직후 자동 정리(전체 프레임). 마스크 검수 대기 상태가 아니면(예: 이미 승인됨) 아무것도 하지 않습니다.
+ d=review.root(project,ep)
+ state=json.loads((d/'state.json').read_text())
+ if state.get('status')!='mask_review_pending':return {'skipped':'status '+str(state.get('status'))}
+ if (d/'review/approved.json').exists():return {'skipped':'이미 승인됨'}
+ meta=json.loads((review.source(d)/'metadata.json').read_text())
+ return wrist_clean(review,project,ep,{'from':0,'to':meta['frame_num']-1},'자동(SAM3 후 손목 경계 정리)',config,auto=True)
+
 # ---- SAM3 후 빈 마스크 자동 채우기(이어 붙이기) ----
 # fill_source: 채울 대상(카메라·대상별 프레임 픽셀 수와 폴더 경로)을 sam_wand_server.py fill 요청 형식으로 돌려줍니다.
 # apply_fill: fill 결과(out/<cam>_<obj>_<frame>.png)를 여전히 비어 있는 프레임에만 저장하고, 이전 파일은 edit_history에 보관합니다.
@@ -307,7 +369,7 @@ def apply_fill(review,project,ep,data):
   return {'saved':len(saved),'skipped':skipped,'hand':sum(1 for _,o,_ in saved if o==1),'object':sum(1 for _,o,_ in saved if o==0)}
 
 if __name__=='__main__':
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill','wrist_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
  parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);args=parser.parse_args()
  try:
   review,project,ep=context(args.config,args.episode)
@@ -319,6 +381,7 @@ if __name__=='__main__':
   elif args.action=='overlap_auto':value=overlap_auto(review,project,ep,args.obj)
   elif args.action=='fill_source':value=fill_source(review,project,ep)
   elif args.action=='apply_fill':value=apply_fill(review,project,ep,json.load(sys.stdin))
+  elif args.action=='wrist_auto':value=wrist_auto(review,project,ep,args.config)
   else:
    # 저장 요청(POST /edit)의 op로 묶음 저장·픽셀 수 조회를 구분합니다(워커 서비스 경로를 늘리지 않습니다).
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None
@@ -326,6 +389,7 @@ if __name__=='__main__':
    elif op=='save_many':value=save_many(review,project,ep,payload,payload.get('operator',''))
    elif op=='overlap_scan':value=overlap_scan(review,project,ep,payload)
    elif op=='overlap_clean':value=overlap_clean(review,project,ep,payload,payload.get('operator',''))
+   elif op=='wrist_clean':value=wrist_clean(review,project,ep,payload,payload.get('operator',''),args.config)
    else:value=save_frame(review,project,ep,payload,payload.get('operator',''))
   print(json.dumps(value,ensure_ascii=False))
  except Exception as e:print(str(e),file=sys.stderr);sys.exit(1)

@@ -50,7 +50,7 @@ function hcEditControls(){
  $('hcWandUndo').disabled=busy||!we?.wand.points.length;
  hcEmptyNavControls();
  $('hcBatchApply').textContent='빈 '+($('hcEditObj').value==='0'?'물체':'손')+' 마스크 프레임만 채우기';
- $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=busy||hcBatch.running;
+ $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=busy||hcBatch.running;
  $('hcBatchApply').disabled=busy||hcBatch.running;  // 조건이 안 맞으면 누를 때 이유를 보여 줍니다(꺼 두면 '반응 없음'처럼 보임)
  $('hcBatchStop').hidden=!hcBatch.running||hcBatch.track;
  // 추적 일괄 교체는 '마스크 수정 → 대상'에서 고른 마스크(손 / 물체)에만 진행합니다.
@@ -451,7 +451,7 @@ $('hcWandUndo').onclick=hcWandUndoPoint;
 $('hcBatchFrom').oninput=$('hcBatchTo').oninput=hcEditControls;
 $('hcEditUndo').onclick=hcEditUndo;$('hcEditRedo').onclick=hcEditRedo;
 $('hcDiscardEdits').onclick=hcEditDiscard;$('hcSaveEdits').onclick=()=>hcSaveEdits();
-$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
+$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcWristRun').onclick=()=>hcWristRun(false);$('hcWristFrame').onclick=()=>hcWristRun(true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
 $('hcWandText').oninput=()=>{hcEdit.names[Number($('hcEditObj').value)]=$('hcWandText').value};
 $('hcWandText').onchange=hcWandRerun;$('hcWandPrompt').onchange=()=>{$('hcWandText').disabled=$('hcWandPrompt').value!=='name';hcWandRerun()};$('hcWandThr').onchange=hcWandRerun;
 let hcEditObjValue=$('hcEditObj').value;
@@ -793,6 +793,32 @@ async function hcOverlapRun(single=false){
   summary='겹침 정리 완료 · '+span+' · '+dropName+' 마스크 '+r.changed+'장('+r.frames+'개 프레임)에서 '+r.removed_px.toLocaleString()+'px 지움 · 결과를 넘겨 보며 확인하세요.';
  }catch(err){summary='겹침 정리 실패: '+err.message;error=true}
  finally{delete hcEmptyNav.lists[drop];hcBatch.running=false;hcEdit.saving=false}
+ if(hcMeta&&hcMeta.episode===episode){
+  try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===episode)hcMeta=meta}catch(_){}
+  hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();
+ }
+ hcEditControls();hcStatus(summary,error);
+}
+// ---- 손목 경계 정리 ----
+// 손 마스크의 손목 경계를 팔 축에 수직인 직선으로 자르고 앞뒤 프레임과 위치·기울기를 맞춥니다(워커 wrist_cut.py, CPU).
+// 범위: 마법봉 일괄 영역의 프레임 구간(비우면 전체) × 카메라 4대. single=true: 현재 프레임 하나만, 확인창 없이 저장.
+async function hcWristRun(single=false){
+ if(hcBatch.running||hcEdit.saving||hcBusy||!hcMeta)return;
+ const blocked=hcEditBlocked();if(blocked){hcStatus(blocked,true);return}
+ if(!await hcEditResolve('손목 경계 정리'))return;
+ const episode=hcMeta.episode;
+ const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
+ const span=single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)');
+ if(single?hcApproved()&&!await hcAsk('손목 경계 정리 · 현재 프레임',span+'의 손목 경계를 직선으로 정리합니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.','손목 경계 정리'):!await hcAsk('손목 경계 정리',span+' · 카메라 4대\n\n손 마스크의 들쭉날쭉한 손목 경계를 팔 축에 수직인 직선으로 자르고, 앞뒤 프레임과 위치·기울기를 맞춥니다.\n· 손목이 안 보이거나 판단이 애매한 프레임은 그대로 둡니다. 물체 마스크는 바뀌지 않습니다.\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),'손목 경계 정리'))return;
+ if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
+ hcBatch.running=true;hcBatch.leaveOk=false;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
+ let summary='',error=false;
+ try{
+  hcStatus('손목 경계 정리 중… '+span);
+  const r=await hcPost({op:'wrist_clean',from,to});
+  summary=r.changed?'손목 경계 정리 완료 · '+span+' · 손 마스크 '+r.changed+'장('+r.frames+'개 프레임) 정리 · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+' · 결과를 넘겨 보며 확인하세요.':span+'에서 정리할 손목 경계가 없습니다(이미 고르거나, 손목이 보이지 않음).';
+ }catch(err){summary='손목 경계 정리 실패: '+err.message;error=true}
+ finally{delete hcEmptyNav.lists[1];hcBatch.running=false;hcEdit.saving=false}
  if(hcMeta&&hcMeta.episode===episode){
   try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===episode)hcMeta=meta}catch(_){}
   hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();

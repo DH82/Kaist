@@ -783,6 +783,28 @@ def set_empty_fill_default(data:OverlapCleanDefault,req:Request):
  access.audit(req,'empty-fill-default '+data.mode)
  return empty_fill_default()
 
+# ---- SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬) ----
+# 켜 두면 이후 이 PC에서 시작하는 파이프라인 실행이 SAM3 직후, 손 마스크의 들쭉날쭉한 손목 경계를 팔 축에 수직인 직선으로 자르고
+# 앞뒤 프레임과 위치·기울기를 맞춥니다(검수 화면 '손목 경계 정리'를 자동으로). 설정 기록이 없으면 켬입니다.
+WRIST_CLEAN_MODES={'on':'켬 (기본)','off':'끔'}
+def wrist_clean_default():
+ with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='wrist_clean_auto'").fetchone()
+ mode=r['value'] if r and r['value'] in WRIST_CLEAN_MODES else 'on'
+ return {'mode':mode,'label':WRIST_CLEAN_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':WRIST_CLEAN_MODES}
+
+@app.get('/api/wrist-clean-default')
+def get_wrist_clean_default(req:Request):
+ guard(req)
+ return wrist_clean_default()
+
+@app.post('/api/wrist-clean-default')
+def set_wrist_clean_default(data:OverlapCleanDefault,req:Request):
+ guard(req);u=access.user(req)
+ if data.mode not in WRIST_CLEAN_MODES:raise HTTPException(400,'손목 경계 자동 정리 설정을 확인하세요.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('wrist_clean_auto',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
+ access.audit(req,'wrist-clean-default '+data.mode)
+ return wrist_clean_default()
+
 # ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
 # 실행 화면에서 미리 선택되는 손 형상 프로필. ''=에피소드마다 β 보정(기존 방식). 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 규칙이 우선합니다.
 def hand_profile_default():
@@ -954,6 +976,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if data.mode=='pipeline' and (ov:=overlap_clean_default()['mode'])!='off':conf['sam_overlap_clean']=ov
    # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and empty_fill_default()['mode']=='on':conf['sam_empty_fill']=True
+   # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
+   if data.mode=='pipeline' and wrist_clean_default()['mode']=='on':conf['sam_wrist_clean']=True
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
   if hand_choice is not None:

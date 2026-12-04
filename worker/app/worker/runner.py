@@ -23,6 +23,18 @@ def overlap_auto(req):
   if v.get('skipped'):print('겹침 자동 정리 건너뜀: '+v['skipped'],flush=True)
   else:print(f"겹침 자동 정리 완료: {v['frames']}개 프레임 · 마스크 {v['changed']}장 · {v['removed_px']}px 지움",flush=True)
  except Exception as e:print('겹침 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
+def wrist_auto(req):
+ """SAM3가 끝난 직후(작업 성공 기록 전) 손 마스크의 손목 경계를 직선으로 정리합니다(CPU). 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
+ print('SAM3 후 손목 경계 자동 정리: 손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.',flush=True)
+ try:
+  cfg=json.loads(CONFIG.read_text())
+  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'wrist_auto','--config',str(CONFIG),'--episode',req['episode']],
+                   capture_output=True,text=True,timeout=1800)
+  if r.returncode:print('손목 경계 자동 정리 실패(SAM3 결과는 그대로, 검수 화면의 손목 경계 정리로 다시 할 수 있습니다): '+r.stderr.strip()[-800:],flush=True);return
+  v=json.loads(r.stdout)
+  if v.get('skipped'):print('손목 경계 자동 정리 건너뜀: '+v['skipped'],flush=True)
+  else:print(f"손목 경계 자동 정리 완료: 손 마스크 {v['changed']}장({v['frames']}개 프레임) 정리 · 카메라별 "+' · '.join(f'{i+1}번 {n}장' for i,n in enumerate(v['per_cam'])),flush=True)
+ except Exception as e:print('손목 경계 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
 FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
 FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
 def sam_env(cfg):
@@ -93,6 +105,8 @@ def folder(req):
  if 'sam_overlap_clean' in req and (req['stage']!='sam3' or req['sam_overlap_clean'] not in OVERLAP_DROP):raise ValueError('Invalid overlap clean option')
  # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_empty_fill' in req and (req['stage']!='sam3' or req['sam_empty_fill'] is not True):raise ValueError('Invalid empty fill option')
+ # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
+ if 'sam_wrist_clean' in req and (req['stage']!='sam3' or req['sam_wrist_clean'] is not True):raise ValueError('Invalid wrist clean option')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
@@ -206,8 +220,9 @@ def run(p):
        last_update=now;previous=key
     result=proc
     proc.wait()
-   # 순서: 빈 마스크를 먼저 채운 뒤 겹침을 정리합니다(새로 채운 마스크의 겹침도 정리되도록).
+   # 순서: 빈 마스크를 먼저 채우고, 손목 경계를 정리한 뒤 겹침을 정리합니다(새로 채운·자른 마스크의 겹침도 정리되도록).
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):empty_fill_auto(req)
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:
