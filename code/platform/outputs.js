@@ -206,6 +206,19 @@ async function loadSamDefault(apply){
  samDefaultView();
  if(typeof contHandView==='function')contHandView();
 }
+// SAM3 후 겹침 자동 정리(이 PC 설정): 고르면 바로 저장되고 이후 이 PC의 모든 실행에 적용됩니다.
+let overlapAuto=null;
+function overlapAutoView(){
+ if(!overlapAuto){$('overlapAutoNote').textContent='';return}
+ $('overlapAuto').value=overlapAuto.mode;
+ $('overlapAutoNote').textContent='이 PC 설정 · '+(overlapAuto.mode==='off'?'꺼짐':'켜짐: '+overlapAuto.label+' · 연속 모드·전처리 일괄 실행에도 적용')+(overlapAuto.by?' · '+overlapAuto.by+' 변경':'');
+}
+async function loadOverlapAuto(){try{overlapAuto=await api('/api/overlap-clean-default')}catch(e){overlapAuto=null}overlapAutoView()}
+$('overlapAuto').onchange=async()=>{
+ try{overlapAuto=await api('/api/overlap-clean-default',{method:'POST',body:JSON.stringify({mode:$('overlapAuto').value})});notice('SAM3 후 겹침 자동 정리를 "'+overlapAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
+ catch(e){notice(e.message,true)}
+ overlapAutoView();
+};
 $('samDefaultSave').onclick=async()=>{
  try{samDefault=await api('/api/sam-default',{method:'POST',body:JSON.stringify({mode:samMode()})});notice('이 PC의 기본 분할 방식을 "'+samDefault.label+'"(으)로 저장했습니다.');samDefaultView();if(typeof contHandView==='function')contHandView()}
  catch(e){notice(e.message,true)}

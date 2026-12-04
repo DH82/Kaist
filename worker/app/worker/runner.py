@@ -9,6 +9,20 @@ ADAPTER=ROOT.parent/'dags/kaist_runtime.py'
 # GPU 슬롯을 잡지 않으므로 SAM3·추적·3D 복원·MANO가 도는 동안에도 바로 실행됩니다.
 NO_GPU_STAGES={'adopt','sam_settings_ready','mask_approved','tracking_approved','validate','publish'}
 STAGES={'adopt','prepare_raw','sam_settings_ready','sam3','mask_approved','preflight','track','tracking_approved','prepare_reconstruction','reconstruct','hands','validate','publish'}
+OVERLAP_DROP={'object':0,'hand':1}  # 겹침 정리: 지울 마스크 번호(0=물체, 1=손)
+def overlap_auto(req):
+ """SAM3가 끝난 직후(작업 성공 기록 전) 손·물체 겹침을 정리합니다. 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
+ drop=OVERLAP_DROP[req['sam_overlap_clean']]
+ print('SAM3 후 겹침 자동 정리: '+('물체' if drop==0 else '손')+' 마스크에서 겹친 부분을 지웁니다.',flush=True)
+ try:
+  cfg=json.loads(CONFIG.read_text())
+  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'overlap_auto','--config',str(CONFIG),'--episode',req['episode'],'--obj',str(drop)],
+                   capture_output=True,text=True,timeout=1800)
+  if r.returncode:print('겹침 자동 정리 실패(SAM3 결과는 그대로, 검수 화면의 겹침 정리로 다시 할 수 있습니다): '+r.stderr.strip()[-800:],flush=True);return
+  v=json.loads(r.stdout)
+  if v.get('skipped'):print('겹침 자동 정리 건너뜀: '+v['skipped'],flush=True)
+  else:print(f"겹침 자동 정리 완료: {v['frames']}개 프레임 · 마스크 {v['changed']}장 · {v['removed_px']}px 지움",flush=True)
+ except Exception as e:print('겹침 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
 def write(path,data):
  tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp');tmp.write_text(json.dumps(data,indent=2));os.replace(tmp,path)
 def folder(req):
@@ -31,6 +45,8 @@ def folder(req):
  # 손 포인트 방식(선택): sam_hand_mode='point_track'와 sam_hand_points가 함께, 물체 bbox/포인트 추적일 때만 옵니다.
  if ('sam_hand_mode' in req)!=('sam_hand_points' in req) or ('sam_hand_mode' in req and (req['sam_hand_mode']!='point_track' or mode not in need)):raise ValueError('Invalid SAM hand mode')
  if 'sam_hand_points' in req and len(json.dumps(req['sam_hand_points']))>6000:raise ValueError('Invalid SAM hand points')
+ # SAM3 후 겹침 자동 정리(선택, 이 PC 설정): sam3 단계에만 'object'(물체에서 지우기) 또는 'hand'(손에서 지우기)로 옵니다.
+ if 'sam_overlap_clean' in req and (req['stage']!='sam3' or req['sam_overlap_clean'] not in OVERLAP_DROP):raise ValueError('Invalid overlap clean option')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
@@ -144,6 +160,7 @@ def run(p):
        last_update=now;previous=key
     result=proc
     proc.wait()
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:
     # 최종 결과는 이미 NAS results에 검증 저장됐습니다. 작업 폴더 미러링·로컬 정리는 별도 프로세스가 이어서 합니다(상태: jobs/_nas_sync/<ep>).

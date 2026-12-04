@@ -737,6 +737,30 @@ def set_sam_default(data:SamDefault,req:Request):
  access.audit(req,'sam-default '+data.mode)
  return sam_default_mode()
 
+# ---- SAM3 후 손·물체 겹침 자동 정리(이 PC 설정) ----
+# 켜 두면 이후 이 PC에서 시작하는 모든 파이프라인 실행(연속 모드·전처리 일괄·대기열 포함)이 SAM3 직후 겹친 부분을 한쪽에서 지웁니다.
+OVERLAP_MODES={'off':'끔','object':'물체 마스크에서 지우기 (손 우선)','hand':'손 마스크에서 지우기 (물체 우선)'}
+def overlap_clean_default():
+ with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='overlap_clean_auto'").fetchone()
+ mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'off'
+ return {'mode':mode,'label':OVERLAP_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':OVERLAP_MODES}
+
+@app.get('/api/overlap-clean-default')
+def get_overlap_clean_default(req:Request):
+ guard(req)
+ return overlap_clean_default()
+
+class OverlapCleanDefault(BaseModel):
+ mode:str
+
+@app.post('/api/overlap-clean-default')
+def set_overlap_clean_default(data:OverlapCleanDefault,req:Request):
+ guard(req);u=access.user(req)
+ if data.mode not in OVERLAP_MODES:raise HTTPException(400,'겹침 자동 정리 설정을 확인하세요.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('overlap_clean_auto',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
+ access.audit(req,'overlap-clean-default '+data.mode)
+ return overlap_clean_default()
+
 # ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
 # 실행 화면에서 미리 선택되는 손 형상 프로필. ''=에피소드마다 β 보정(기존 방식). 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 규칙이 우선합니다.
 def hand_profile_default():
@@ -904,6 +928,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if bboxes:conf.update(sam_object_mode='bbox_track',sam_object_bboxes=bboxes)
    if points:conf.update(sam_object_mode='point_track',sam_object_points=points)
    if hands:conf.update(sam_hand_mode='point_track',sam_hand_points=hands)
+   # SAM3 후 겹침 자동 정리(이 PC 설정): 켜져 있을 때만 키를 넣습니다(꺼짐이면 실행 conf가 그대로).
+   if data.mode=='pipeline' and (ov:=overlap_clean_default()['mode'])!='off':conf['sam_overlap_clean']=ov
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
   if hand_choice is not None:

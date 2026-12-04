@@ -62,6 +62,8 @@ def request_for(stage,run_id,params):
  # 손 포인트 방식(선택): 물체 bbox/포인트 추적과 함께일 때만 키를 넣습니다. 없으면 작업 요청이 그대로입니다.
  if params.get('sam_hand_mode','text')=='point_track' and 'sam_object_mode' in req:
   req.update(sam_hand_mode='point_track',sam_hand_points=params.get('sam_hand_points'))
+ # SAM3 후 겹침 자동 정리(선택): sam3 단계에만 키를 넣습니다. 꺼져 있으면(키 없음) 작업 요청이 그대로입니다.
+ if stage=='sam3' and params.get('sam_overlap_clean') in ('object','hand'):req['sam_overlap_clean']=params['sam_overlap_clean']
  return req
 
 POKE_WAIT_SECONDS=8  # 한 번 확인할 때 짧은 작업의 완료를 기다리는 최대 시간
