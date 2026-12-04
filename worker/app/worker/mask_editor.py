@@ -1,5 +1,5 @@
 """Browser mask editing adapter; all actual writes use native mask_review.write_mask."""
-import argparse,base64,hashlib,io,json,sys,uuid
+import argparse,base64,hashlib,io,json,sys,time,uuid
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -264,6 +264,15 @@ def _sam_python(config):
  for line in (root/'kaist-full/config.env').read_text().splitlines():
   if line.startswith('KP_PY_SAM3='):return ' '.join(shlex.split(line.split('=',1)[1]))
  raise ValueError('sam-env python을 찾지 못했습니다 (config.env KP_PY_SAM3).')
+REFINE_PROGRESS=ROOT/'refine_progress'
+def _refine_note(ep,data):
+ """검수 화면이 1초마다 읽는 진행 상황(worker_service GET .../refine-progress). data=None이면 지웁니다."""
+ path=REFINE_PROGRESS/f'{ep}.json'
+ try:
+  if data is None:path.unlink(missing_ok=True);return
+  REFINE_PROGRESS.mkdir(exist_ok=True)
+  tmp=path.with_name(path.name+'.'+uuid.uuid4().hex[:6]+'.tmp');tmp.write_text(json.dumps({**data,'updated':time.time()},ensure_ascii=False));tmp.replace(path)
+ except OSError:pass   # 진행 표시는 부가 기능: 실패해도 작업은 계속
 def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_of):
  """CPU 마스크 다듬기 공통: script(wrist_cut.py/gap_fill.py)를 sam-env python으로 돌려 out/<cam>_<frame>.png를 받고,
  obj 마스크로 저장합니다(edit_history kind). job_of(cam,draft,src)는 카메라별 입력 폴더를 돌려줍니다."""
@@ -276,13 +285,26 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
   jobs=[{'cam':cam,'from':a,'to':b,**job_of(cam,draft,src)} for cam in range(4)]
   out=ROOT/kind/(ep+'_'+uuid.uuid4().hex[:8])
   out.parent.mkdir(exist_ok=True)
-  changed=[]
+  changed=[];started=time.time()
+  def note(phase,percent,text):_refine_note(ep,{'kind':kind,'phase':phase,'percent':round(percent,1),'text':text,'started':started,'from':a,'to':b})
+  note('compute',0,'계산 준비 중')
   try:
-   r=subprocess.run([_sam_python(config),str(ROOT/script)],input=json.dumps({'jobs':jobs,'out':str(out)}),
-                    capture_output=True,text=True,timeout=900)
-   lines=[l for l in r.stdout.splitlines() if l.startswith('{')]
-   res=json.loads(lines[-1]) if lines else {}
-   if r.returncode or not res.get('ok'):raise ValueError(script+' 계산 실패: '+(r.stderr.strip()[-600:] or r.stdout.strip()[-300:]))
+   import tempfile
+   res={}
+   with tempfile.TemporaryFile(mode='w+') as err:
+    proc=subprocess.Popen([_sam_python(config),str(ROOT/script)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True)
+    proc.stdin.write(json.dumps({'jobs':jobs,'out':str(out)}));proc.stdin.close()
+    last=0
+    for line in proc.stdout:  # 스크립트가 10프레임마다 {"p":{"cam","frac"}}, 카메라마다 {"job"}, 끝에 {"ok"}를 씁니다
+     if time.time()-started>900:proc.kill();raise ValueError(script+' 계산 시간 초과(15분)')
+     try:msg=json.loads(line)
+     except ValueError:continue
+     if 'p' in msg and time.time()-last>0.5:
+      cam,frac=msg['p']['cam'],msg['p']['frac'];last=time.time()
+      note('compute',80*(cam+frac)/4,f'계산 중 · 카메라 {cam+1}/4 · {round(frac*100)}%')
+     elif 'ok' in msg:res=msg
+    proc.wait();err.seek(0);errtext=err.read()
+   if proc.returncode or not res.get('ok'):raise ValueError(script+' 계산 실패: '+errtext.strip()[-600:])
    files=sorted((m for m in (re.fullmatch(r'([0-3])_(\d+)\.png',p.name) for p in out.glob('*.png')) if m),key=lambda m:(int(m[1]),int(m[2])))
    targets=[]
    for m in files:  # 저장 전에 모두 확인(중간에 멈춰 일부만 저장되지 않게)
@@ -291,7 +313,9 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
     if not path.is_file():continue  # 그 사이 지워진 마스크는 건드리지 않습니다
     targets.append((cam,f,out/m[0]))
    event=uuid.uuid4().hex;history=None
-   for cam,f,new in targets:
+   note('save',80,f'저장 중 · 0/{len(targets)}장')
+   for i,(cam,f,new) in enumerate(targets):
+    if i%10==0:note('save',80+20*i/max(1,len(targets)),f'저장 중 · {i}/{len(targets)}장')
     _,_,path,_=target(review,project,ep,cam,obj,f)  # 첫 저장에서 승인 해제로 폴더가 옮겨질 수 있어 매번 계산
     before=path.read_bytes()
     with Image.open(new) as im:mask=im.convert('L').point(lambda v:255 if v else 0)
@@ -303,7 +327,9 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
     audit={'event':event,'kind':kind,'episode':ep,'object':obj,'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],
            'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
     (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
-  finally:shutil.rmtree(out,ignore_errors=True)
+  finally:
+   shutil.rmtree(out,ignore_errors=True)
+   _refine_note(ep,None)
   per=[0,0,0,0]
   for cam,_ in changed:per[cam]+=1
   return {'changed':len(changed),'frames':len({f for _,f in changed}),'per_cam':per,'from':a,'to':b,'stats':res['jobs'],

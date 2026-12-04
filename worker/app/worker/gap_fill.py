@@ -79,9 +79,10 @@ def run_job(job, out_dir):
     frames = sorted(int(n[:-4]) for n in os.listdir(odir) if n.endswith('.png') and n[:-4].isdigit()) \
         if os.path.isdir(odir) else []
     changed = px_total = 0
-    for f in frames:
-        if not a <= f <= b:
-            continue
+    todo = [f for f in frames if a <= f <= b]
+    for i, f in enumerate(todo):
+        if i % 10 == 0:
+            print(json.dumps({'p': {'cam': cam, 'frac': round(i / max(1, len(todo)), 3)}}), flush=True)
         hp = os.path.join(hdir, f'{f}.png')
         if not os.path.isfile(hp):
             continue
@@ -105,7 +106,7 @@ def main():
     res = []
     for job in req['jobs']:
         res.append(run_job(job, out))
-        print(json.dumps({'progress': res[-1]}, ensure_ascii=False), flush=True)
+        print(json.dumps({'job': res[-1]}, ensure_ascii=False), flush=True)
     print(json.dumps({'ok': True, 'jobs': res}, ensure_ascii=False), flush=True)
 
 

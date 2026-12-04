@@ -283,12 +283,16 @@ def zone(info, shape):
 CONTEXT = 15       # 구간 앞뒤로 시간 맞춤에 함께 쓰는 프레임 수
 
 
-def process(frames, load_mask, load_image, keep=None):
+def process(frames, load_mask, load_image, keep=None, report=None):
     """frames: 프레임 번호들, load_mask(f)->bool HxW, load_image(f)->BGR. keep: 결과를 돌려줄 프레임(기본 전체).
     반환: ({f: 바뀐 새 마스크}, 통계). 바뀌지 않은 프레임은 넣지 않습니다(메모리를 아끼려고 프레임을 두 번 읽음)."""
     keep = set(frames) if keep is None else set(keep)
+    report = report or (lambda frac: None)
     per = {}
-    for f in frames:
+    total = max(1, len(frames))
+    for i, f in enumerate(frames):
+        if i % 10 == 0:
+            report(0.6 * i / total)      # 1단계(손목 찾기)가 대부분의 시간
         m = load_mask(f)
         if m is None or not m.any():
             continue
@@ -306,7 +310,9 @@ def process(frames, load_mask, load_image, keep=None):
     for tr in tracks:
         smooth(tr)
     out, changed, skipped = {}, 0, 0
-    for f in frames:
+    for i, f in enumerate(frames):
+        if i % 10 == 0:
+            report(0.6 + 0.4 * i / total)
         if f not in keep or not any('su' in i and not i.get('bad') for i in per.get(f, [])):
             continue
         m = load_mask(f)
@@ -357,7 +363,9 @@ def run_job(job, out_dir):
         if img is None:
             raise FileNotFoundError(os.path.join(cdir, f'{f}.png'))
         return img
-    new, st = process(frames, load_mask, load_image, keep=[f for f in frames if a <= f <= b])
+    def report(frac):
+        print(json.dumps({'p': {'cam': cam, 'frac': round(frac, 3)}}), flush=True)
+    new, st = process(frames, load_mask, load_image, keep=[f for f in frames if a <= f <= b], report=report)
     for f, m in new.items():
         cv2.imwrite(os.path.join(out_dir, f'{cam}_{f}.png'), m.astype(np.uint8) * 255)
     st.update(cam=cam, frames=len([f for f in frames if a <= f <= b]))
@@ -371,7 +379,7 @@ def main():
     res = []
     for job in req['jobs']:
         res.append(run_job(job, out))
-        print(json.dumps({'progress': res[-1]}, ensure_ascii=False), flush=True)
+        print(json.dumps({'job': res[-1]}, ensure_ascii=False), flush=True)
     print(json.dumps({'ok': True, 'jobs': res}, ensure_ascii=False), flush=True)
 
 

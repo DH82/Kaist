@@ -180,6 +180,15 @@ async def edit_save(dag_id:str,episode:str,request:Request,user:GetUserDep):
     data['operator']=user.get_name()
     return await in_thread(edit_backend,dag_id,episode,'save',data=data)
 
+@app.get('/dags/{dag_id}/episodes/{episode}/refine-progress',dependencies=[Depends(requires_access_dag(method='GET'))])
+def refine_progress(dag_id:str,episode:str):
+    """검수 화면의 손목 경계 정리·손가락 사이 빈틈 채우기 진행 상황(mask_editor._refine_note가 씀). 없으면 {}."""
+    if not re.fullmatch(r'ep_[A-Za-z0-9_]+',episode):raise HTTPException(400,'Invalid episode')
+    try:data=json.loads((WORKER_ROOT/'refine_progress'/f'{episode}.json').read_text())
+    except (OSError,ValueError):return {}
+    import time
+    return data if time.time()-data.get('updated',0)<600 else {}
+
 # ---- SAM3 마법봉 ----
 # sam-env에서 SAM3.1을 상주시키는 하위 프로세스(sam_wand_server.py)를 필요할 때만 띄웁니다.
 # 남은 GPU 메모리가 WAND_MIN_FREE_MB 이상이면 다른 GPU 작업 중에도 띄우며, WAND_IDLE초 동안

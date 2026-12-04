@@ -824,7 +824,18 @@ async function hcRefineRun(kind,single=false){
  let summary='',error=false;
  try{
   hcStatus(k.title+' 중… '+span);
-  const r=await hcPost({op:k.op,from,to});
+  // 워커가 계산·저장 진행 상황을 파일로 남기면 1초마다 읽어 상태줄에 보여 줍니다(요청은 끝날 때까지 기다림).
+  let polling=true;
+  const poll=(async()=>{
+   while(polling){
+    await new Promise(r=>setTimeout(r,1000));if(!polling)break;
+    try{const pg=await hcRequest(hcPath+'/refine-progress');
+     if(polling&&pg&&pg.kind===k.op){const sec=Math.round(Date.now()/1000-pg.started);hcStatus(k.title+' 중… '+span+' · '+pg.text+' · 전체 '+Math.round(pg.percent)+'% · '+sec+'초')}}
+    catch(_){}
+   }
+  })();
+  let r;
+  try{r=await hcPost({op:k.op,from,to})}finally{polling=false;await poll}
   summary=r.changed?k.title+' 완료 · '+span+' · '+k.target+' '+r.changed+'장('+r.frames+'개 프레임) · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+' · 결과를 넘겨 보며 확인하세요.':span+': '+k.none;
  }catch(err){summary=k.title+' 실패: '+err.message;error=true}
  finally{delete hcEmptyNav.lists[k.obj];hcBatch.running=false;hcEdit.saving=false}
