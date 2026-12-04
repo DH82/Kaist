@@ -740,10 +740,10 @@ def set_sam_default(data:SamDefault,req:Request):
 # ---- SAM3 후 손·물체 겹침 자동 정리(이 PC 설정) ----
 # 켜 두면 이후 이 PC에서 시작하는 모든 파이프라인 실행(연속 모드·전처리 일괄·대기열 포함)이 SAM3 직후 겹친 부분을 한쪽에서 지웁니다.
 # 설정 기록이 없으면 끔입니다(작업자가 실행 설정의 'SAM3 후 자동 정리'에서 이 PC 기본값을 바꿉니다).
-OVERLAP_MODES={'off':'끔 (기본)','object':'손 위의 물체','hand':'물체 위의 손'}
+OVERLAP_MODES={'off':'끔','object':'손 위의 물체 (기본)','hand':'물체 위의 손'}
 def overlap_clean_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='overlap_clean_auto'").fetchone()
- mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'off'
+ mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'object'
  return {'mode':mode,'label':OVERLAP_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':OVERLAP_MODES}
 
 @app.get('/api/overlap-clean-default')
@@ -762,13 +762,13 @@ def set_overlap_clean_default(data:OverlapCleanDefault,req:Request):
  access.audit(req,'overlap-clean-default '+data.mode)
  return overlap_clean_default()
 
-# ---- SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 끔) ----
+# ---- SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬) ----
 # 켜 두면 이후 이 PC에서 시작하는 파이프라인 실행이 SAM3 직후, 비어 있는 손·물체 마스크를 이웃 프레임 마스크를 따라 채웁니다
 # (검수 화면 '빈 마스크 일괄 적용'의 이어 붙이기를 클릭 없이 자동으로). 설정 기록이 없으면 끔입니다.
-EMPTY_FILL_MODES={'off':'끔 (기본)','on':'켬'}
+EMPTY_FILL_MODES={'off':'끔','on':'켬 (기본)'}
 def empty_fill_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='empty_fill_auto'").fetchone()
- mode=r['value'] if r and r['value'] in EMPTY_FILL_MODES else 'off'
+ mode=r['value'] if r and r['value'] in EMPTY_FILL_MODES else 'on'
  return {'mode':mode,'label':EMPTY_FILL_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':EMPTY_FILL_MODES}
 
 @app.get('/api/empty-fill-default')
@@ -784,13 +784,13 @@ def set_empty_fill_default(data:OverlapCleanDefault,req:Request):
  access.audit(req,'empty-fill-default '+data.mode)
  return empty_fill_default()
 
-# ---- SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 끔) ----
+# ---- SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬) ----
 # 켜 두면 이후 이 PC에서 시작하는 파이프라인 실행이 SAM3 직후, 손 마스크의 들쭉날쭉한 손목 경계를 팔 축에 수직인 직선으로 자르고
 # 앞뒤 프레임과 위치·기울기를 맞춥니다(검수 화면 '손목 경계 정리'를 자동으로). 설정 기록이 없으면 끔입니다.
-WRIST_CLEAN_MODES={'off':'끔 (기본)','on':'켬'}
+WRIST_CLEAN_MODES={'off':'끔','on':'켬 (기본)'}
 def wrist_clean_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='wrist_clean_auto'").fetchone()
- mode=r['value'] if r and r['value'] in WRIST_CLEAN_MODES else 'off'
+ mode=r['value'] if r and r['value'] in WRIST_CLEAN_MODES else 'on'
  return {'mode':mode,'label':WRIST_CLEAN_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':WRIST_CLEAN_MODES}
 
 @app.get('/api/wrist-clean-default')
@@ -806,12 +806,12 @@ def set_wrist_clean_default(data:OverlapCleanDefault,req:Request):
  access.audit(req,'wrist-clean-default '+data.mode)
  return wrist_clean_default()
 
-# ---- SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 끔) ----
+# ---- SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬) ----
 # 켜 두면 SAM3 직후, 손·물체 마스크 사이에 끼어 둘 다 비어 있는 곳(손 윤곽의 틈·손가락 사이) 가운데 물체 색인 픽셀을 물체 마스크로 채웁니다.
-GAP_FILL_MODES={'off':'끔 (기본)','on':'켬'}
+GAP_FILL_MODES={'off':'끔','on':'켬 (기본)'}
 def gap_fill_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='gap_fill_auto'").fetchone()
- mode=r['value'] if r and r['value'] in GAP_FILL_MODES else 'off'
+ mode=r['value'] if r and r['value'] in GAP_FILL_MODES else 'on'
  return {'mode':mode,'label':GAP_FILL_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':GAP_FILL_MODES}
 
 @app.get('/api/gap-fill-default')
@@ -996,11 +996,11 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if hands:conf.update(sam_hand_mode='point_track',sam_hand_points=hands)
    # SAM3 후 겹침 자동 정리(이 PC 설정): 켜져 있을 때만 키를 넣습니다(꺼짐이면 실행 conf가 그대로).
    if data.mode=='pipeline' and (ov:=overlap_clean_default()['mode'])!='off':conf['sam_overlap_clean']=ov
-   # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 끔)
+   # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and empty_fill_default()['mode']=='on':conf['sam_empty_fill']=True
-   # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 끔)
+   # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and wrist_clean_default()['mode']=='on':conf['sam_wrist_clean']=True
-   # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 끔)
+   # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and gap_fill_default()['mode']=='on':conf['sam_gap_fill']=True
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')

@@ -206,7 +206,7 @@ async function loadSamDefault(apply){
  samDefaultView();
  if(typeof contHandView==='function')contHandView();
 }
-// SAM3 후 자동 정리(이 PC 기본값, 모두 기본 끔): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
+// SAM3 후 자동 정리(이 PC 기본값; 저장값이 없으면 빈 마스크·손목·빈틈 켬, 겹침은 손 위의 물체): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
 // 이후 이 PC의 모든 실행(연속 모드·전처리 일괄 포함)에 적용됩니다. 순서는 SAM3 후 실제 실행 순서(①~④)입니다.
 const AUTO_FIX=[
  {key:'emptyFill',sel:'emptyFillAuto',api:'/api/empty-fill-default',name:'빈 마스크 채우기',short:'빈 마스크'},
