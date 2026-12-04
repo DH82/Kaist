@@ -23,18 +23,20 @@ def overlap_auto(req):
   if v.get('skipped'):print('겹침 자동 정리 건너뜀: '+v['skipped'],flush=True)
   else:print(f"겹침 자동 정리 완료: {v['frames']}개 프레임 · 마스크 {v['changed']}장 · {v['removed_px']}px 지움",flush=True)
  except Exception as e:print('겹침 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
-def wrist_auto(req):
- """SAM3가 끝난 직후(작업 성공 기록 전) 손 마스크의 손목 경계를 직선으로 정리합니다(CPU). 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
- print('SAM3 후 손목 경계 자동 정리: 손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.',flush=True)
+def _cpu_auto(req,action,name,desc):
+ """SAM3가 끝난 직후(작업 성공 기록 전) CPU 마스크 다듬기(mask_editor.py <action>)를 돌립니다. 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
+ print(f'SAM3 후 {name}: {desc}',flush=True)
  try:
   cfg=json.loads(CONFIG.read_text())
-  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'wrist_auto','--config',str(CONFIG),'--episode',req['episode']],
+  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),action,'--config',str(CONFIG),'--episode',req['episode']],
                    capture_output=True,text=True,timeout=1800)
-  if r.returncode:print('손목 경계 자동 정리 실패(SAM3 결과는 그대로, 검수 화면의 손목 경계 정리로 다시 할 수 있습니다): '+r.stderr.strip()[-800:],flush=True);return
+  if r.returncode:print(f'{name} 실패(SAM3 결과는 그대로, 검수 화면에서 다시 할 수 있습니다): '+r.stderr.strip()[-800:],flush=True);return
   v=json.loads(r.stdout)
-  if v.get('skipped'):print('손목 경계 자동 정리 건너뜀: '+v['skipped'],flush=True)
-  else:print(f"손목 경계 자동 정리 완료: 손 마스크 {v['changed']}장({v['frames']}개 프레임) 정리 · 카메라별 "+' · '.join(f'{i+1}번 {n}장' for i,n in enumerate(v['per_cam'])),flush=True)
- except Exception as e:print('손목 경계 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
+  if v.get('skipped'):print(f'{name} 건너뜀: '+v['skipped'],flush=True)
+  else:print(f"{name} 완료: 마스크 {v['changed']}장({v['frames']}개 프레임) · 카메라별 "+' · '.join(f'{i+1}번 {n}장' for i,n in enumerate(v['per_cam'])),flush=True)
+ except Exception as e:print(f'{name} 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
+def wrist_auto(req):_cpu_auto(req,'wrist_auto','손목 경계 자동 정리','손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.')
+def gap_auto(req):_cpu_auto(req,'gap_auto','손가락 사이 빈틈 자동 채우기','손·물체 사이 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다.')
 FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
 FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
 def sam_env(cfg):
@@ -107,6 +109,8 @@ def folder(req):
  if 'sam_empty_fill' in req and (req['stage']!='sam3' or req['sam_empty_fill'] is not True):raise ValueError('Invalid empty fill option')
  # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_wrist_clean' in req and (req['stage']!='sam3' or req['sam_wrist_clean'] is not True):raise ValueError('Invalid wrist clean option')
+ # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
+ if 'sam_gap_fill' in req and (req['stage']!='sam3' or req['sam_gap_fill'] is not True):raise ValueError('Invalid gap fill option')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
@@ -220,9 +224,11 @@ def run(p):
        last_update=now;previous=key
     result=proc
     proc.wait()
-   # 순서: 빈 마스크를 먼저 채우고, 손목 경계를 정리한 뒤 겹침을 정리합니다(새로 채운·자른 마스크의 겹침도 정리되도록).
+   # 순서: 빈 마스크 채우기 → 손목 경계 정리 → 손가락 사이 빈틈 채우기 → 겹침 정리
+   # (손목을 먼저 잘라야 잘린 팔뚝 옆 빈틈이 생기고, 빈틈은 물체로만 채우므로 마지막 겹침 정리와 충돌하지 않습니다).
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):empty_fill_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_gap_fill'):gap_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:

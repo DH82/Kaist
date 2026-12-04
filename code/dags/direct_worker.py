@@ -68,6 +68,8 @@ def request_for(stage,run_id,params):
  if stage=='sam3' and params.get('sam_empty_fill') is True:req['sam_empty_fill']=True
  # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬): 켜진 실행의 sam3 단계에만 키를 넣습니다.
  if stage=='sam3' and params.get('sam_wrist_clean') is True:req['sam_wrist_clean']=True
+ # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
+ if stage=='sam3' and params.get('sam_gap_fill') is True:req['sam_gap_fill']=True
  return req
 
 POKE_WAIT_SECONDS=8  # 한 번 확인할 때 짧은 작업의 완료를 기다리는 최대 시간

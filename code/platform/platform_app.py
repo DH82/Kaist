@@ -739,10 +739,11 @@ def set_sam_default(data:SamDefault,req:Request):
 
 # ---- SAM3 후 손·물체 겹침 자동 정리(이 PC 설정) ----
 # 켜 두면 이후 이 PC에서 시작하는 모든 파이프라인 실행(연속 모드·전처리 일괄·대기열 포함)이 SAM3 직후 겹친 부분을 한쪽에서 지웁니다.
-OVERLAP_MODES={'off':'끔','object':'물체 마스크에서 지우기 (손 우선)','hand':'손 마스크에서 지우기 (물체 우선)'}
+# 설정 기록이 없으면 '물체에서 지우기(손 우선)'입니다(12-04부터 기본 켬).
+OVERLAP_MODES={'object':'물체 마스크에서 지우기 (손 우선, 기본)','hand':'손 마스크에서 지우기 (물체 우선)','off':'끔'}
 def overlap_clean_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='overlap_clean_auto'").fetchone()
- mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'off'
+ mode=r['value'] if r and r['value'] in OVERLAP_MODES else 'object'
  return {'mode':mode,'label':OVERLAP_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':OVERLAP_MODES}
 
 @app.get('/api/overlap-clean-default')
@@ -804,6 +805,27 @@ def set_wrist_clean_default(data:OverlapCleanDefault,req:Request):
  with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('wrist_clean_auto',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
  access.audit(req,'wrist-clean-default '+data.mode)
  return wrist_clean_default()
+
+# ---- SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬) ----
+# 켜 두면 SAM3 직후, 손·물체 마스크 사이에 끼어 둘 다 비어 있는 곳(손 윤곽의 틈·손가락 사이) 가운데 물체 색인 픽셀을 물체 마스크로 채웁니다.
+GAP_FILL_MODES={'on':'켬 (기본)','off':'끔'}
+def gap_fill_default():
+ with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='gap_fill_auto'").fetchone()
+ mode=r['value'] if r and r['value'] in GAP_FILL_MODES else 'on'
+ return {'mode':mode,'label':GAP_FILL_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':GAP_FILL_MODES}
+
+@app.get('/api/gap-fill-default')
+def get_gap_fill_default(req:Request):
+ guard(req)
+ return gap_fill_default()
+
+@app.post('/api/gap-fill-default')
+def set_gap_fill_default(data:OverlapCleanDefault,req:Request):
+ guard(req);u=access.user(req)
+ if data.mode not in GAP_FILL_MODES:raise HTTPException(400,'손가락 사이 빈틈 자동 채우기 설정을 확인하세요.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('gap_fill_auto',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
+ access.audit(req,'gap-fill-default '+data.mode)
+ return gap_fill_default()
 
 # ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
 # 실행 화면에서 미리 선택되는 손 형상 프로필. ''=에피소드마다 β 보정(기존 방식). 자동 지정 규칙(예: 12-03 촬영분 → User2)에 맞는 RAW는 규칙이 우선합니다.
@@ -978,6 +1000,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if data.mode=='pipeline' and empty_fill_default()['mode']=='on':conf['sam_empty_fill']=True
    # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and wrist_clean_default()['mode']=='on':conf['sam_wrist_clean']=True
+   # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
+   if data.mode=='pipeline' and gap_fill_default()['mode']=='on':conf['sam_gap_fill']=True
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
   if hand_choice is not None:
