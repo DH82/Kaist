@@ -253,8 +253,61 @@ def overlap_auto(review,project,ep,drop):
  meta=json.loads((review.source(d)/'metadata.json').read_text())
  return overlap_clean(review,project,ep,{'drop':drop,'from':0,'to':meta['frame_num']-1},'자동(SAM3 후 겹침 정리)',auto=True)
 
+# ---- SAM3 후 빈 마스크 자동 채우기(이어 붙이기) ----
+# fill_source: 채울 대상(카메라·대상별 프레임 픽셀 수와 폴더 경로)을 sam_wand_server.py fill 요청 형식으로 돌려줍니다.
+# apply_fill: fill 결과(out/<cam>_<obj>_<frame>.png)를 여전히 비어 있는 프레임에만 저장하고, 이전 파일은 edit_history에 보관합니다.
+FILL_HAND_TEXT='hand'
+def fill_source(review,project,ep,min_px=64):
+ d=review.root(project,ep)
+ state=json.loads((d/'state.json').read_text())
+ if state.get('status')!='mask_review_pending':return {'skipped':'status '+str(state.get('status'))}
+ if (d/'review/approved.json').exists():return {'skipped':'이미 승인됨'}
+ with episode_lock(project,ep):
+  draft=review.prepare_draft(project,ep);d=review.root(project,ep)
+  meta=json.loads((review.source(d)/'metadata.json').read_text());n=meta['frame_num']
+  names={1:FILL_HAND_TEXT,0:sam_prompt(review,d).strip()}
+  def area(path):
+   if not path.is_file():return -1
+   with Image.open(path) as im:return sum(im.convert('L').histogram()[1:])
+  jobs=[]
+  for obj in (1,0):
+   if not names[obj]:continue  # 물체 이름이 없는 실행(예: bbox/포인트 추적만)은 물체를 채우지 않습니다.
+   for cam in range(4):
+    areas=[area(draft/f'mask/{cam}/{obj}/{f}.png') for f in range(n)]
+    if not any(a<min_px for a in areas) or not any(a>=min_px for a in areas):continue
+    jobs.append({'cam':cam,'obj':obj,'text':names[obj],'frames':n,'areas':areas,'mask_dir':str(draft/f'mask/{cam}/{obj}'),
+                 'other_dir':str(draft/f'mask/{cam}/{1-obj}'),'color_dir':str(review.source(d)/f'color/{cam}')})
+  return {'jobs':jobs,'frames':n}
+def apply_fill(review,project,ep,data):
+ out=Path(data['out']);min_px=int(data.get('min_px',64))
+ import re
+ files=sorted((m for m in (re.fullmatch(r'([0-3])_([01])_(\d+)\.png',p.name) for p in out.glob('*.png')) if m),key=lambda m:(int(m[1]),int(m[2]),int(m[3])))
+ if not files:return {'saved':0,'skipped':0}
+ with episode_lock(project,ep):
+  d=review.root(project,ep)
+  if json.loads((d/'state.json').read_text()).get('status')!='mask_review_pending' or (d/'review/approved.json').exists():return {'saved':0,'skipped':len(files),'reason':'검수 대기 상태가 아님'}
+  event=uuid.uuid4().hex;history=None;saved=[];skipped=0
+  for m in files:
+   cam,obj,f=int(m[1]),int(m[2]),int(m[3])
+   d,draft,path,meta=target(review,project,ep,cam,obj,f)
+   before=None
+   if path.exists():
+    before=path.read_bytes()
+    with Image.open(io.BytesIO(before)) as im:
+     if sum(im.convert('L').histogram()[1:])>=min_px:skipped+=1;continue  # 그 사이 채워짐
+   with Image.open(out/m[0]) as im:mask=im.convert('L').point(lambda v:255 if v else 0)
+   history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True,exist_ok=True)  # 저장 중 폴더가 옮겨져도 따라가도록 매번 계산
+   if before is not None:(history/'before'/f'{cam}_{obj}_{f}.png').write_bytes(before)
+   review.write_mask(project,ep,cam,obj,f,mask);saved.append([cam,obj,f])
+  if history is not None:
+   d=review.root(project,ep);history=d/'review/edit_history'/event
+   audit={'event':event,'kind':'empty_fill','episode':ep,'changed':saved,'auto':True,'operator':'자동(SAM3 후 빈 마스크 채우기)',
+          'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
+   (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
+  return {'saved':len(saved),'skipped':skipped,'hand':sum(1 for _,o,_ in saved if o==1),'object':sum(1 for _,o,_ in saved if o==0)}
+
 if __name__=='__main__':
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
  parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);args=parser.parse_args()
  try:
   review,project,ep=context(args.config,args.episode)
@@ -264,6 +317,8 @@ if __name__=='__main__':
   elif args.action=='apply_track':
    payload=json.load(sys.stdin);value=apply_track(review,project,ep,payload,payload.get('operator',''))
   elif args.action=='overlap_auto':value=overlap_auto(review,project,ep,args.obj)
+  elif args.action=='fill_source':value=fill_source(review,project,ep)
+  elif args.action=='apply_fill':value=apply_fill(review,project,ep,json.load(sys.stdin))
   else:
    # 저장 요청(POST /edit)의 op로 묶음 저장·픽셀 수 조회를 구분합니다(워커 서비스 경로를 늘리지 않습니다).
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None

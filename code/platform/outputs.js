@@ -219,6 +219,19 @@ $('overlapAuto').onchange=async()=>{
  catch(e){notice(e.message,true)}
  overlapAutoView();
 };
+// SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
+let emptyFillAuto=null;
+function emptyFillAutoView(){
+ if(!emptyFillAuto){$('emptyFillAutoNote').textContent='';return}
+ $('emptyFillAuto').value=emptyFillAuto.mode;
+ $('emptyFillAutoNote').textContent='이 PC 설정 · '+(emptyFillAuto.mode==='off'?'꺼짐':'켜짐 · 연속 모드·전처리 일괄 실행에도 적용')+(emptyFillAuto.by?' · '+emptyFillAuto.by+' 변경':'');
+}
+async function loadEmptyFillAuto(){try{emptyFillAuto=await api('/api/empty-fill-default')}catch(e){emptyFillAuto=null}emptyFillAutoView()}
+$('emptyFillAuto').onchange=async()=>{
+ try{emptyFillAuto=await api('/api/empty-fill-default',{method:'POST',body:JSON.stringify({mode:$('emptyFillAuto').value})});notice('SAM3 후 빈 마스크 자동 채우기를 "'+emptyFillAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
+ catch(e){notice(e.message,true)}
+ emptyFillAutoView();
+};
 $('samDefaultSave').onclick=async()=>{
  try{samDefault=await api('/api/sam-default',{method:'POST',body:JSON.stringify({mode:samMode()})});notice('이 PC의 기본 분할 방식을 "'+samDefault.label+'"(으)로 저장했습니다.');samDefaultView();if(typeof contHandView==='function')contHandView()}
  catch(e){notice(e.message,true)}

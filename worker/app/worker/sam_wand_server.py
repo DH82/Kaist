@@ -263,6 +263,123 @@ def track(req):
             'seed_area': int(seed.sum()), 'method': info['method'], 'message': info['message']}
 
 
+def fill(req):
+    """SAM3 직후 빈 마스크 자동 채우기(이어 붙이기). 클릭 없이 SAM3가 만든 이웃 프레임 마스크를 기준으로 씁니다.
+
+    요청: {"type": "fill", "out": "<새 폴더>", "min_px": 64, "gap": 10, "threshold": 0.5,
+           "jobs": [{"cam", "obj", "text", "frames", "areas": [프레임별 픽셀 수, -1=파일 없음],
+                     "mask_dir", "other_dir", "color_dir"}]}
+    - 앞으로 한 번(이전 프레임 기준), 뒤로 한 번(다음 프레임 기준) 훑으며, 비어 있는(min_px 미만) 프레임마다
+      gap 프레임 안의 가장 가까운 마스크(원래 있거나 방금 채운 것)를 기준으로 삼습니다.
+    - 이름(text)으로 검출한 것 중, 기준 마스크를 움직임 여유만큼 넓힌 영역과 10% 이상 겹치는 것을 모두 합칩니다
+      (두 손이 한 마스크에 있어도 둘 다 채움). 다른 대상(손↔물체) 마스크 안에 절반 이상 들어가는 검출은 뺍니다.
+    - 결과는 out/<cam>_<obj>_<frame>.png 로만 씁니다. 실제 저장(수정 이력 포함)은 mask_editor.py apply_fill이 합니다.
+    """
+    import cv2
+    out = req['out']
+    os.makedirs(out, exist_ok=True)
+    min_px = int(req.get('min_px') or 64)
+    gap = int(req.get('gap') or 10)
+    thr = float(req.get('threshold') or 0.5)
+    jobs = req['jobs']
+    total = sum(sum(1 for a in j['areas'] if a < min_px) for j in jobs)
+    done, last, summary = 0, 0.0, []
+
+    def progress():
+        with open(os.path.join(out, 'progress.json.tmp'), 'w') as fh:
+            json.dump({'done': done, 'total': total}, fh)
+        os.replace(os.path.join(out, 'progress.json.tmp'), os.path.join(out, 'progress.json'))
+
+    def load(path):
+        if not os.path.isfile(path):
+            return None
+        with Image.open(path) as im:
+            return np.asarray(im.convert('L')) > 0
+
+    for job in jobs:
+        cam, obj, text, n = int(job['cam']), int(job['obj']), str(job['text']).strip()[:120], int(job['frames'])
+        areas = list(job['areas'])
+        empty = [f for f in range(n) if areas[f] < min_px]
+        stat = {'cam': cam, 'obj': obj, 'empty': len(empty), 'filled': 0, 'no_anchor': 0, 'not_found': 0}
+        if not text or not empty:
+            summary.append(stat)
+            continue
+        filled, cache, detections, tried = {}, {}, {}, set()
+
+        def mask_at(g):
+            if g in filled:
+                return filled[g]
+            if areas[g] < min_px:
+                return None
+            if g not in cache:
+                cache[g] = load(os.path.join(job['mask_dir'], f'{g}.png'))
+                if len(cache) > 2 * gap + 4:
+                    cache.pop(next(iter(cache)))
+            return cache.get(g)
+
+        def anchor(f, back):
+            for d in range(1, gap + 1):
+                g = f - back * d
+                if 0 <= g < n:
+                    m = mask_at(g)
+                    if m is not None and m.any():
+                        return g, d, m
+            return None
+
+        def detect(f):
+            if f not in detections:
+                path = os.path.join(job['color_dir'], f'{f}.png')
+                found = []
+                if os.path.isfile(path):
+                    sid = session_for(path)
+                    reset(sid)
+                    found = [m for _, m, _ in masks_of(add(sid, text=text, output_prob_thresh=thr)) if m.any()]
+                detections.clear()  # 메모리 절약: 마지막 프레임 결과만 보관(뒤로 훑을 때 다시 검출될 수 있음)
+                detections[f] = found
+            return detections[f]
+
+        for back, order in ((1, range(n)), (-1, range(n - 1, -1, -1))):
+            for f in order:
+                if areas[f] >= min_px or f in filled:
+                    continue
+                a = anchor(f, back)
+                if a is None:
+                    continue
+                g, d, base = a
+                tried.add(f)
+                found = detect(f)
+                H, W = base.shape
+                r = max(3, int(round(0.025 * (W * W + H * H) ** 0.5 * min(d, 4))))
+                grown = cv2.dilate(base.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
+                other = load(os.path.join(job['other_dir'], f'{f}.png'))
+                union = np.zeros((H, W), bool)
+                for m in found:
+                    if m.shape != (H, W):
+                        continue
+                    area = int(m.sum())
+                    if (m & grown).sum() < 0.1 * area:
+                        continue
+                    if other is not None and (m & other).sum() > 0.5 * area:
+                        continue
+                    union |= m
+                if int(union.sum()) < min_px:
+                    continue
+                filled[f] = union
+                Image.fromarray(union.astype(np.uint8) * 255).save(os.path.join(out, f'{cam}_{obj}_{f}.png'))
+                done += 1
+                if time.monotonic() - last > 1.5:
+                    progress(); last = time.monotonic()
+        stat['filled'] = len(filled)
+        stat['no_anchor'] = sum(1 for f in empty if f not in tried)
+        stat['not_found'] = len(tried) - len(filled)
+        summary.append(stat)
+        free_gpu(close_sessions=True)
+    done = total
+    progress()
+    peak = int(torch.cuda.max_memory_allocated() / 2**20) if torch.cuda.is_available() else None
+    return {'ok': True, 'peak_mb': peak, 'jobs': summary}
+
+
 PROTO.write(json.dumps({'ready': True}) + '\n'); PROTO.flush()
 for line in sys.stdin:
     if not line.strip():
@@ -270,7 +387,8 @@ for line in sys.stdin:
     try:
         with torch.inference_mode():
             req = json.loads(line)
-            resp = track(req) if req.get('type') == 'track' else segment(req)
+            kind = req.get('type')
+            resp = track(req) if kind == 'track' else fill(req) if kind == 'fill' else segment(req)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         resp = {'ok': False, 'error': str(e)}

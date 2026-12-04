@@ -23,6 +23,50 @@ def overlap_auto(req):
   if v.get('skipped'):print('겹침 자동 정리 건너뜀: '+v['skipped'],flush=True)
   else:print(f"겹침 자동 정리 완료: {v['frames']}개 프레임 · 마스크 {v['changed']}장 · {v['removed_px']}px 지움",flush=True)
  except Exception as e:print('겹침 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
+FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
+FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
+def sam_env(cfg):
+ """sam-env 실행 환경(worker_service의 마법봉과 같은 방식)."""
+ import shlex
+ scripts=Path(cfg['scripts_dir'])
+ root=Path(json.loads((scripts/'runtime.local.json').read_text())['pipeline_root'])
+ env=os.environ.copy()
+ for line in (root/'kaist-full/config.env').read_text().splitlines():
+  if line and not line.startswith('#'):
+   k,v=line.split('=',1);env[k]=' '.join(shlex.split(v))
+ env.update(PYTHONUNBUFFERED='1',PYTORCH_ALLOC_CONF='expandable_segments:True',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
+ return env,root/'kaist-full/PhysTwin'
+def empty_fill_auto(req):
+ """SAM3가 끝난 직후(작업 성공 기록 전) 빈 손·물체 마스크를 이웃 프레임 마스크를 따라 채웁니다(빈 마스크 이어 붙이기).
+ SAM3 작업이 쥔 GPU 자리에서 그대로 돌고, 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
+ import shutil
+ print('SAM3 후 빈 마스크 자동 채우기: 이웃 프레임 마스크를 따라 빈 손·물체 마스크를 채웁니다.',flush=True)
+ out=ROOT/'empty_fill'/(req['episode']+'_'+uuid.uuid4().hex[:8])
+ try:
+  cfg=json.loads(CONFIG.read_text())
+  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'fill_source','--config',str(CONFIG),'--episode',req['episode']],
+                   capture_output=True,text=True,timeout=900)
+  if r.returncode:print('빈 마스크 자동 채우기 실패(대상 조회): '+r.stderr.strip()[-800:],flush=True);return
+  src=json.loads(r.stdout)
+  if src.get('skipped'):print('빈 마스크 자동 채우기 건너뜀: '+src['skipped'],flush=True);return
+  if not src['jobs']:print('빈 마스크 자동 채우기: 채울 프레임이 없습니다.',flush=True);return
+  empty=sum(sum(1 for a in j['areas'] if a<FILL_MIN_PX) for j in src['jobs'])
+  print(f'빈 마스크 자동 채우기: 카메라·대상 {len(src["jobs"])}곳 · 빈 프레임 {empty}개 검사',flush=True)
+  env,cwd=sam_env(cfg)
+  fill={'type':'fill','jobs':src['jobs'],'out':str(out),'min_px':FILL_MIN_PX,'gap':FILL_GAP}
+  with (ROOT/'sam_fill.log').open('ab') as log:
+   p=subprocess.run([env['KP_PY_SAM3'],str(ROOT/'sam_wand_server.py')],input=json.dumps(fill)+'\n',cwd=cwd,env=env,
+                    stdout=subprocess.PIPE,stderr=log,text=True,timeout=3600)
+  lines=[l for l in p.stdout.splitlines() if l.strip().startswith('{')]
+  resp=json.loads(lines[-1]) if len(lines)>=2 else {'ok':False,'error':'SAM3 응답 없음 (worker/sam_fill.log 확인)'}
+  if not resp.get('ok'):print('빈 마스크 자동 채우기 실패(SAM3 결과는 그대로): '+str(resp.get('error'))[:500],flush=True);return
+  a=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'apply_fill','--config',str(CONFIG),'--episode',req['episode']],
+                   input=json.dumps({'out':str(out),'min_px':FILL_MIN_PX}),capture_output=True,text=True,timeout=1800)
+  if a.returncode:print('빈 마스크 자동 채우기 실패(저장): '+a.stderr.strip()[-800:],flush=True);return
+  v=json.loads(a.stdout);left=sum(j['not_found']+j['no_anchor'] for j in resp['jobs'])
+  print(f"빈 마스크 자동 채우기 완료: 빈 프레임 {empty}개 중 {v['saved']}개 저장(손 {v.get('hand',0)} · 물체 {v.get('object',0)}) · 못 채움 {left}개(검출 없음·이웃 마스크 없음)",flush=True)
+ except Exception as e:print('빈 마스크 자동 채우기 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
+ finally:shutil.rmtree(out,ignore_errors=True)
 def write(path,data):
  tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp');tmp.write_text(json.dumps(data,indent=2));os.replace(tmp,path)
 def folder(req):
@@ -47,6 +91,8 @@ def folder(req):
  if 'sam_hand_points' in req and len(json.dumps(req['sam_hand_points']))>6000:raise ValueError('Invalid SAM hand points')
  # SAM3 후 겹침 자동 정리(선택, 이 PC 설정): sam3 단계에만 'object'(물체에서 지우기) 또는 'hand'(손에서 지우기)로 옵니다.
  if 'sam_overlap_clean' in req and (req['stage']!='sam3' or req['sam_overlap_clean'] not in OVERLAP_DROP):raise ValueError('Invalid overlap clean option')
+ # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
+ if 'sam_empty_fill' in req and (req['stage']!='sam3' or req['sam_empty_fill'] is not True):raise ValueError('Invalid empty fill option')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
@@ -160,6 +206,8 @@ def run(p):
        last_update=now;previous=key
     result=proc
     proc.wait()
+   # 순서: 빈 마스크를 먼저 채운 뒤 겹침을 정리합니다(새로 채운 마스크의 겹침도 정리되도록).
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):empty_fill_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:
