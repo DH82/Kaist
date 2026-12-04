@@ -206,57 +206,34 @@ async function loadSamDefault(apply){
  samDefaultView();
  if(typeof contHandView==='function')contHandView();
 }
-// SAM3 후 겹침 자동 정리(이 PC 설정): 고르면 바로 저장되고 이후 이 PC의 모든 실행에 적용됩니다.
-let overlapAuto=null;
-function overlapAutoView(){
- if(!overlapAuto){$('overlapAutoNote').textContent='';return}
- $('overlapAuto').value=overlapAuto.mode;
- $('overlapAutoNote').textContent='이 PC 설정 · '+(overlapAuto.mode==='off'?'꺼짐':'켜짐: '+overlapAuto.label+' · 연속 모드·전처리 일괄 실행에도 적용')+(overlapAuto.by?' · '+overlapAuto.by+' 변경':'');
+// SAM3 후 자동 정리(이 PC 기본값, 모두 기본 끔): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
+// 이후 이 PC의 모든 실행(연속 모드·전처리 일괄 포함)에 적용됩니다. 순서는 SAM3 후 실제 실행 순서(①~④)입니다.
+const AUTO_FIX=[
+ {key:'emptyFill',sel:'emptyFillAuto',api:'/api/empty-fill-default',name:'빈 마스크 채우기',short:'빈 마스크'},
+ {key:'wristClean',sel:'wristCleanAuto',api:'/api/wrist-clean-default',name:'손목 경계 정리',short:'손목'},
+ {key:'gapFill',sel:'gapFillAuto',api:'/api/gap-fill-default',name:'손가락 사이 빈틈 채우기',short:'빈틈'},
+ {key:'overlap',sel:'overlapAuto',api:'/api/overlap-clean-default',name:'손·물체 겹침 정리',short:'겹침'}];
+const autoFix={};
+function autoFixView(){
+ const on=[];
+ for(const f of AUTO_FIX){
+  const v=autoFix[f.key];
+  if(!v){$(f.sel+'Note').textContent='';continue}
+  $(f.sel).value=v.mode;
+  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'손에서':'물체에서')+')':''));
+  $(f.sel+'Note').textContent=v.by?v.by+' 변경':'';
+ }
+ const loaded=AUTO_FIX.some(f=>autoFix[f.key]);
+ $('autoFixSummary').textContent=!loaded?'설정을 불러오지 못했습니다':on.length?'켜짐: '+on.join(' · '):'모두 끔';
 }
-async function loadOverlapAuto(){try{overlapAuto=await api('/api/overlap-clean-default')}catch(e){overlapAuto=null}overlapAutoView()}
-$('overlapAuto').onchange=async()=>{
- try{overlapAuto=await api('/api/overlap-clean-default',{method:'POST',body:JSON.stringify({mode:$('overlapAuto').value})});notice('SAM3 후 겹침 자동 정리를 "'+overlapAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
- catch(e){notice(e.message,true)}
- overlapAutoView();
-};
-// SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
-let emptyFillAuto=null;
-function emptyFillAutoView(){
- if(!emptyFillAuto){$('emptyFillAutoNote').textContent='';return}
- $('emptyFillAuto').value=emptyFillAuto.mode;
- $('emptyFillAutoNote').textContent='이 PC 설정 · '+(emptyFillAuto.mode==='off'?'꺼짐':'켜짐 · 연속 모드·전처리 일괄 실행에도 적용')+(emptyFillAuto.by?' · '+emptyFillAuto.by+' 변경':'');
+async function loadAutoFix(){
+ await Promise.all(AUTO_FIX.map(async f=>{try{autoFix[f.key]=await api(f.api)}catch(e){autoFix[f.key]=null}}));
+ autoFixView();
 }
-async function loadEmptyFillAuto(){try{emptyFillAuto=await api('/api/empty-fill-default')}catch(e){emptyFillAuto=null}emptyFillAutoView()}
-$('emptyFillAuto').onchange=async()=>{
- try{emptyFillAuto=await api('/api/empty-fill-default',{method:'POST',body:JSON.stringify({mode:$('emptyFillAuto').value})});notice('SAM3 후 빈 마스크 자동 채우기를 "'+emptyFillAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
+for(const f of AUTO_FIX)$(f.sel).onchange=async()=>{
+ try{autoFix[f.key]=await api(f.api,{method:'POST',body:JSON.stringify({mode:$(f.sel).value})});notice('SAM3 후 '+f.name+'를 "'+autoFix[f.key].label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
  catch(e){notice(e.message,true)}
- emptyFillAutoView();
-};
-// SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
-let wristCleanAuto=null;
-function wristCleanAutoView(){
- if(!wristCleanAuto){$('wristCleanAutoNote').textContent='';return}
- $('wristCleanAuto').value=wristCleanAuto.mode;
- $('wristCleanAutoNote').textContent='이 PC 설정 · '+(wristCleanAuto.mode==='off'?'꺼짐':'켜짐 · 연속 모드·전처리 일괄 실행에도 적용')+(wristCleanAuto.by?' · '+wristCleanAuto.by+' 변경':'');
-}
-async function loadWristCleanAuto(){try{wristCleanAuto=await api('/api/wrist-clean-default')}catch(e){wristCleanAuto=null}wristCleanAutoView()}
-$('wristCleanAuto').onchange=async()=>{
- try{wristCleanAuto=await api('/api/wrist-clean-default',{method:'POST',body:JSON.stringify({mode:$('wristCleanAuto').value})});notice('SAM3 후 손목 경계 자동 정리를 "'+wristCleanAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
- catch(e){notice(e.message,true)}
- wristCleanAutoView();
-};
-// SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
-let gapFillAuto=null;
-function gapFillAutoView(){
- if(!gapFillAuto){$('gapFillAutoNote').textContent='';return}
- $('gapFillAuto').value=gapFillAuto.mode;
- $('gapFillAutoNote').textContent='이 PC 설정 · '+(gapFillAuto.mode==='off'?'꺼짐':'켜짐 · 연속 모드·전처리 일괄 실행에도 적용')+(gapFillAuto.by?' · '+gapFillAuto.by+' 변경':'');
-}
-async function loadGapFillAuto(){try{gapFillAuto=await api('/api/gap-fill-default')}catch(e){gapFillAuto=null}gapFillAutoView()}
-$('gapFillAuto').onchange=async()=>{
- try{gapFillAuto=await api('/api/gap-fill-default',{method:'POST',body:JSON.stringify({mode:$('gapFillAuto').value})});notice('SAM3 후 손가락 사이 빈틈 자동 채우기를 "'+gapFillAuto.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
- catch(e){notice(e.message,true)}
- gapFillAutoView();
+ autoFixView();
 };
 $('samDefaultSave').onclick=async()=>{
  try{samDefault=await api('/api/sam-default',{method:'POST',body:JSON.stringify({mode:samMode()})});notice('이 PC의 기본 분할 방식을 "'+samDefault.label+'"(으)로 저장했습니다.');samDefaultView();if(typeof contHandView==='function')contHandView()}
