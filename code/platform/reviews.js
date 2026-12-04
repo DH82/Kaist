@@ -28,7 +28,8 @@ async function hcRequest(url,options={}){
  const response=await fetch(url,{credentials:'same-origin',cache:'no-store',...options});
  return readUiJson(response);
 }
-function hcStatus(text,error=false){$('hcStatus').textContent=text;$('hcStatus').className=error?'hcMessage error':'hcMessage'}
+// 마스크 검수 화면이 보일 때는 '표시 · 색' 줄 끝 칸에, 그 밖(추적 검수·불러오는 중)에는 위쪽 칸에 메시지를 씁니다.
+function hcStatus(text,error=false){const top=$('hcStatus'),inl=$('hcStatusInline'),useInl=Boolean(inl&&inl.closest('.hcControlRow').offsetParent!==null),el=useInl?inl:top,other=useInl?top:inl;el.textContent=text;el.className=(useInl?'hcMessage hcMessageInline':'hcMessage')+(error?' error':'');if(other){other.textContent='';other.className=useInl?'hcMessage':'hcMessage hcMessageInline'}}
 function hcStop(){clearInterval(hcTimer);hcTimer=null;if($('hcPlay'))$('hcPlay').textContent='▶ 재생';hcVideos().forEach(v=>v.pause())}
 function hcApproved(){return hcMeta&&hcMeta.approval.status==='approved'}
 function hcRequiredFrames(){return Array.from({length:hcMeta.frames},(_,i)=>i)}
