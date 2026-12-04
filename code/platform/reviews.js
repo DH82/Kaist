@@ -203,13 +203,18 @@ hcVideos().forEach((v,i)=>{v.ontimeupdate=()=>{if(!hcMeta||hcStage!=='tracking')
 
 setInterval(()=>{if(!document.hidden&&!pendingHcQueue&&page==='review'&&!$('hcQueuePanel').classList.contains('hidden'))loadHcQueue()},20000);
 
-function hcStepFrame(delta){if(!hcMeta||hcStage!=='mask')return;hcStop();hcShowFrame(hcFrame+delta)}
+// 방향키·이전/다음 버튼은 한 번에 한 프레임만: 지금 프레임을 불러오는 중(또는 수정 저장 여부를 묻는 중)이면 누른 것을 쌓지 않고 버립니다.
+function hcStepFrame(delta){if(!hcMeta||hcStage!=='mask'||hcFrameLoading||hcFrameAsking)return;hcStop();hcShowFrame(hcFrame+delta)}
 $('hcPrevFrame').onclick=()=>hcStepFrame(-1);
 $('hcNextFrame').onclick=()=>hcStepFrame(1);
+// 프레임 슬라이더에 포커스가 있어도(슬라이더를 클릭한 뒤) 브라우저 기본 이동 대신 같은 한 프레임 이동을 씁니다.
+const HC_FRAME_SLIDERS=new Set(['hcSlider','hcSliderBottom']);
 document.addEventListener('keydown',e=>{
- if(page!=='review'||!hcMeta||hcStage!=='mask'||$('hcWorkspace').classList.contains('hidden')||document.querySelector('dialog[open]')||e.target.closest('input,textarea,select,[contenteditable="true"]')||e.ctrlKey||e.metaKey||e.altKey)return;
- if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();hcStepFrame(e.key==='ArrowLeft'?-1:1)}
-});
+ if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return;
+ const onSlider=HC_FRAME_SLIDERS.has(e.target.id);
+ if(page!=='review'||!hcMeta||hcStage!=='mask'||$('hcWorkspace').classList.contains('hidden')||document.querySelector('dialog[open]')||(!onSlider&&e.target.closest('input,textarea,select,[contenteditable="true"]'))||e.ctrlKey||e.metaKey||e.altKey)return;
+ e.preventDefault();hcStepFrame(e.key==='ArrowLeft'?-1:1);
+},true);
 
 $('hcMissing').onclick=()=>{if(!hcMeta||hcFrameLoading)return;hcStop();$('hcMaskMode').value='overlay';const missing=hcRequiredFrames().find(f=>hcVisited.some(v=>!v.has(f)));if(missing!==undefined)hcShowFrame(missing)};
 
