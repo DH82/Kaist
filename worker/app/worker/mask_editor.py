@@ -392,7 +392,9 @@ def fill_source(review,project,ep,min_px=64):
     if not any(a<min_px for a in areas) or not any(a>=min_px for a in areas):continue
     jobs.append({'cam':cam,'obj':obj,'text':names[obj],'frames':n,'areas':areas,'mask_dir':str(draft/f'mask/{cam}/{obj}'),
                  'other_dir':str(draft/f'mask/{cam}/{1-obj}'),'color_dir':str(review.source(d)/f'color/{cam}')})
-  return {'jobs':jobs,'frames':n}
+  # sam_combo(손·물체 포인트 실행)가 SAM3 프로세스 안에서 미리 계산한 채우기 결과. runner가 같은 마스크인지 확인하고 씁니다.
+  pre=d/'empty_fill_pre'
+  return {'jobs':jobs,'frames':n,**({'pre':str(pre)} if (pre/'record.json').is_file() else {})}
 def apply_fill(review,project,ep,data):
  out=Path(data['out']);min_px=int(data.get('min_px',64))
  import re

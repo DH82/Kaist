@@ -297,6 +297,73 @@ OBJECT_TRACKER = Path(__file__).resolve().with_name('sam_object_track.py')
 # point_track 전용. sam_object_track.py(진행 중 bbox 실행의 체크섬 고정 대상)는 그대로 두고 별도 파일로 둡니다.
 OBJECT_POINT_TRACKER = Path(__file__).resolve().with_name('sam_object_point_track.py')
 OBJECT_MULTI = Path(__file__).resolve().with_name('sam_object_multi.py')
+SAM_COMBO = Path(__file__).resolve().with_name('sam_combo.py')
+GPU_RELEASE_MARK = 'KAIST_GPU_RELEASE'  # runner.py가 이 줄을 보면 GPU·SAM3 자리를 돌려줍니다
+FILL_PRE = 'empty_fill_pre'             # 에피소드 폴더 안: sam_combo가 미리 계산한 빈 마스크 채우기 결과(Worker가 저장)
+
+
+def sam_combo_enabled(hands, points):
+    """손 포인트 + 물체 포인트 실행이면 손·물체·채우기를 한 프로세스(sam_combo.py)로 계산합니다. KAIST_SAM_COMBO=0이면 예전처럼."""
+    return bool(hands and points) and os.environ.get('KAIST_SAM_COMBO', '1') != '0'
+
+
+def sam_combo_prerun(scripts, project, episode, prepared, prompt, hands, points, gpu_uuid, fill):
+    """sam_combo.py로 손 추적·물체 추적·(fill이면) 빈 마스크 채우기 계산을 SAM3 모델 한 번 로드로 미리 합니다.
+    결과는 project/99_history/staging 아래 임시 폴더(에피소드 폴더와 같은 디스크라 옮기기만 함)에 두고,
+    sam3_episode.py(--prerun)와 object_bbox_track(prerun=)이 SAM3를 다시 돌리지 않고 그대로 씁니다.
+    입력은 03_prepared 폴더를 직접 읽습니다(에피소드 폴더의 입력 보기도 같은 03_prepared 파일을 링크)."""
+    import tempfile
+    import sam3_fast
+    pipeline = module(scripts / 'pipeline.py')
+    live = module(scripts / 'live_log.py')
+    root, source, env = pipeline.runtime()
+    env.update(CUDA_VISIBLE_DEVICES=gpu_uuid, PYTHONDONTWRITEBYTECODE='1')
+    staging = Path(project) / '99_history' / 'staging'
+    staging.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f'.sam-combo-{episode}-', dir=staging))
+    rotate = sam3_fast.hand_rotate_cams()
+    (tmp / 'hand').mkdir()
+    hand_jobs = [{'cam': c, 'points': hands[str(c)], 'out': str(tmp / 'hand' / f'cam{c}'),
+                  **({'rotate': 180} if c in rotate else {})} for c in range(4)]
+    object_jobs = []
+    for c in range(4):
+        (tmp / 'object' / f'cam{c}').mkdir(parents=True)
+        object_jobs.append({'cam': c, 'out': str(tmp / 'object' / f'cam{c}' / 'run'),
+                            'args': ['--points', json.dumps(points[str(c)]), '--text', prompt]})
+    (tmp / 'hand_jobs.json').write_text(json.dumps(hand_jobs))
+    (tmp / 'object_jobs.json').write_text(json.dumps(object_jobs))
+    fill_req = None
+    if fill:
+        # 물체 이름은 mask_editor.sam_prompt()와 같은 곳(03_prepared/<ep>/sam3_settings.json)에서 읽습니다.
+        try:
+            name = str(read(prepared / 'sam3_settings.json')['settings'].get('prompt') or '')
+        except (OSError, ValueError, KeyError, TypeError):
+            name = ''
+        fill_req = {'out': str(tmp / 'fill'), 'min_px': 64, 'gap': 10, 'texts': {'1': 'hand', '0': name}}
+    try:
+        live.execute([str(root / 'sam-env/bin/python'), str(SAM_COMBO), '--case', str(prepared),
+                      '--hand-jobs', json.dumps(hand_jobs), '--object-tracker', str(OBJECT_POINT_TRACKER),
+                      '--object-jobs', json.dumps(object_jobs), *(['--fill', json.dumps(fill_req)] if fill_req else [])],
+                     tmp / '05_combo.log', source, env)
+        missing = [f'손 {j["cam"] + 1}' for j in hand_jobs if not (Path(j['out']) / 'record.json').is_file()] + \
+                  [f'물체 {j["cam"] + 1}' for j in object_jobs if not (Path(j['out']) / 'record.json').is_file()]
+        if missing:
+            raise RuntimeError('한 프로세스 SAM3 계산 결과가 없습니다: ' + ', '.join(missing))
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return tmp
+
+
+def release_gpu():
+    """GPU 계산이 끝났음을 runner.py에 알리고, 넘겨받은 잠금 fd(KAIST_LOCK_FDS)를 닫습니다.
+    runner도 자기 쪽 잠금 파일을 닫으면 잠금이 풀려 다음 SAM3가 바로 시작합니다. 이후 단계(마스크 변환·점검·설치)는 CPU만 씁니다."""
+    print(GPU_RELEASE_MARK, flush=True)
+    for fd in filter(None, os.environ.get('KAIST_LOCK_FDS', '').split(',')):
+        try:
+            os.close(int(fd))
+        except (OSError, ValueError):
+            pass
 # 손 포인트 방식(선택 옵션): 텍스트 기준선·손 ROI 대신 첫 프레임 포인트에서 손을 추적합니다. 물체 bbox/포인트 추적과 함께만 씁니다.
 HAND_POINT_TRACKER = Path(__file__).resolve().with_name('sam_hand_point_track.py')
 
@@ -371,7 +438,7 @@ def park_object_tracks(scripts, project, episode):
         print(f'[bbox 물체 추적] camera {cam + 1}: 기준선 링크 복원 후 SAM3 재개', flush=True)
 
 
-def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, points=None):
+def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, points=None, prerun=None):
     """Optional object mode, after the unchanged baseline + hand ROI run (05_sam3.py).
     Replaces only roi_candidate/mask/<cam>/0 (the review draft source) with a single
     object tracked from the operator's first-frame bbox. Baseline masks stay untouched."""
@@ -438,7 +505,17 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
             print(f'[bbox 물체 추적] camera {cam + 1}: 보관된 추적 결과 재사용', flush=True)
         else:
             pending.append(cam)
-    if pending:
+    if pending and prerun is not None:
+        # sam_combo.py가 같은 포인트·텍스트로 미리 추적한 결과(GPU 자리는 이미 돌려줌 → 없으면 새로 돌리지 않고 실패).
+        done = {j['cam']: j for j in json.loads((Path(prerun) / 'object_jobs.json').read_text())}
+        for cam in pending:
+            job = done.get(cam)
+            if not job or job['args'] != ['--points', json.dumps(points[str(cam)]), '--text', prompt] \
+                    or not (Path(job['out']) / 'record.json').is_file():
+                raise RuntimeError(f'미리 계산한 물체 추적이 없거나 요청과 다릅니다: camera {cam + 1}')
+            install(cam, Path(job['out']))
+        print(f'[SAM3 한 번 로드] 물체 추적: 미리 계산한 결과 사용 (카메라 {", ".join(str(c + 1) for c in pending)})', flush=True)
+    elif pending:
         # 카메라마다 프로세스를 새로 띄우면 SAM3 모델을 매번(약 8초) 다시 읽습니다. 고정된 추적기 파일은
         # 그대로 두고, sam_object_multi.py가 한 프로세스에서 카메라별 main()을 차례로 호출합니다.
         with tempfile.TemporaryDirectory(prefix='.object-track-', dir=candidate) as tmp:
@@ -795,14 +872,46 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
         hand_file = receipt / 'hand_points.json'
         if hands:
             hand_file.write_text(json.dumps(hands))
-        subprocess.run([python, str(Path(__file__).with_name('sam3_episode.py')), str(scripts), str(prepared), str(project),
-                        *(['--new-attempt'] if changed else []),
-                        # 손 포인트 방식: 텍스트 기준선·손 ROI 대신 첫 프레임 포인트에서 손을 추적합니다.
-                        *(['--hand-points', str(hand_file)] if hands else []),
-                        # bbox/포인트 모드는 물체를 추적기로 따로 계산하므로 기준선에서는 손만 계산합니다.
-                        *(['--object-tracked'] if bboxes or points else [])], env=env, cwd=scripts, check=True)
-        if bboxes or points:
-            object_bbox_track(scripts, project, episode, sam_prompt.strip(), bboxes, cfg['gpu_uuid'], points=points)
+        # 손 포인트 + 물체 포인트(연속 모드 기본): 손·물체·빈 마스크 채우기 계산을 SAM3 모델 한 번 로드로 먼저 하고
+        # GPU 자리를 돌려준 뒤, 나머지(결과 설치·마스크 변환·점검)는 CPU로 합니다. 이어서 하는 실행(완료 체크포인트가 있는
+        # 에피소드)은 일부 카메라만 다시 계산할 수 있어 예전 방식 그대로 둡니다.
+        prerun = None
+        dest_now = module(scripts / 'mask_paths.py').episode_root(project, episode)
+        if sam_combo_enabled(hands, points) and (changed or not (dest_now / '_resume/contract.json').exists()):
+            try:
+                prerun = sam_combo_prerun(scripts, project, episode, prepared, sam_prompt.strip(), hands, points, cfg['gpu_uuid'],
+                                          fill=os.environ.get('KAIST_SAM_EMPTY_FILL') == '1')
+            except Exception as ex:
+                # 안전장치: 한 프로세스 계산이 어떤 이유로든 실패하면 GPU 자리를 쥔 채 예전 방식(손·물체 따로)으로 계산합니다.
+                # 물체 포인트가 물체 위에 없는 경우처럼 예전 방식에서도 실패할 입력은 예전 방식에서 같은 메시지로 다시 실패합니다.
+                print(f'[SAM3 한 번 로드] 실패 → 예전 방식으로 다시 계산합니다: {ex}', flush=True)
+                prerun = None
+            if prerun:
+                release_gpu()
+        try:
+            subprocess.run([python, str(Path(__file__).with_name('sam3_episode.py')), str(scripts), str(prepared), str(project),
+                            *(['--new-attempt'] if changed else []),
+                            # 손 포인트 방식: 텍스트 기준선·손 ROI 대신 첫 프레임 포인트에서 손을 추적합니다.
+                            *(['--hand-points', str(hand_file)] if hands else []),
+                            *(['--prerun', str(prerun)] if prerun else []),
+                            # bbox/포인트 모드는 물체를 추적기로 따로 계산하므로 기준선에서는 손만 계산합니다.
+                            *(['--object-tracked'] if bboxes or points else [])], env=env, cwd=scripts, check=True)
+            if bboxes or points:
+                object_bbox_track(scripts, project, episode, sam_prompt.strip(), bboxes, cfg['gpu_uuid'], points=points,
+                                  prerun=prerun)
+            if prerun:
+                import shutil
+                dest = module(scripts / 'mask_paths.py').episode_root(project, episode)
+                shutil.copy2(prerun / '05_combo.log', dest / '05_combo.log')
+                pre = dest / FILL_PRE
+                if pre.exists():
+                    shutil.rmtree(pre)
+                if (prerun / 'fill' / 'record.json').is_file():
+                    (prerun / 'fill').rename(pre)  # Worker(runner.empty_fill_auto)가 mask_editor apply_fill로 저장한 뒤 지웁니다
+        finally:
+            if prerun:
+                import shutil
+                shutil.rmtree(prerun, ignore_errors=True)
     elif stage == 'mask_approved':
         review = module(scripts / 'mask_review.py')
         try:

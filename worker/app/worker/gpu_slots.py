@@ -22,6 +22,7 @@ def slot_count():
     except ValueError:return 2
 SAM_BYTE=1024   # GPU 슬롯이 쓰는 바이트(0..)와 겹치지 않는 자리
 WANT_BYTE=2048  # 마법봉이 SAM 자리를 기다리는 중이라는 표시
+CPU_BYTE=3072   # GPU를 쓰지 않는 무거운 단계(RAW 전처리) 자리. GPU 슬롯과 따로 셉니다.
 def _byte_lock(f,byte):fcntl.fcntl(f,F_OFD_SETLK,struct.pack('hhqqi4x',fcntl.F_WRLCK,os.SEEK_SET,byte,1,0))
 def _try(path,slot,sam=False):
     f=Path(path).open('a')
@@ -41,6 +42,21 @@ def acquire(path,block=True,poll=3.0):
             f=_try(path,slot)
             if f:return f,slot
         if not block:return None,None
+        time.sleep(poll)
+def cpu_slot_count():
+    try:return max(1,int(os.environ.get('KAIST_CPU_SLOTS','2')))
+    except ValueError:return 2
+def acquire_cpu(path,poll=3.0):
+    """RAW 전처리처럼 GPU를 쓰지 않는 단계의 자리(기본 2개, KAIST_CPU_SLOTS). GPU 슬롯과 상관없이 잡습니다.
+    예전에는 GPU 슬롯을 잡아 SAM3·추적이 두 자리를 쓰는 동안 기다렸고, 여러 개를 한꺼번에 시작해도 2개씩 돌았습니다(그 제한은 유지)."""
+    while True:
+        for i in range(cpu_slot_count()):
+            f=Path(path).open('a')
+            try:
+                _byte_lock(f,CPU_BYTE+i);return f
+            except OSError as e:
+                f.close()
+                if not (isinstance(e,BlockingIOError) or e.errno in (errno.EAGAIN,errno.EACCES)):raise
         time.sleep(poll)
 def gpu_name(uuid=None):
     """Worker가 쓰는 GPU 이름(예: 'NVIDIA GeForce RTX 4090'). 조회하지 못하면 ''."""

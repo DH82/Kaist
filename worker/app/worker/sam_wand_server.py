@@ -20,9 +20,11 @@ GPU 잠금과 유휴 종료는 이 프로세스를 띄운 worker_service가 관�
 import base64, io, json, os, sys, time, traceback
 
 # 응답은 원래 표준출력으로만 보내고, 라이브러리가 찍는 로그(print 포함)는 모두 표준오류로 돌립니다.
-PROTO = os.fdopen(os.dup(1), 'w', buffering=1)
-os.dup2(2, 1)
-sys.stdout = sys.stderr
+# (스크립트로 실행할 때만. dags/sam_combo.py는 이 파일을 모듈로 불러 같은 SAM3 모델로 fill()만 씁니다.)
+if __name__ == '__main__':
+    PROTO = os.fdopen(os.dup(1), 'w', buffering=1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
 
 import numpy as np
 from PIL import Image
@@ -380,18 +382,23 @@ def fill(req):
     return {'ok': True, 'peak_mb': peak, 'jobs': summary}
 
 
-PROTO.write(json.dumps({'ready': True}) + '\n'); PROTO.flush()
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    try:
-        with torch.inference_mode():
-            req = json.loads(line)
-            kind = req.get('type')
-            resp = track(req) if kind == 'track' else fill(req) if kind == 'fill' else segment(req)
-    except Exception as e:
-        traceback.print_exc(file=sys.stderr)
-        resp = {'ok': False, 'error': str(e)}
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    PROTO.write(json.dumps(resp) + '\n'); PROTO.flush()
+def serve():
+    PROTO.write(json.dumps({'ready': True}) + '\n'); PROTO.flush()
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            with torch.inference_mode():
+                req = json.loads(line)
+                kind = req.get('type')
+                resp = track(req) if kind == 'track' else fill(req) if kind == 'fill' else segment(req)
+        except Exception as e:
+            traceback.print_exc(file=sys.stderr)
+            resp = {'ok': False, 'error': str(e)}
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        PROTO.write(json.dumps(resp) + '\n'); PROTO.flush()
+
+
+if __name__ == '__main__':
+    serve()

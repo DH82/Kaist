@@ -8,6 +8,9 @@ ADAPTER=ROOT.parent/'dags/kaist_runtime.py'
 # GPU를 쓰지 않는 단계: 검수·설정 확인, 결과 검사(파일 해시), 최종 저장·이관 받기(NAS 복사).
 # GPU 슬롯을 잡지 않으므로 SAM3·추적·3D 복원·MANO가 도는 동안에도 바로 실행됩니다.
 NO_GPU_STAGES={'adopt','sam_settings_ready','mask_approved','tracking_approved','validate','publish'}
+# RAW 전처리(복사·QC·동기화·준비: cv2·numpy만, GPU 안 씀)는 GPU 슬롯 대신 CPU 자리(gpu_slots.acquire_cpu, 기본 2개)를 씁니다.
+# 예전에는 GPU 슬롯을 잡아 추적·SAM3가 두 자리를 다 쓰는 동안 기다렸습니다(12-04 측정: 연속 모드 다음 RAW 전처리가 2~3분 대기).
+CPU_SLOT_STAGES={'prepare_raw'}
 STAGES={'adopt','prepare_raw','sam_settings_ready','sam3','mask_approved','preflight','track','tracking_approved','prepare_reconstruction','reconstruct','hands','validate','publish'}
 OVERLAP_DROP={'object':0,'hand':1}  # 겹침 정리: 지울 마스크 번호(0=물체, 1=손)
 def overlap_auto(req):
@@ -50,12 +53,25 @@ def sam_env(cfg):
    k,v=line.split('=',1);env[k]=' '.join(shlex.split(v))
  env.update(PYTHONUNBUFFERED='1',PYTORCH_ALLOC_CONF='expandable_segments:True',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
  return env,root/'kaist-full/PhysTwin'
-def empty_fill_auto(req):
+def _pre_matches(src):
+ """sam_combo가 미리 계산한 채우기(에피소드 폴더 empty_fill_pre)가 지금 검수 초안과 같은 마스크로 계산됐는지.
+ 카메라·대상별 프레임 픽셀 수(fill_source의 areas)가 모두 같고 채울 대상 목록이 같아야 씁니다."""
+ pre=src.get('pre')
+ if not pre:return None
+ try:rec=json.loads((Path(pre)/'record.json').read_text())
+ except (OSError,ValueError):return None
+ if not rec.get('ok') or int(rec.get('min_px',0))!=FILL_MIN_PX or int(rec.get('gap',0))!=FILL_GAP:return None
+ if any(rec['areas'].get(f"{j['cam']}_{j['obj']}")!=j['areas'] for j in src['jobs']):return None
+ if sorted((j['cam'],j['obj']) for j in rec['jobs'] if j.get('empty'))!=sorted((j['cam'],j['obj']) for j in src['jobs']):return None
+ return rec
+def empty_fill_auto(req,gpu=None):
  """SAM3가 끝난 직후(작업 성공 기록 전) 빈 손·물체 마스크를 이웃 프레임 마스크를 따라 채웁니다(빈 마스크 이어 붙이기).
- SAM3 작업이 쥔 GPU 자리에서 그대로 돌고, 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
- import shutil
+ 손·물체 포인트 실행은 sam_combo가 SAM3 프로세스 안에서 미리 계산해 둔 결과(empty_fill_pre)를 저장만 합니다.
+ 그 외에는 SAM3 작업이 쥔 GPU 자리에서 마법봉 서버로 계산합니다. 자리를 이미 돌려줬으면 gpu()로 잠깐 다시 잡습니다.
+ 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
+ import shutil,contextlib
  print('SAM3 후 빈 마스크 자동 채우기: 이웃 프레임 마스크를 따라 빈 손·물체 마스크를 채웁니다.',flush=True)
- out=ROOT/'empty_fill'/(req['episode']+'_'+uuid.uuid4().hex[:8])
+ out=ROOT/'empty_fill'/(req['episode']+'_'+uuid.uuid4().hex[:8]);src={}
  try:
   cfg=json.loads(CONFIG.read_text())
   r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'fill_source','--config',str(CONFIG),'--episode',req['episode']],
@@ -66,13 +82,19 @@ def empty_fill_auto(req):
   if not src['jobs']:print('빈 마스크 자동 채우기: 채울 프레임이 없습니다.',flush=True);return
   empty=sum(sum(1 for a in j['areas'] if a<FILL_MIN_PX) for j in src['jobs'])
   print(f'빈 마스크 자동 채우기: 카메라·대상 {len(src["jobs"])}곳 · 빈 프레임 {empty}개 검사',flush=True)
-  env,cwd=sam_env(cfg)
-  fill={'type':'fill','jobs':src['jobs'],'out':str(out),'min_px':FILL_MIN_PX,'gap':FILL_GAP}
-  with (ROOT/'sam_fill.log').open('ab') as log:
-   p=subprocess.run([env['KP_PY_SAM3'],str(ROOT/'sam_wand_server.py')],input=json.dumps(fill)+'\n',cwd=cwd,env=env,
-                    stdout=subprocess.PIPE,stderr=log,text=True,timeout=3600)
-  lines=[l for l in p.stdout.splitlines() if l.strip().startswith('{')]
-  resp=json.loads(lines[-1]) if len(lines)>=2 else {'ok':False,'error':'SAM3 응답 없음 (worker/sam_fill.log 확인)'}
+  rec=_pre_matches(src)
+  if rec is not None:
+   print('빈 마스크 자동 채우기: SAM3 계산 때 같은 모델로 미리 찾아 둔 결과를 저장합니다(SAM3 다시 띄우지 않음).',flush=True)
+   out=Path(src['pre']);resp=rec
+  else:
+   if src.get('pre'):print('빈 마스크 자동 채우기: 미리 계산한 결과가 지금 마스크와 달라 다시 계산합니다.',flush=True)
+   env,cwd=sam_env(cfg)
+   fill={'type':'fill','jobs':src['jobs'],'out':str(out),'min_px':FILL_MIN_PX,'gap':FILL_GAP}
+   with (gpu() if gpu else contextlib.nullcontext()),(ROOT/'sam_fill.log').open('ab') as log:
+    p=subprocess.run([env['KP_PY_SAM3'],str(ROOT/'sam_wand_server.py')],input=json.dumps(fill)+'\n',cwd=cwd,env=env,
+                     stdout=subprocess.PIPE,stderr=log,text=True,timeout=3600)
+   lines=[l for l in p.stdout.splitlines() if l.strip().startswith('{')]
+   resp=json.loads(lines[-1]) if len(lines)>=2 else {'ok':False,'error':'SAM3 응답 없음 (worker/sam_fill.log 확인)'}
   if not resp.get('ok'):print('빈 마스크 자동 채우기 실패(SAM3 결과는 그대로): '+str(resp.get('error'))[:500],flush=True);return
   a=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),'apply_fill','--config',str(CONFIG),'--episode',req['episode']],
                    input=json.dumps({'out':str(out),'min_px':FILL_MIN_PX}),capture_output=True,text=True,timeout=1800)
@@ -80,7 +102,9 @@ def empty_fill_auto(req):
   v=json.loads(a.stdout);left=sum(j['not_found']+j['no_anchor'] for j in resp['jobs'])
   print(f"빈 마스크 자동 채우기 완료: 빈 프레임 {empty}개 중 {v['saved']}개 저장(손 {v.get('hand',0)} · 물체 {v.get('object',0)}) · 못 채움 {left}개(검출 없음·이웃 마스크 없음)",flush=True)
  except Exception as e:print('빈 마스크 자동 채우기 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
- finally:shutil.rmtree(out,ignore_errors=True)
+ finally:
+  shutil.rmtree(out,ignore_errors=True)
+  if src.get('pre'):shutil.rmtree(src['pre'],ignore_errors=True)  # 미리 계산한 결과는 한 번만 씁니다
 def write(path,data):
  tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp');tmp.write_text(json.dumps(data,indent=2));os.replace(tmp,path)
 def folder(req):
@@ -184,6 +208,9 @@ def run(p):
   # 기다리는 SAM3가 슬롯을 차지하지 않고, 다른 단계는 남은 슬롯에서 SAM3와 함께 실행됩니다.
   sam_lock=None
   if req['stage'] in NO_GPU_STAGES:lock,slot=None,None
+  elif req['stage'] in CPU_SLOT_STAGES:
+   from gpu_slots import acquire_cpu
+   lock,slot=acquire_cpu(ROOT/'gpu_4090_a.lock'),None
   else:
    from gpu_slots import acquire,acquire_sam
    if req['stage']=='sam3':
@@ -208,10 +235,26 @@ def run(p):
    sys.path.insert(0,str(ADAPTER.parent))
    from pipeline_progress import parse
    env=os.environ.copy();env['PYTHONUNBUFFERED']='1'
-   with subprocess.Popen(cmd,pass_fds=tuple(f.fileno() for f in (lock,sam_lock) if f),env=env,stdout=subprocess.PIPE,
+   fds=tuple(f.fileno() for f in (lock,sam_lock) if f)
+   # 어댑터가 GPU 계산을 끝내면(손·물체 포인트 실행) KAIST_GPU_RELEASE를 출력하고 넘겨받은 fd를 닫습니다 → 여기서도 닫아 자리를 돌려줌.
+   env['KAIST_LOCK_FDS']=','.join(map(str,fds))
+   if req['stage']=='sam3' and req.get('sam_empty_fill'):env['KAIST_SAM_EMPTY_FILL']='1'  # SAM3 프로세스 안에서 채우기도 계산
+   else:env.pop('KAIST_SAM_EMPTY_FILL',None)
+   nonlocal_state={'released':False}
+   def give_back(label):
+    nonlocal_state['released']=True
+    for f in (lock,sam_lock):
+     if f:f.close()
+    write(p/'status.json',{**status(p),'gpu_slot':None,'progress':{'label':label,'updated':time.time()}})
+   with subprocess.Popen(cmd,pass_fds=fds,env=env,stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT,text=True,errors='replace',bufsize=1) as proc:
     last_update=0;previous=None
     for line in proc.stdout:
+     if line.strip()=='KAIST_GPU_RELEASE' and req['stage']=='sam3':
+      if not nonlocal_state['released']:
+       give_back('SAM3 계산 끝 · 결과 설치·마스크 변환(CPU, GPU 반납)')
+       print('SAM3 GPU 계산이 끝나 GPU 자리를 돌려줬습니다(결과 설치·마스크 변환·자동 정리는 CPU로 이어서 함, 다음 SAM3 바로 시작 가능).',flush=True)
+      continue
      print(line,end='',flush=True)
      progress=parse(line)
      if progress is not None:
@@ -226,14 +269,24 @@ def run(p):
     proc.wait()
    # 순서: 빈 마스크 채우기 → 손목 경계 정리 → 손가락 사이 빈틈 채우기 → 겹침 정리
    # (손목을 먼저 잘라야 잘린 팔뚝 옆 빈틈이 생기고, 빈틈은 물체로만 채우므로 마지막 겹침 정리와 충돌하지 않습니다).
-   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):empty_fill_auto(req)
-   if req['stage']=='sam3' and result.returncode==0 and any(req.get(k) for k in ('sam_wrist_clean','sam_gap_fill','sam_overlap_clean')):
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):
+    def regain():
+     # 자리를 이미 돌려준 뒤 미리 계산한 채우기를 쓸 수 없을 때만: 다른 SAM3와 같은 순서로 잠깐 다시 잡습니다.
+     from gpu_slots import acquire,acquire_sam
+     try:uuid_=json.loads(CONFIG.read_text()).get('gpu_uuid')
+     except (OSError,ValueError):uuid_=None
+     s_=acquire_sam(ROOT/'gpu_4090_a.lock',uuid_,waiting=lambda:print('빈 마스크 채우기: 다른 SAM3가 끝나기를 기다립니다.',flush=True))
+     l_,_=acquire(ROOT/'gpu_4090_a.lock')
+     stack=contextlib.ExitStack()
+     for f in (l_,s_):
+      if f:stack.enter_context(f)
+     return stack
+    empty_fill_auto(req,gpu=regain if nonlocal_state['released'] else None)
+   if req['stage']=='sam3' and result.returncode==0 and not nonlocal_state['released'] and any(req.get(k) for k in ('sam_wrist_clean','sam_gap_fill','sam_overlap_clean')):
     # 아래 세 정리는 CPU만 씁니다. GPU 자리·SAM3 자리를 여기서 돌려줘 다음 SAM3가 바로 시작하게 합니다
     # (12-04 측정: 자리를 쥔 채 정리하면 SAM3 한 건마다 약 90초씩 다음 SAM3가 기다렸음). 성공 기록은 정리가 끝난 뒤라
     # 검수 화면은 지금처럼 정리된 마스크로 열립니다. 잠금은 열린 파일에 붙어 있어 닫으면 바로 풀립니다(SAM3 프로세스는 이미 끝남).
-    for f in (lock,sam_lock):
-     if f:f.close()
-    write(p/'status.json',{**status(p),'gpu_slot':None,'progress':{'label':'SAM3 후 자동 정리(CPU, GPU 반납)','updated':time.time()}})
+    give_back('SAM3 후 자동 정리(CPU, GPU 반납)')
     print('SAM3 후 자동 정리는 CPU만 쓰므로 GPU 자리를 돌려줬습니다(다음 SAM3가 바로 시작할 수 있음).',flush=True)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_gap_fill'):gap_auto(req)

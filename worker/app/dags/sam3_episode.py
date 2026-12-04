@@ -16,6 +16,8 @@ def main(argv):
     # --hand-points <json 파일>: 손 포인트 방식(텍스트 기준선·손 ROI 대신 첫 프레임 포인트에서 손 추적)
     import json
     hand=json.loads(Path(argv[argv.index('--hand-points')+1]).read_text()) if '--hand-points' in argv[3:] else None
+    # --prerun <폴더>: sam_combo.py가 미리 계산한 손 추적 결과(kaist_runtime 참고). 있으면 SAM3를 다시 돌리지 않습니다.
+    prerun=Path(argv[argv.index('--prerun')+1]) if '--prerun' in argv[3:] else None
     sys.path.insert(0,str(scripts))
     from pipeline_progress import install
     install()
@@ -29,7 +31,7 @@ def main(argv):
         import sam3_fast
         _,source,_=pipeline.runtime()
         fast=sam3_fast.compatible(scripts,source)
-        if not fast and hand:raise ValueError('원본 파이프라인 코드가 바뀌어 손 포인트 방식을 쓸 수 없습니다. Worker 업데이트를 확인하세요.')
+        if not fast and (hand or prerun):raise ValueError('원본 파이프라인 코드가 바뀌어 손 포인트 방식을 쓸 수 없습니다. Worker 업데이트를 확인하세요.')
         if not fast:print('원본 파이프라인 코드가 바뀌어 기존 SAM3 처리(카메라별 모델 로드)로 실행합니다.',flush=True)
         p=project.expanduser().resolve();pipeline.init(p)
         locks=p/'99_history/locks';locks.mkdir(parents=True,exist_ok=True)
@@ -37,7 +39,7 @@ def main(argv):
             with (locks/f'{ep}.lock').open('a') as lock:
                 # 같은 에피소드의 검수 저장이 끝날 때까지만 기다립니다.
                 fcntl.flock(lock,fcntl.LOCK_EX)
-                if fast:sam3_fast.sam3(pipeline,p,ep,new,object_tracked=tracked,hand_points=hand)
+                if fast:sam3_fast.sam3(pipeline,p,ep,new,object_tracked=tracked,hand_points=hand,prerun=prerun)
                 else:pipeline.sam3(p,ep,new)
         return 0
     except (ValueError,OSError,KeyError,subprocess.SubprocessError) as ex:
