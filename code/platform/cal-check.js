@@ -53,20 +53,33 @@ function list(){
 const logBtn=document.createElement('button');logBtn.type='button';logBtn.className='smallbtn';logBtn.id='calLogBtn';logBtn.textContent='캘 점검 기록';
 logBtn.onclick=async()=>{$('alertSettingsDialog').close();await poll();list()};
 $('alertSettingsClose').before(logBtn);
+// 서버 확인(대상 RAW 조회 등)이 끝날 때까지 버튼을 잠그고 창 안에 진행·오류를 보여 줍니다. 알림줄(notice)은 열린 창 뒤에 가려집니다.
+let acting=false;
+function actState(msg,error=false){
+ dlg.querySelectorAll('[data-cal]').forEach(b=>{if(b.dataset.cal!=='close')b.disabled=!!msg&&!error});
+ let el=dlg.querySelector('.calBusy');const bar=dlg.querySelector('.calActions');
+ if(!el&&bar){el=document.createElement('span');el.className='calBusy';el.setAttribute('role','status');bar.append(el)}
+ if(el){el.textContent=msg||'';el.style.color=error?'#b3261e':'#6453bd';el.style.fontWeight=error?'600':'400'}
+}
 async function act(s,what){
  if(what==='close')return dlg.close();
+ if(acting)return;acting=true;
  try{
   let text={normal:'그림에서 천·손이 한 장으로 겹쳐 보여 정상으로 확인할까요?\n\n이 회차는 모든 PC에서 더 알리지 않습니다.',bad:'이 회차를 캘 오류로 기록할까요?\n\n기록만 남기고 캘값은 그대로입니다. 관리자에게 알려 주세요.',open:'확인 기록을 지우고 다시 알릴까요?',revert:'이 적용이 고친 RAW를 모두 원본 캘값으로 되돌릴까요?\n\n3D를 시작하지 않은 실행은 3D를 시작할 때 함께 되돌아갑니다. 이미 만든 결과는 그대로입니다.'}[what];
   if(what==='apply'){
-   const stuck=s.applied&&s.applied.stuck,t=stuck?null:await api('/api/cal-check/targets/'+s.session);
+   const stuck=s.applied&&s.applied.stuck;if(!stuck)actState('적용할 RAW를 확인하는 중… (몇 초 걸릴 수 있습니다)');
+   const t=stuck?null:await api('/api/cal-check/targets/'+s.session);actState('');
    text=stuck?'멈춘 일괄 적용을 이어서 진행할까요?':'캘 오류로 확정하고 이 회차의 RAW '+t.raws.length+'개에 보정을 적용할까요?\n\n· 모든 카메라 이동(T) × '+num(t.factor,5)+' (회전은 그대로)\n· NAS RAW 원본을 고칩니다. 고치기 전 파일은 백업되고 관리자가 되돌릴 수 있습니다.\n· 3D를 시작하지 않은 실행은 3D 시작 때 자동으로 새 값을 씁니다.\n· 이미 결과가 저장된 RAW '+t.finished.length+'개는 다시 만들지 않습니다(관리자 확인).\n\n‘지금 캘값’ 그림은 벌어져 있고, ‘보정 제안’ 그림은 정상 예시처럼 겹치는지 확인했나요?';
   }
   dlg.close();if(!await uiConfirm(text)){open(s.session);return}
-  if(what==='apply'){const r=await api('/api/cal-check/apply',{method:'POST',body:JSON.stringify({session:s.session})});notice(r.resumed?'이어서 적용합니다.':'RAW '+r.total+'개에 보정을 적용합니다.')}
+  if(what==='apply'){notice('보정 적용을 시작하는 중…');const r=await api('/api/cal-check/apply',{method:'POST',body:JSON.stringify({session:s.session})});notice(r.resumed?'이어서 적용합니다.':'RAW '+r.total+'개에 보정을 적용합니다.')}
   else if(what==='revert'){await api('/api/cal-check/revert',{method:'POST',body:JSON.stringify({session:s.session})});notice('원본 캘값으로 되돌렸습니다.')}
   else{await api('/api/cal-check/decision',{method:'POST',body:JSON.stringify({session:s.session,decision:what})});notice(what==='normal'?'정상으로 확인했습니다.':what==='bad'?'캘 오류로 기록했습니다. 관리자에게 알려 주세요.':'확인 기록을 지웠습니다.')}
-  await poll();if(what==='apply')watch(s.session);
- }catch(e){notice(e.message,true)}
+  acting=false;await poll();if(what==='apply')watch(s.session);
+ }catch(e){
+  // 창이 열려 있으면 창 안에, 닫혔으면 다시 열어 그 안에 오류를 보여 줍니다.
+  notice(e.message,true);if(!dlg.open)open(s.session);actState(e.message,true);
+ }finally{acting=false}
 }
 // 적용이 끝날 때까지 2초마다 창을 새로 그립니다.
 async function watch(id){open(id);for(let i=0;i<300;i++){await new Promise(r=>setTimeout(r,2000));await poll();const s=data&&data.sessions.find(x=>x.session===id);if(!s||!s.applied)return;if(openId===id){const top=dlg.scrollTop;render(s);dlg.scrollTop=top}if(s.applied.state==='done'||s.applied.stuck)return}}
