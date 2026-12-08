@@ -35,14 +35,64 @@ def _try(path,slot,sam=False):
         f.close()
         if isinstance(e,BlockingIOError) or e.errno in (errno.EAGAIN,errno.EACCES):return None
         raise
-def acquire(path,block=True,poll=3.0):
-    """빈 슬롯의 열린 파일 객체와 번호를 돌려줍니다. block=False이고 빈 슬롯이 없으면 (None,None)."""
+SAM_QUEUE_BYTE=4096  # 'SAM3가 실행 순서·GPU 자리를 기다리는 중' 표시(작업마다 한 바이트)
+SAM_RUN_BYTE=5120    # 'SAM3가 GPU 자리를 잡고 계산 중' 표시(GPU 반납 때 끔)
+MARK_N=32
+def _mark(path,base):
+    for i in range(MARK_N):
+        f=Path(path).open('a')
+        try:
+            _byte_lock(f,base+i);return f
+        except OSError as e:
+            f.close()
+            if not (isinstance(e,BlockingIOError) or e.errno in (errno.EAGAIN,errno.EACCES)):raise
+    return None
+def _marked(path,base):
+    for i in range(MARK_N):
+        f=Path(path).open('a')
+        try:_byte_lock(f,base+i)
+        except OSError:f.close();return True
+        f.close()
+    return False
+def mark_sam_queued(path):
+    """SAM3 작업이 순서·GPU 자리를 기다리는 동안 켜 두는 표시. 돌려준 파일을 닫으면 꺼집니다."""
+    return _mark(path,SAM_QUEUE_BYTE)
+def mark_sam_running(path):
+    """SAM3가 GPU 자리를 잡고 계산하는 동안 켜 두는 표시. GPU를 돌려줄 때 닫습니다."""
+    return _mark(path,SAM_RUN_BYTE)
+def sam_needs_slot(path):
+    """기다리는 SAM3가 있고, 지금 GPU에서 계산 중인 SAM3는 없음 = 다음 SAM3가 곧 GPU 자리를 잡으려 함.
+    (SAM3가 계산 중이면 RTX 4090은 다음 SAM3가 어차피 시작할 수 없으므로 남는 자리는 다른 단계가 써도 됩니다.)"""
+    return _marked(path,SAM_QUEUE_BYTE) and not _marked(path,SAM_RUN_BYTE)
+def _other_slot_free(path,slot):
+    for other in range(slot_count()):
+        if other==slot:continue
+        g=_try(path,other)
+        if g:g.close();return True
+    return False
+def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0):
+    """빈 슬롯의 열린 파일 객체와 번호를 돌려줍니다. block=False이고 빈 슬롯이 없으면 (None,None).
+
+    yield_to_sam=True(추적·3D 복원·MANO 등 SAM3가 아닌 GPU 단계): GPU 자리가 필요한 SAM3가 기다리면 마지막 남은 자리는
+    grace초 동안 잡지 않습니다. SAM3가 GPU를 반납한 직후 다음 SAM3보다 먼저 추적 두 개가 두 자리를 다 차지해
+    SAM3가 추적이 끝날 때까지(3~4분) 서 있던 문제(12-08 오전 15건 중 3건) 때문입니다. SAM3가 GPU에서 계산 중이면
+    양보하지 않으므로(sam_needs_slot) SAM3와 추적이 함께 실행되는 것은 그대로입니다. grace초가 지나면 그래도 잡습니다
+    (표시만 남고 SAM3가 오지 않는 경우 대비)."""
+    last_since=None
     while True:
+        yielded=False
         for slot in range(slot_count()):
             f=_try(path,slot)
-            if f:return f,slot
+            if not f:continue
+            if yield_to_sam and not _other_slot_free(path,slot) and sam_needs_slot(path):
+                now=time.monotonic()
+                if last_since is None:last_since=now
+                if now-last_since<grace:
+                    f.close();yielded=True;break
+            return f,slot
+        if not yielded:last_since=None
         if not block:return None,None
-        time.sleep(poll)
+        time.sleep(1.0 if yielded else poll)
 def cpu_slot_count():
     try:return max(1,int(os.environ.get('KAIST_CPU_SLOTS','2')))
     except ValueError:return 2

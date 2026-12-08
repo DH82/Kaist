@@ -206,19 +206,27 @@ def run(p):
   import contextlib
   # SAM3는 RTX 4090에서 한 번에 1개만 실행합니다(gpu_slots.acquire_sam). 순서를 GPU 슬롯보다 먼저 잡으므로
   # 기다리는 SAM3가 슬롯을 차지하지 않고, 다른 단계는 남은 슬롯에서 SAM3와 함께 실행됩니다.
-  sam_lock=None
+  sam_lock=sam_run=None
   if req['stage'] in NO_GPU_STAGES:lock,slot=None,None
   elif req['stage'] in CPU_SLOT_STAGES:
    from gpu_slots import acquire_cpu
    lock,slot=acquire_cpu(ROOT/'gpu_4090_a.lock'),None
   else:
-   from gpu_slots import acquire,acquire_sam
+   from gpu_slots import acquire,acquire_sam,mark_sam_queued,mark_sam_running
    if req['stage']=='sam3':
     try:uuid=json.loads(CONFIG.read_text()).get('gpu_uuid')
     except (OSError,ValueError):uuid=None
-    sam_lock=acquire_sam(ROOT/'gpu_4090_a.lock',uuid,waiting=lambda:print('다른 SAM3 작업이 끝나기를 기다립니다(이 GPU는 SAM3를 한 번에 1개만 실행).',flush=True))
-   lock,slot=acquire(ROOT/'gpu_4090_a.lock')
-  with sam_lock or contextlib.nullcontext(),lock or contextlib.nullcontext():
+    # 기다리는 동안 'SAM3 대기' 표시를 켜 둡니다 → 추적·3D 단계가 마지막 GPU 자리를 SAM3에 양보(gpu_slots.acquire 설명)
+    queued=mark_sam_queued(ROOT/'gpu_4090_a.lock')
+    try:
+     sam_lock=acquire_sam(ROOT/'gpu_4090_a.lock',uuid,waiting=lambda:print('다른 SAM3 작업이 끝나기를 기다립니다(이 GPU는 SAM3를 한 번에 1개만 실행).',flush=True))
+     lock,slot=acquire(ROOT/'gpu_4090_a.lock')
+     sam_run=mark_sam_running(ROOT/'gpu_4090_a.lock')
+    finally:
+     if queued:queued.close()
+   else:
+    lock,slot=acquire(ROOT/'gpu_4090_a.lock',yield_to_sam=True)
+  with sam_lock or contextlib.nullcontext(),lock or contextlib.nullcontext(),sam_run or contextlib.nullcontext():
    write(p/'status.json',{**initial,'state':'running','started':time.time(),'pid':os.getpid(),'gpu_slot':slot})
    cmd=['/usr/bin/python3',str(ADAPTER),req['stage'],req['episode'],req['run_id'],'--config',str(CONFIG),'--sam-prompt',req.get('sam_prompt',''),'--sam-scene',req.get('sam_scene','2d')]
    if req.get('raw_episode'):cmd.extend(['--raw-episode',req['raw_episode']])
@@ -243,7 +251,7 @@ def run(p):
    nonlocal_state={'released':False}
    def give_back(label):
     nonlocal_state['released']=True
-    for f in (lock,sam_lock):
+    for f in (lock,sam_lock,sam_run):
      if f:f.close()
     write(p/'status.json',{**status(p),'gpu_slot':None,'progress':{'label':label,'updated':time.time()}})
    with subprocess.Popen(cmd,pass_fds=fds,env=env,stdout=subprocess.PIPE,
@@ -272,11 +280,15 @@ def run(p):
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):
     def regain():
      # 자리를 이미 돌려준 뒤 미리 계산한 채우기를 쓸 수 없을 때만: 다른 SAM3와 같은 순서로 잠깐 다시 잡습니다.
-     from gpu_slots import acquire,acquire_sam
+     from gpu_slots import acquire,acquire_sam,mark_sam_queued
      try:uuid_=json.loads(CONFIG.read_text()).get('gpu_uuid')
      except (OSError,ValueError):uuid_=None
-     s_=acquire_sam(ROOT/'gpu_4090_a.lock',uuid_,waiting=lambda:print('빈 마스크 채우기: 다른 SAM3가 끝나기를 기다립니다.',flush=True))
-     l_,_=acquire(ROOT/'gpu_4090_a.lock')
+     q_=mark_sam_queued(ROOT/'gpu_4090_a.lock')
+     try:
+      s_=acquire_sam(ROOT/'gpu_4090_a.lock',uuid_,waiting=lambda:print('빈 마스크 채우기: 다른 SAM3가 끝나기를 기다립니다.',flush=True))
+      l_,_=acquire(ROOT/'gpu_4090_a.lock')
+     finally:
+      if q_:q_.close()
      stack=contextlib.ExitStack()
      for f in (l_,s_):
       if f:stack.enter_context(f)

@@ -149,3 +149,47 @@ class Sam3Single(unittest.TestCase):
         os.environ['KAIST_SAM3_SLOTS'] = '1'
         self.addCleanup(os.environ.pop, 'KAIST_SAM3_SLOTS', None)
         self.assertEqual(self.slots().acquire_wand(self.tmp / 'worker/gpu_4090_a.lock'), (False, None))
+
+
+class YieldLastSlotToSam3(unittest.TestCase):
+    """12-08: SAM3가 GPU를 반납한 직후 대기 중인 추적 두 개가 두 자리를 다 잡아 다음 SAM3가 3~4분 서 있던 문제.
+    SAM3가 아닌 단계는 'GPU 자리가 필요한 SAM3'가 있으면 마지막 자리를 잠깐 비워 둡니다."""
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / 'worker/app/worker'))
+        import gpu_slots
+        self.g = gpu_slots
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lock = self.tmp / 'gpu.lock'
+        os.environ['KAIST_GPU_SLOTS'] = '2'
+
+    def take(self, **kw):
+        f, slot = self.g.acquire(self.lock, block=False, yield_to_sam=True, **kw)
+        if f:
+            self.addCleanup(f.close)
+        return f
+
+    def test_scenarios(self):
+        t1, _ = self.g.acquire(self.lock)
+        q = self.g.mark_sam_queued(self.lock)
+        self.assertIsNone(self.take())                     # SAM3가 기다림 → 추적 2는 마지막 자리 양보
+        sam, _ = self.g.acquire(self.lock)                 # SAM3는 그 자리를 잡음
+        self.assertIsNotNone(sam)
+        sam.close()
+        run = self.g.mark_sam_running(self.lock)           # 다른 SAM3가 계산 중이면(4090: 다음 SAM3 어차피 대기) 양보 안 함
+        f = self.take()
+        self.assertIsNotNone(f)
+        f.close()
+        run.close()
+        t1.close()
+        f = self.take()                                    # 자리가 2개 비어 있으면 1개는 그대로 잡음
+        self.assertIsNotNone(f)
+        f.close()
+        t1, _ = self.g.acquire(self.lock)
+        start = time.monotonic()
+        f, _ = self.g.acquire(self.lock, yield_to_sam=True, grace=1.5)   # 표시만 남고 SAM3가 안 오면 grace 뒤 잡음
+        self.assertGreaterEqual(time.monotonic() - start, 1.4)
+        f.close()
+        q.close()
+        self.assertIsNotNone(self.take())                  # 표시가 꺼지면 바로 잡음
+        t1.close()
