@@ -894,6 +894,21 @@ def run_waiting(dag,run):
  except Exception:return False
  return stage in WAIT_STAGES and state in ('up_for_reschedule','scheduled','queued','running',None)
 
+def run_holds_slot(dag,run,ignore_sam=False):
+ """PC당 동시 실행 자리(MAX_PARALLEL_RUNS)를 차지하는 실행인지. 설정·검수 승인 대기는 GPU를 쓰지 않아 세지 않습니다.
+ ignore_sam: 시작하려는 작업이 SAM3 뒤 단계(추적·3D 등)일 때 True → RAW 전처리·SAM3 단계 실행도 세지 않습니다.
+ SAM3는 Worker의 SAM3 잠금(gpu_slots.acquire_sam, 4090은 1개)이 따로 조절하므로, SAM3만 돌 때 GPU가 남는데도
+ 추적 다시 실행 등이 '실행 대기열'에 묶여 있지 않게 합니다. 새 실행(SAM3부터 시작)은 그대로 세어 SAM3 대기만 쌓이지 않게 합니다."""
+ try:stage,state=current_stage(dag,run['dag_run_id'])
+ except Exception:return True
+ if stage in WAIT_STAGES and state in ('up_for_reschedule','scheduled','queued','running',None):return False
+ if ignore_sam and stage in ('prepare_raw','sam3') and state!='failed':return False   # RAW 전처리는 GPU 슬롯을 쓰지 않음(fe705e7)
+ return True
+
+def after_sam(stage):
+ """SAM3 뒤 단계인지(이 단계부터 다시 실행하면 SAM3 자리를 쓰지 않음)"""
+ return stage in PIPELINE_ORDER and PIPELINE_ORDER.index(stage)>PIPELINE_ORDER.index('sam3')
+
 def update_block():
  """관리자가 이 PC의 GitHub 업데이트를 요청해 두었으면 새 실행 시작을 막습니다(진행 중인 작업은 계속)."""
  try:pending=fleet.update_pending()
@@ -954,7 +969,7 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
     # 같은 RAW를 같은 PC에서 동시에 두 번 돌리지 않습니다.
     if data.mode in ('pipeline','raw') and (conf.get('raw_episode_id') or conf.get('episode_id'))==data.episode_id:raise HTTPException(409,'이 RAW는 선택한 PC에서 이미 실행 중입니다.')
     # 설정·검수 승인을 기다리는 실행은 GPU를 쓰지 않으므로 세지 않습니다.
-    if not run_waiting(other_dag,row):running_here+=1
+    if run_holds_slot(other_dag,row):running_here+=1
   # PC 한 대에서 최대 MAX_PARALLEL_RUNS개까지 동시에 진행합니다.
   # RAW 전처리 일괄 실행(prep)은 한도와 무관하게 시작합니다. 실제 GPU 동시 계산은 GPU PC의 GPU 슬롯이 2개로 제한합니다.
   # 한도 초과는 나머지 검사(입력·RAW·NAS 확인)를 모두 마친 뒤 알립니다. /api/run은 이 경우 실행 대기열에 넣습니다.
@@ -2182,7 +2197,7 @@ def _retry_job(data,req,from_queue=None):
    for other in recent:
     if other['dag_run_id']==data.run_id and dag==data.dag_id:continue
     if other_wid==wid and other['state'] in ('running','queued'):
-     if run_waiting(dag,other):continue  # 설정·승인 대기는 세지 않음
+     if not run_holds_slot(dag,other,ignore_sam=after_sam(data.stage)):continue  # 설정·승인 대기는 세지 않음, SAM3 뒤 단계 재시도면 SAM3 단계 실행도 세지 않음
      running_here+=1
      if other.get('conf',{}).get('episode_id')==ep:raise HTTPException(409,'같은 에피소드가 실행 중입니다. 완료 후 재시도하세요.')
      if running_here>=MAX_PARALLEL_RUNS:limit_full=True   # 나머지 검사를 마친 뒤 알림 → /api/jobs/retry가 실행 대기열에 넣음
@@ -2291,7 +2306,7 @@ def start_reset(data,req=None,who=None):
   defer=True if until_3d else (False if was_deferred else None)
   if rerun:
    # 다시 실행하면 이 실행이 동시 실행 자리를 차지합니다(MANO 일괄 실행·검수 대기는 세지 않음).
-   running=[(w,d,r) for w,d,r in active_runs() if w==wid and not run_waiting(d,r)]
+   running=[(w,d,r) for w,d,r in active_runs() if w==wid and run_holds_slot(d,r,ignore_sam=after_sam(start))]
    if any((r.get('conf') or {}).get('episode_id')==ep for w,d,r in active_runs()):raise HTTPException(409,'같은 에피소드가 실행 중입니다.')
    if len(running)>=MAX_PARALLEL_RUNS:raise HTTPException(409,f'이 PC에서 이미 {MAX_PARALLEL_RUNS}개 작업이 실행 중입니다. 하나가 끝난 뒤 초기화하세요.')
   payload={'episode':ep,'run_id':data.run_id,'start':start}
@@ -3971,13 +3986,14 @@ def run_queue_add(data,req,reason,kind='launch',episode=None,worker_id=None):
  access.audit(req,f'run queue add {kind} {ep} #{qid}')
  return {'queued':True,'id':qid,'position':pos,'raw_episode':ep,'kind':kind,'reason':reason}
 
-def run_queue_running(wid):
- """그 PC에서 동시 실행 자리를 차지하는 실행 수(_launch의 계산과 같음: 설정·검수 대기는 세지 않음)"""
+def run_queue_running(wid,ignore_sam=False):
+ """그 PC에서 동시 실행 자리를 차지하는 실행 수(_launch·_retry_job의 계산과 같음: 설정·검수 대기는 세지 않음,
+ ignore_sam이면 SAM3 단계 실행도 세지 않음)"""
  n=0
  for w,_,dag in active_dags():
   if w!=wid:continue
   for row in local_api('GET',f'/api/v2/dags/{dag}/dagRuns',params={'limit':100,'order_by':'-logical_date','state':['queued','running']})['dag_runs']:
-   if row['state'] in ('queued','running') and not run_waiting(dag,row):n+=1
+   if row['state'] in ('queued','running') and run_holds_slot(dag,row,ignore_sam):n+=1
  return n
 
 def run_queue_tick():
@@ -3987,7 +4003,9 @@ def run_queue_tick():
    heads=c.execute("SELECT * FROM run_queue WHERE state='waiting' AND id IN (SELECT MIN(id) FROM run_queue WHERE state='waiting' GROUP BY worker_id)").fetchall()
   for row in heads:
    try:
-    if run_queue_running(row['worker_id'])>=MAX_PARALLEL_RUNS:continue
+    # SAM3 뒤 단계 다시 실행(추적 등)은 SAM3 단계 실행을 세지 않습니다(run_holds_slot).
+    ign=row['kind']=='retry' and after_sam(json.loads(row['payload']).get('stage'))
+    if run_queue_running(row['worker_id'],ignore_sam=ign)>=MAX_PARALLEL_RUNS:continue
    except Exception as e:
     print('실행 대기열: 실행 수 확인 실패(다음에 다시):',e,flush=True);continue
    tok=access.login(row['operator'],row['role'])
