@@ -298,6 +298,8 @@ OBJECT_TRACKER = Path(__file__).resolve().with_name('sam_object_track.py')
 OBJECT_POINT_TRACKER = Path(__file__).resolve().with_name('sam_object_point_track.py')
 OBJECT_MULTI = Path(__file__).resolve().with_name('sam_object_multi.py')
 SAM_COMBO = Path(__file__).resolve().with_name('sam_combo.py')
+# 기준 프레임(테스트 옵션): 중간 프레임 k의 포인트에서 앞뒤로 추적합니다. 고정된 추적기는 그대로 두고 이 래퍼가 시간 순서 사본 위에서 부릅니다.
+SEED_TRACKER = Path(__file__).resolve().with_name('sam_seed_frame.py')
 GPU_RELEASE_MARK = 'KAIST_GPU_RELEASE'  # runner.py가 이 줄을 보면 GPU·SAM3 자리를 돌려줍니다
 FILL_PRE = 'empty_fill_pre'             # 에피소드 폴더 안: sam_combo가 미리 계산한 빈 마스크 채우기 결과(Worker가 저장)
 
@@ -307,7 +309,7 @@ def sam_combo_enabled(hands, points):
     return bool(hands and points) and os.environ.get('KAIST_SAM_COMBO', '1') != '0'
 
 
-def sam_combo_prerun(scripts, project, episode, prepared, prompt, hands, points, gpu_uuid, fill):
+def sam_combo_prerun(scripts, project, episode, prepared, prompt, hands, points, gpu_uuid, fill, seed=0):
     """sam_combo.py로 손 추적·물체 추적·(fill이면) 빈 마스크 채우기 계산을 SAM3 모델 한 번 로드로 미리 합니다.
     결과는 project/99_history/staging 아래 임시 폴더(에피소드 폴더와 같은 디스크라 옮기기만 함)에 두고,
     sam3_episode.py(--prerun)와 object_bbox_track(prerun=)이 SAM3를 다시 돌리지 않고 그대로 씁니다.
@@ -324,12 +326,13 @@ def sam_combo_prerun(scripts, project, episode, prepared, prompt, hands, points,
     rotate = sam3_fast.hand_rotate_cams()
     (tmp / 'hand').mkdir()
     hand_jobs = [{'cam': c, 'points': hands[str(c)], 'out': str(tmp / 'hand' / f'cam{c}'),
-                  **({'rotate': 180} if c in rotate else {})} for c in range(4)]
+                  **({'rotate': 180} if c in rotate else {}), **({'seed_frame': seed} if seed else {})} for c in range(4)]
     object_jobs = []
     for c in range(4):
         (tmp / 'object' / f'cam{c}').mkdir(parents=True)
         object_jobs.append({'cam': c, 'out': str(tmp / 'object' / f'cam{c}' / 'run'),
-                            'args': ['--points', json.dumps(points[str(c)]), '--text', prompt]})
+                            'args': ['--points', json.dumps(points[str(c)]), '--text', prompt],
+                            **({'seed_frame': seed} if seed else {})})
     (tmp / 'hand_jobs.json').write_text(json.dumps(hand_jobs))
     (tmp / 'object_jobs.json').write_text(json.dumps(object_jobs))
     fill_req = None
@@ -343,7 +346,8 @@ def sam_combo_prerun(scripts, project, episode, prepared, prompt, hands, points,
     try:
         live.execute([str(root / 'sam-env/bin/python'), str(SAM_COMBO), '--case', str(prepared),
                       '--hand-jobs', json.dumps(hand_jobs), '--object-tracker', str(OBJECT_POINT_TRACKER),
-                      '--object-jobs', json.dumps(object_jobs), *(['--fill', json.dumps(fill_req)] if fill_req else [])],
+                      '--object-jobs', json.dumps(object_jobs), *(['--fill', json.dumps(fill_req)] if fill_req else []),
+                      *(['--seed-frame', str(seed)] if seed else [])],
                      tmp / '05_combo.log', source, env)
         missing = [f'손 {j["cam"] + 1}' for j in hand_jobs if not (Path(j['out']) / 'record.json').is_file()] + \
                   [f'물체 {j["cam"] + 1}' for j in object_jobs if not (Path(j['out']) / 'record.json').is_file()]
@@ -438,7 +442,7 @@ def park_object_tracks(scripts, project, episode):
         print(f'[bbox 물체 추적] camera {cam + 1}: 기준선 링크 복원 후 SAM3 재개', flush=True)
 
 
-def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, points=None, prerun=None):
+def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, points=None, prerun=None, seed=0):
     """Optional object mode, after the unchanged baseline + hand ROI run (05_sam3.py).
     Replaces only roi_candidate/mask/<cam>/0 (the review draft source) with a single
     object tracked from the operator's first-frame bbox. Baseline masks stay untouched."""
@@ -490,7 +494,7 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
         rec = read(home / 'record.json') if (home / 'record.json').is_file() else None
         if points:
             same = bool(rec and rec.get('mode') == 'point_track' and rec.get('points_norm') == box
-                        and rec['text'] == prompt and rec['frames'] == frames)
+                        and rec['text'] == prompt and rec['frames'] == frames and rec.get('seed_frame', 0) == seed)
         else:
             same = bool(rec and rec.get('mode', 'bbox_track') == 'bbox_track' and rec['bbox_norm_xywh'] == box
                         and rec['text'] == prompt and rec['frames'] == frames)
@@ -511,7 +515,7 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
         for cam in pending:
             job = done.get(cam)
             if not job or job['args'] != ['--points', json.dumps(points[str(cam)]), '--text', prompt] \
-                    or not (Path(job['out']) / 'record.json').is_file():
+                    or job.get('seed_frame', 0) != seed or not (Path(job['out']) / 'record.json').is_file():
                 raise RuntimeError(f'미리 계산한 물체 추적이 없거나 요청과 다릅니다: camera {cam + 1}')
             install(cam, Path(job['out']))
         print(f'[SAM3 한 번 로드] 물체 추적: 미리 계산한 결과 사용 (카메라 {", ".join(str(c + 1) for c in pending)})', flush=True)
@@ -528,9 +532,15 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
             for job in jobs:
                 Path(job['out']).parent.mkdir()
             try:
-                live.execute([str(sam_python), str(OBJECT_MULTI), '--tracker',
-                              str(OBJECT_POINT_TRACKER if points else OBJECT_TRACKER), '--case', str(dest),
-                              '--jobs', json.dumps(jobs)], dest / '05_object.log', source, env)
+                if seed:
+                    # 기준 프레임 k에서 앞뒤로(sam_seed_frame.py가 같은 추적기를 시간 순서 사본 위에서 부름)
+                    live.execute([str(sam_python), str(SEED_TRACKER), 'object', '--tracker', str(OBJECT_POINT_TRACKER),
+                                  '--case', str(dest), '--seed-frame', str(seed), '--jobs', json.dumps(jobs)],
+                                 dest / '05_object.log', source, env)
+                else:
+                    live.execute([str(sam_python), str(OBJECT_MULTI), '--tracker',
+                                  str(OBJECT_POINT_TRACKER if points else OBJECT_TRACKER), '--case', str(dest),
+                                  '--jobs', json.dumps(jobs)], dest / '05_object.log', source, env)
             finally:
                 # 실패해도 끝난 카메라 결과는 설치해 두어 재시도 때 재사용합니다.
                 for job in jobs:
@@ -554,7 +564,8 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
                      else '왼쪽 기준선은 기존 텍스트 방식입니다. ')
     text = index.read_text()
     if points and marker not in text:
-        note = (marker + '<p><b>물체 분할 방식: 첫 프레임 포인트 + 텍스트 → 단일 물체 추적 (테스트 옵션).</b> '
+        note = (marker + ('<p><b>물체 분할 방식: 기준 프레임 %d 포인트 + 텍스트 → 앞뒤로 단일 물체 추적 (테스트 옵션).</b> ' % seed
+                          if seed else '<p><b>물체 분할 방식: 첫 프레임 포인트 + 텍스트 → 단일 물체 추적 (테스트 옵션).</b> ') +
                 '오른쪽 후보의 초록(물체)은 포인트로 고른 초기 마스크 하나만 추적한 결과입니다. '
                 + baseline_note +
                 '초기 마스크(초록 점=포함, 빨간 점=제외): '
@@ -579,6 +590,8 @@ def object_bbox_track(scripts, project, episode, prompt, bboxes, gpu_uuid, point
         completion.update(object_mode=mode, object_track_seconds=seconds, candidate_warning_count=warnings)
         completion_path.write_text(json.dumps(completion, indent=2, ensure_ascii=False))
     if points:
+        if seed:
+            state['seed_frame'] = seed
         state.update(status='mask_review_pending', object_mode='point_track', object_prompt=prompt,
                      object_points=points, object_tracks=records,
                      method=str(state.get('method', '')).split('+point_object_track')[0] + '+point_object_track_v1')
@@ -680,7 +693,7 @@ def resume_review_identity(pinned, identity, stage):
         value = dict(value)
         value.pop('code', None)
         request = dict(value.get('sam_request', {}))
-        for key in ('object_tracker_sha256', 'object_point_tracker_sha256', 'hand_point_tracker_sha256'):
+        for key in ('object_tracker_sha256', 'object_point_tracker_sha256', 'hand_point_tracker_sha256', 'seed_tracker_sha256'):
             request.pop(key, None)
         value['sam_request'] = request
         return value
@@ -724,7 +737,7 @@ def check_calibration(runtime, cfg, project, episode, raw_episode):
 
 def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', sam_confirmed=False, raw_episode=None,
             object_mode='text', object_bboxes=None, object_points=None, result_pc=None,
-            transfer_from=None, transfer_key=None, target_fps=30, defer_work_sync=False, hand_points=None):
+            transfer_from=None, transfer_key=None, target_fps=30, defer_work_sync=False, hand_points=None, seed_raw=None):
     # 처리 fps: 30(모든 프레임, 이 옵션이 생기기 전 실행과 같음) 또는 15(동기화된 프레임을 하나 걸러 하나 사용).
     if target_fps not in (15, 30):
         raise ValueError('Unsupported target fps')
@@ -748,6 +761,10 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
         hands = parse_object_points(hand_points) if hand_points else None
     except ValueError as e:
         raise ValueError('손 ' + str(e).replace('포인트 물체 추적은', '포인트 추적은')) from e
+    seed_raw = json.loads(seed_raw) if isinstance(seed_raw, str) else seed_raw
+    if seed_raw is not None and (object_mode != 'point_track' or not isinstance(seed_raw, list) or len(seed_raw) != 4
+                                 or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in seed_raw)):
+        raise ValueError('기준 프레임은 물체 포인트 추적에서 카메라 4대의 RAW 프레임 번호로만 지정합니다.')
     if raw_episode is not None and (not re.fullmatch(r'ep_[A-Za-z0-9_]+', raw_episode) or not re.fullmatch(re.escape(raw_episode)+r'_[1-9][0-9]*',episode)):
         raise ValueError('Invalid RAW/output episode mapping')
     if not re.fullmatch(r'ep_[A-Za-z0-9_]+', episode):
@@ -784,6 +801,9 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
                                        hand_point_tracker_sha256=digest(HAND_POINT_TRACKER),
                                        object_tracker_sha256=digest(OBJECT_TRACKER),
                                        object_point_tracker_sha256=digest(OBJECT_POINT_TRACKER))
+    if seed_raw:
+        # 기준 프레임(테스트 옵션)을 쓴 실행에만 키를 더합니다.
+        identity['sam_request'].update(seed_raw=seed_raw, seed_tracker_sha256=digest(SEED_TRACKER))
     if raw_episode:
         identity['raw_episode'] = raw_episode
     if target_fps != 30:
@@ -872,6 +892,12 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
         hand_file = receipt / 'hand_points.json'
         if hands:
             hand_file.write_text(json.dumps(hands))
+        seed = 0
+        if seed_raw:
+            seed_mod = module(SEED_TRACKER)
+            seed, gap = seed_mod.resolve_seed(prepared / 'source_frames.json', seed_raw)
+            print(f'[기준 프레임] RAW {seed_raw} → 처리 프레임 {seed}' + (f' (가장 가까운 프레임, {gap}프레임 차이)' if gap else '')
+                  + (' · 첫 프레임이라 기존 방식으로 추적' if seed == 0 else ' · 앞뒤로 추적'), flush=True)
         # 손 포인트 + 물체 포인트(연속 모드 기본): 손·물체·빈 마스크 채우기 계산을 SAM3 모델 한 번 로드로 먼저 하고
         # GPU 자리를 돌려준 뒤, 나머지(결과 설치·마스크 변환·점검)는 CPU로 합니다. 이어서 하는 실행(완료 체크포인트가 있는
         # 에피소드)은 일부 카메라만 다시 계산할 수 있어 예전 방식 그대로 둡니다.
@@ -880,7 +906,7 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
         if sam_combo_enabled(hands, points) and (changed or not (dest_now / '_resume/contract.json').exists()):
             try:
                 prerun = sam_combo_prerun(scripts, project, episode, prepared, sam_prompt.strip(), hands, points, cfg['gpu_uuid'],
-                                          fill=os.environ.get('KAIST_SAM_EMPTY_FILL') == '1')
+                                          fill=os.environ.get('KAIST_SAM_EMPTY_FILL') == '1', seed=seed)
             except Exception as ex:
                 # 안전장치: 한 프로세스 계산이 어떤 이유로든 실패하면 GPU 자리를 쥔 채 예전 방식(손·물체 따로)으로 계산합니다.
                 # 물체 포인트가 물체 위에 없는 경우처럼 예전 방식에서도 실패할 입력은 예전 방식에서 같은 메시지로 다시 실패합니다.
@@ -894,11 +920,12 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
                             # 손 포인트 방식: 텍스트 기준선·손 ROI 대신 첫 프레임 포인트에서 손을 추적합니다.
                             *(['--hand-points', str(hand_file)] if hands else []),
                             *(['--prerun', str(prerun)] if prerun else []),
+                            *(['--seed-frame', str(seed)] if hands and seed else []),
                             # bbox/포인트 모드는 물체를 추적기로 따로 계산하므로 기준선에서는 손만 계산합니다.
                             *(['--object-tracked'] if bboxes or points else [])], env=env, cwd=scripts, check=True)
             if bboxes or points:
                 object_bbox_track(scripts, project, episode, sam_prompt.strip(), bboxes, cfg['gpu_uuid'], points=points,
-                                  prerun=prerun)
+                                  prerun=prerun, seed=seed)
             if prerun:
                 import shutil
                 dest = module(scripts / 'mask_paths.py').episode_root(project, episode)
@@ -1007,13 +1034,14 @@ if __name__ == '__main__':
     p.add_argument('--object-bboxes', default=None, help='JSON {"0".."3": [x,y,w,h]} normalized')
     p.add_argument('--object-points', default=None, help='JSON {"0".."3": [[x,y,label],...]} normalized')
     p.add_argument('--hand-points', default=None, help='손 포인트 방식: JSON {"0".."3": [[x,y,label],...]} normalized')
+    p.add_argument('--seed-raw', default=None, help='기준 프레임(테스트 옵션): JSON [c1,c2,c3,c4] 카메라별 RAW 프레임 번호')
     p.add_argument('--fps', type=int, choices=[15, 30], default=30, help='처리 fps (30fps 촬영을 15fps로 줄여 처리)')
     p.add_argument('--defer-work-sync', action='store_true',
                    help='publish: 작업 폴더 NAS 미러링을 하지 않고 끝냄(Worker가 백그라운드 업로드로 이어서 함)')
     a = p.parse_args()
     result = execute(a.stage, a.episode, a.run_id, a.config, a.sam_prompt, a.sam_scene, a.sam_confirmed, a.raw_episode,
                      a.object_mode, a.object_bboxes, a.object_points, a.result_pc, a.transfer_from, a.transfer_key, a.fps,
-                     a.defer_work_sync, a.hand_points)
+                     a.defer_work_sync, a.hand_points, a.seed_raw)
     print(json.dumps(result))
     if result is False:
         sys.exit(75)

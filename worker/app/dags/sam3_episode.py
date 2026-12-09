@@ -18,6 +18,8 @@ def main(argv):
     hand=json.loads(Path(argv[argv.index('--hand-points')+1]).read_text()) if '--hand-points' in argv[3:] else None
     # --prerun <폴더>: sam_combo.py가 미리 계산한 손 추적 결과(kaist_runtime 참고). 있으면 SAM3를 다시 돌리지 않습니다.
     prerun=Path(argv[argv.index('--prerun')+1]) if '--prerun' in argv[3:] else None
+    # --seed-frame <k>: 기준 프레임(테스트 옵션). 손 포인트를 k 프레임에서 찍었고 k에서 앞뒤로 추적합니다(0 = 첫 프레임, 기존).
+    seed=int(argv[argv.index('--seed-frame')+1]) if '--seed-frame' in argv[3:] else 0
     sys.path.insert(0,str(scripts))
     from pipeline_progress import install
     install()
@@ -39,7 +41,7 @@ def main(argv):
             with (locks/f'{ep}.lock').open('a') as lock:
                 # 같은 에피소드의 검수 저장이 끝날 때까지만 기다립니다.
                 fcntl.flock(lock,fcntl.LOCK_EX)
-                if fast:sam3_fast.sam3(pipeline,p,ep,new,object_tracked=tracked,hand_points=hand,prerun=prerun)
+                if fast:sam3_fast.sam3(pipeline,p,ep,new,object_tracked=tracked,hand_points=hand,prerun=prerun,**({'seed':seed} if seed else {}))
                 else:pipeline.sam3(p,ep,new)
         return 0
     except (ValueError,OSError,KeyError,subprocess.SubprocessError) as ex:

@@ -62,6 +62,8 @@ def request_for(stage,run_id,params):
  # 손 포인트 방식(선택): 물체 bbox/포인트 추적과 함께일 때만 키를 넣습니다. 없으면 작업 요청이 그대로입니다.
  if params.get('sam_hand_mode','text')=='point_track' and 'sam_object_mode' in req:
   req.update(sam_hand_mode='point_track',sam_hand_points=params.get('sam_hand_points'))
+ # 기준 프레임(테스트 옵션): 물체 포인트 추적에서 지정했을 때만 키를 넣습니다.
+ if params.get('sam_seed_raw') and req.get('sam_object_mode')=='point_track':req['sam_seed_raw']=params['sam_seed_raw']
  # SAM3 후 겹침 자동 정리(선택): sam3 단계에만 키를 넣습니다. 꺼져 있으면(키 없음) 작업 요청이 그대로입니다.
  if stage=='sam3' and params.get('sam_overlap_clean') in ('object','hand'):req['sam_overlap_clean']=params['sam_overlap_clean']
  # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): 켜진 실행의 sam3 단계에만 키를 넣습니다.

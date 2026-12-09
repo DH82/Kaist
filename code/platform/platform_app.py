@@ -560,6 +560,7 @@ class Launch(BaseModel):
  sam_object_points:dict|None=None
  sam_hand_mode:str='text'  # 손 분할: text(텍스트 기준선+손 ROI) 또는 point_track(첫 프레임 포인트 → 손 추적, 텍스트 손 분할 생략)
  sam_hand_points:dict|None=None
+ sam_seed_raw:list|None=None  # 기준 프레임(테스트 옵션): 포인트를 찍은 프레임의 카메라 1~4 RAW 번호. None=첫 프레임
  target_fps:int=15  # 처리 fps: 15(기본 · 30fps 촬영에서 프레임을 하나 걸러 하나 사용) 또는 30(모든 프레임)
  hand_profile:str|None=Field(default=None,max_length=64)  # 손 형상(MANO β): 프로필 ID, ''=에피소드마다 β 보정, None=자동(날짜 규칙 → 지정 → 이 PC 기본값)
  prep:bool=False  # True: RAW 전처리만 하고 'SAM3 설정 대기'에서 멈춤(분할 대상은 나중에 입력)
@@ -994,6 +995,9 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    if bboxes:conf.update(sam_object_mode='bbox_track',sam_object_bboxes=bboxes)
    if points:conf.update(sam_object_mode='point_track',sam_object_points=points)
    if hands:conf.update(sam_hand_mode='point_track',sam_hand_points=hands)
+   if data.sam_seed_raw is not None:
+    if not points:raise HTTPException(400,'기준 프레임은 물체 포인트 방식에서만 고를 수 있습니다.')
+    conf['sam_seed_raw']=seed_raw_value(data.sam_seed_raw)
    # SAM3 후 겹침 자동 정리(이 PC 설정): 켜져 있을 때만 키를 넣습니다(꺼짐이면 실행 conf가 그대로).
    if data.mode=='pipeline' and (ov:=overlap_clean_default()['mode'])!='off':conf['sam_overlap_clean']=ov
    # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
@@ -1696,6 +1700,34 @@ async def review_proxy(path:str,req:Request):
 
 
 _preview_cache={}
+_seed_cache={}
+SEED_SYNC_TOL_S=.025   # 전처리 기본값(preparation_contract SETTINGS sync_tol_ms 25)과 같게. 새 CSV는 자체 기준(15ms)을 씁니다.
+def seed_frames(folder,episode,fps):
+ """기준 프레임(테스트 옵션) 슬라이더용: 전처리와 같은 동기화 매핑(sync_mapping.source_mapping)을 RAW 타임스탬프로 계산해
+ 처리 프레임(앞뒤 자르기 전)마다 카메라 1~4의 RAW 프레임 번호를 돌려줍니다. Worker가 SAM3 때 같은 번호로 처리 프레임을 찾습니다."""
+ try:fps=int(fps)
+ except ValueError:fps=0
+ if fps not in (15,30):raise HTTPException(400,"처리 fps는 15 또는 30입니다.")
+ got=_seed_cache.get((episode,fps))
+ if got:return got
+ try:import sync_mapping
+ except ImportError:raise HTTPException(503,"UI에 동기화 계산 코드(sync_mapping.py)가 없습니다. UI 업데이트가 필요합니다.")
+ try:mapping=sync_mapping.source_mapping(folder,['cam_1','cam_2','cam_3','cam_4'],SEED_SYNC_TOL_S,fps)
+ except (OSError,ValueError,KeyError) as e:raise HTTPException(422,"RAW 타임스탬프로 동기화 프레임을 계산하지 못했습니다: "+str(e)[:200])
+ rows=[[int(v) for v in r] for r in mapping['raw_indices']]
+ if not rows:raise HTTPException(422,"동기화된 프레임이 없습니다.")
+ out={'episode':episode,'fps':fps,'frames':rows}
+ if len(_seed_cache)>=100:_seed_cache.pop(next(iter(_seed_cache)),None)
+ _seed_cache[(episode,fps)]=out
+ return out
+
+def seed_raw_value(value):
+ """기준 프레임(테스트 옵션) 검사: 카메라 1~4의 RAW 프레임 번호 4개. None이면 첫 프레임 기준(기존)."""
+ if value is None:return None
+ if not isinstance(value,list) or len(value)!=4 or any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<1000000 for v in value):
+  raise HTTPException(400,'기준 프레임 형식이 잘못되었습니다. 화면을 새로고침하세요.')
+ return value
+
 def nas_preview(action, params, raw):
  episode=params.get("episode", "")
  if not re.fullmatch(r"ep_[A-Za-z0-9_]+", episode):
@@ -1705,24 +1737,32 @@ def nas_preview(action, params, raw):
   raise HTTPException(404, "NAS에 해당 RAW 에피소드가 없습니다.")
  if action=="preview-info":
   return dict(episode=episode,cameras=[1,2,3,4],source="raw",label="NAS RAW RGB",frames=None)
+ if action=="seed-frames":
+  return seed_frames(folder,episode,params.get("fps","15"))
  try:
   cam=int(params["cam"])
   position=float(params.get("position","0.5"))
+  # 기준 프레임(테스트 옵션): RAW 영상의 프레임 번호(디코딩 순서, 전처리가 읽는 번호와 같음)로 정확히 뽑습니다.
+  raw_idx=int(params["raw_idx"]) if params.get("raw_idx") not in (None,"") else None
  except (KeyError,ValueError):
   raise HTTPException(400, "카메라와 프레임 위치를 확인하세요.")
- if cam not in (1,2,3,4) or not 0<=position<=1:
+ if cam not in (1,2,3,4) or not 0<=position<=1 or (raw_idx is not None and not 0<=raw_idx<1000000):
   raise HTTPException(400, "카메라와 프레임 위치를 확인하세요.")
  video=folder/f"cam_{cam}.mp4"
  if video.is_symlink() or not video.is_file():
   raise HTTPException(404, "NAS에서 해당 카메라 영상을 찾을 수 없습니다.")
  try:
-  cached=_preview_cache.get((episode,cam,position))
+  key=(episode,cam,position) if raw_idx is None else (episode,cam,'raw',raw_idx)
+  cached=_preview_cache.get(key)
   if cached:return Response(cached,media_type="image/jpeg",headers={"Cache-Control":"private, max-age=3600"})
-  if position==0:timestamp=0.0   # 첫 프레임은 영상 길이를 물을 필요가 없음
+  if raw_idx is not None:
+   jpeg=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",str(video),"-vf",f"select=eq(n\\,{raw_idx}),scale=848:-2","-frames:v","1","-f","image2pipe","-vcodec","mjpeg","pipe:1"],timeout=25)
   else:
-   duration=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",str(video)],timeout=15))
-   timestamp=max(0,min(duration-.1,duration*position))
-  jpeg=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-ss",str(timestamp),"-i",str(video),"-frames:v","1","-vf","scale=848:-2","-f","image2pipe","-vcodec","mjpeg","pipe:1"],timeout=25)
+   if position==0:timestamp=0.0   # 첫 프레임은 영상 길이를 물을 필요가 없음
+   else:
+    duration=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",str(video)],timeout=15))
+    timestamp=max(0,min(duration-.1,duration*position))
+   jpeg=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-ss",str(timestamp),"-i",str(video),"-frames:v","1","-vf","scale=848:-2","-f","image2pipe","-vcodec","mjpeg","pipe:1"],timeout=25)
  except FileNotFoundError:
   raise HTTPException(503, "NAS UI에 영상 디코더가 설치되지 않았습니다.")
  except (subprocess.SubprocessError,ValueError):
@@ -1731,14 +1771,14 @@ def nas_preview(action, params, raw):
   raise HTTPException(422, "해당 시점에 읽을 수 있는 프레임이 없습니다.")
  # RAW 영상은 바뀌지 않으므로 같은 사진은 다시 뽑지 않습니다(최근 200장).
  if len(_preview_cache)>=200:_preview_cache.pop(next(iter(_preview_cache)),None)
- _preview_cache[(episode,cam,position)]=jpeg
+ _preview_cache[key]=jpeg
  return Response(jpeg,media_type="image/jpeg",headers={"Cache-Control":"private, max-age=3600"})
 
 @app.get('/api/outputs/{action}')
 async def output_proxy(action:str,req:Request):
  guard(req)
  raw=os.environ.get('KAIST_NAS_RAW_ROOT')
- if raw and action in ('preview','preview-info'):
+ if raw and action in ('preview','preview-info','seed-frames'):
   return await asyncio.to_thread(nas_preview,action,req.query_params,raw)
  wid=selected_worker(req);remote=worker(wid)['url']
  if access.user(req)['role']!='admin':
@@ -3561,6 +3601,10 @@ def cont_db():
  if 'hand_points' not in columns:
   try:c.execute('ALTER TABLE sam_queue ADD COLUMN hand_points TEXT')
   except sqlite3.OperationalError:pass
+ # 기준 프레임(테스트 옵션, JSON [c1,c2,c3,c4] RAW 번호, 없으면 NULL = 첫 프레임 기준).
+ if 'seed_raw' not in columns:
+  try:c.execute('ALTER TABLE sam_queue ADD COLUMN seed_raw TEXT')
+  except sqlite3.OperationalError:pass
  return c
 
 def my_distributed(view=False):
@@ -3632,6 +3676,7 @@ def cont_tick():
    res=_launch(Launch(mode='pipeline',worker_id=nxt['worker_id'],episode_id=ep,sam_prompt=nxt['sam_prompt'],confirmed=True,preview_episode=ep,
                       defer_mano=bool(nxt['defer_mano']),sam_object_mode='point_track',sam_object_points=json.loads(nxt['points']),
                       **({'sam_hand_mode':'point_track','sam_hand_points':json.loads(nxt['hand_points'])} if nxt['hand_points'] else {}),
+                      **({'sam_seed_raw':json.loads(nxt['seed_raw'])} if nxt['seed_raw'] else {}),
                       target_fps=nxt['target_fps']),
                internal_request(tok),bypass_limit=True)
   except HTTPException as e:
@@ -3707,6 +3752,7 @@ class ContSubmit(BaseModel):
  sam_prompt:str=Field(min_length=1,max_length=200)
  points:dict
  hand_points:dict|None=None  # 손 포인트 방식일 때만(없으면 손은 텍스트 방식)
+ seed_raw:list|None=None  # 기준 프레임(테스트 옵션): 카메라 1~4 RAW 프레임 번호. None=첫 프레임
  defer_mano:bool=False
  target_fps:int=15
  hand_profile:str|None=Field(default=None,max_length=64)  # 손 형상(β): 프로필 ID, ''=에피소드마다 β 보정, None=자동
@@ -3715,6 +3761,7 @@ class ContSubmit(BaseModel):
 def cont_submit(data:ContSubmit,req:Request):
  guard(req);u=access.user(req);wid=DEFAULT_WORKER;ep=data.episode
  points=object_points(data.points)
+ seed=seed_raw_value(data.seed_raw)
  hands=hand_points(Launch(mode='pipeline',sam_object_mode='point_track',sam_hand_mode='point_track',sam_hand_points=data.hand_points)) if data.hand_points else None
  if data.target_fps not in (15,30):raise HTTPException(400,'처리 fps는 15 또는 30만 선택할 수 있습니다.')
  if data.defer_mano and wid!=DEFAULT_WORKER:raise HTTPException(400,'MANO 나중에 실행은 이 PC에서만 선택할 수 있습니다.')
@@ -3732,8 +3779,9 @@ def cont_submit(data:ContSubmit,req:Request):
  with cont_db() as c:
   c.execute('BEGIN IMMEDIATE')
   if c.execute("SELECT 1 FROM sam_queue WHERE raw_episode=? AND state IN ('waiting','failed')",(ep,)).fetchone():raise HTTPException(409,'이미 연속 모드 대기열에 있는 RAW입니다.')
-  c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,defer_mano,created,state,target_fps,hand_points) VALUES(?,?,?,?,?,?,?,'waiting',?,?)",
-            (ep,u['name'],wid,data.sam_prompt.strip(),json.dumps(points),int(data.defer_mano),time.time(),data.target_fps,json.dumps(hands) if hands else None))
+  c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,defer_mano,created,state,target_fps,hand_points,seed_raw) VALUES(?,?,?,?,?,?,?,'waiting',?,?,?)",
+            (ep,u['name'],wid,data.sam_prompt.strip(),json.dumps(points),int(data.defer_mano),time.time(),data.target_fps,json.dumps(hands) if hands else None,
+             json.dumps(seed) if seed else None))
  access.audit(req,'continuous submit '+ep+' '+data.sam_prompt.strip())
  cont_kick()
  return {'ok':True}

@@ -27,7 +27,7 @@ function contButtons(){
  if(!contEp)return;
  const must=contHandMust(),used=contHandUsed(),handDone=[1,2,3,4].filter(contHandReady).length;
  const how=must?'카메라마다 물체와 손을 각각 클릭하세요.':used?'손 포인트는 카메라 4대 모두에 찍거나 모두 지우세요(지우면 손은 텍스트로 분할).':'카메라마다 물체를 클릭하세요. 손도 포인트로 지정하려면 "손"을 눌러 4대 모두 찍으세요(안 찍으면 손은 텍스트로 분할).';
- contStatus(contLoaded.size<4?'첫 프레임 사진을 불러오는 중…':done<4||!contHandOk()?'물체 '+done+'/4 · 손 '+handDone+'/4 · '+how+' 지금 찍는 대상: '+(contTarget==='hand'?'손':'물체')+' (H 키로 전환)':!$('contPrompt').value.trim()?'분할 대상(텍스트)을 입력하세요.':'준비 완료 · 손은 '+(handDone===4?'포인트':'텍스트')+'로 분할 · "완료 · 다음"을 누르면 대기열에 넣고 다음 RAW로 넘어갑니다.');
+ contStatus(contLoaded.size<4?contSeed.word()+' 사진을 불러오는 중…':done<4||!contHandOk()?'물체 '+done+'/4 · 손 '+handDone+'/4 · '+how+' 지금 찍는 대상: '+(contTarget==='hand'?'손':'물체')+' (H 키로 전환)':!$('contPrompt').value.trim()?'분할 대상(텍스트)을 입력하세요.':'준비 완료 · 손은 '+(handDone===4?'포인트':'텍스트')+'로 분할 · "완료 · 다음"을 누르면 대기열에 넣고 다음 RAW로 넘어갑니다.');
 }
 function contLabel(c){
  const pts=contPoints[c]||[],hands=contHand[c]||[],count=a=>{const pos=a.filter(p=>p[2]===1).length;return '포함 '+pos+' · 제외 '+(a.length-pos)},clear=' <button type="button" class="linkbtn" data-cont-clear="'+c+'">지우기</button>';
@@ -59,9 +59,12 @@ function contHandProfileView(force=false){
  $('contHandNote').textContent=sel.value!==sug.id?'이 RAW에만 적용':sug.why==='rule'?'자동 규칙':sug.why==='assigned'?'지정된 값':'이 PC 기본값';
 }
 $('contHandProfile').onchange=()=>contHandProfileView();
-async function contShow(ep){
+// 기준 프레임(테스트 옵션, outputs.js makeSeedPicker): 켜 두면 RAW마다 가운데 프레임에서 시작합니다. 프레임을 바꾸면 사진·포인트만 다시 불러옵니다.
+const contSeed=makeSeedPicker($('contSeedBox'),()=>{if(contEp)contShow(contEp,true)});
+async function contShow(ep,onlyImages=false){
  contEp=ep||'';contPoints={};contHand={};contHistory=[];contLoaded=new Set();const gen=++contGen;contSetTarget('object');
  const todo=contTodo();
+ if(onlyImages&&contEp)return contShowImages(gen,todo);
  $('contPicker').hidden=!contEp;$('contEmpty').hidden=!!contEp;
  if(!contEp){contStatus('');contHandProfileView();contButtons();return}
  const idx=todo.indexOf(contEp);
@@ -70,11 +73,16 @@ async function contShow(ep){
  if(!$('contPrompt').value){
   api('/api/continuous/object?'+new URLSearchParams({episode:contEp})).then(d=>{if(gen===contGen&&!$('contPrompt').value&&d.object){$('contPrompt').value=d.object;contButtons()}}).catch(()=>{});
  }
- $('contImages').innerHTML=[1,2,3,4].map(c=>'<figure><div class="bboxStage"><img alt="카메라 '+c+' 첫 프레임" data-cam="'+c+'"><canvas data-cam="'+c+'" role="img" aria-label="카메라 '+c+' 포인트 찍기"></canvas></div><figcaption>카메라 '+c+' · <span data-cont-label="'+c+'">포인트 없음</span></figcaption></figure>').join('');
+ contHandProfileView(true);
+ return contShowImages(gen,todo);
+}
+function contShowImages(gen,todo){
+ const idx=todo.indexOf(contEp),seedWait=contSeed.set(contEp,targetFps());
+ $('contImages').innerHTML=[1,2,3,4].map(c=>'<figure><div class="bboxStage"><img alt="카메라 '+c+' 첫 프레임" data-cam="'+c+'"><canvas data-cam="'+c+'" role="img" aria-label="카메라 '+c+' 포인트 찍기"></canvas></div><figcaption>카메라 '+c+' · <span class="seedWord">'+contSeed.word()+'</span> · <span data-cont-label="'+c+'">포인트 없음</span></figcaption></figure>').join('');
  for(const img of $('contImages').querySelectorAll('img')){
   const cam=+img.dataset.cam,canvas=img.nextElementSibling;
   img.onload=()=>{if(gen!==contGen)return;contLoaded.add(cam);contPaint(cam);contButtons()};
-  img.onerror=()=>{if(gen!==contGen)return;contStatus('카메라 '+cam+' 첫 프레임을 불러오지 못했습니다. 건너뛰거나 새로고침하세요.')};
+  img.onerror=()=>{if(gen!==contGen)return;contStatus('카메라 '+cam+' '+contSeed.word()+' 사진을 불러오지 못했습니다. 건너뛰거나 새로고침하세요.')};
   canvas.oncontextmenu=e=>e.preventDefault();canvas.style.cursor='copy';
   canvas.onpointerdown=e=>{
    if(!contLoaded.has(cam)||(e.button!==0&&e.button!==2))return;e.preventDefault();
@@ -86,9 +94,9 @@ async function contShow(ep){
    pts.push([Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height)),neg?0:1]);
    contHistory.push([cam,onHand]);contPaint(cam);contButtons();
   };
-  img.src=outputUrl('preview',{episode:contEp,cam,position:0});
+  seedWait.then(()=>{if(gen!==contGen)return;img.src=contSeed.url(contEp,cam);for(const w of $('contImages').querySelectorAll('.seedWord'))w.textContent=contSeed.word()});
  }
- contHandProfileView(true);contPrefetch(todo[idx+1]);contButtons();
+ if(!contSeed.st.on)contPrefetch(todo[idx+1]);contButtons();
 }
 $('contImages').addEventListener('click',e=>{const b=e.target.closest('[data-cont-clear]');if(!b)return;const c=+b.dataset.contClear;contPoints[c]=[];contHand[c]=[];contHistory=contHistory.filter(x=>x[0]!==c);contPaint(c);contButtons()});
 $('contTarget').addEventListener('click',e=>{const b=e.target.closest('[data-cont-target]');if(b)contSetTarget(b.dataset.contTarget)});
@@ -108,7 +116,7 @@ $('contDone').onclick=async()=>{
  const round=a=>a.map(([x,y,l])=>[Math.round(x*10000)/10000,Math.round(y*10000)/10000,l]);
  const ep=contEp,points={},hands=[1,2,3,4].every(contHandReady)?{}:null;for(const c of [1,2,3,4]){points[String(c-1)]=round(contPoints[c]);if(hands)hands[String(c-1)]=round(contHand[c])}
  try{
-  await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps(),hand_profile:$('contHandBox').hidden?null:$('contHandProfile').value})});
+  await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,seed_raw:contSeed.payload(),defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps(),hand_profile:$('contHandBox').hidden?null:$('contHandProfile').value})});
   const i=contSkipped.indexOf(ep);if(i>=0)contSkipped.splice(i,1);
   if(contData)contData.todo=contData.todo.filter(t=>t.episode!==ep);
   notice(ep+' · 연속 모드 대기열에 넣었습니다. 순서대로 RAW 전처리 → SAM3를 실행합니다.');

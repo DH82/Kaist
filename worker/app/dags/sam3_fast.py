@@ -49,6 +49,7 @@ CAMERAS = range(4)
 GROUPS_FILE = 'baseline_groups.json'   # _resume/<this>: {cam: 'both'|'controller'|'points:<hash>'}
 # 손 포인트 추적은 sam_hand_rotate.py(카메라별 180° 회전 래퍼)를 거쳐 sam_hand_point_track.py를 그대로 부릅니다.
 HAND_TRACKER = Path(__file__).resolve().with_name('sam_hand_rotate.py')
+SEED_TRACKER = Path(__file__).resolve().with_name('sam_seed_frame.py')  # 기준 프레임(테스트 옵션) 래퍼
 
 
 def hand_rotate_cams():
@@ -61,10 +62,13 @@ def hand_rotate_cams():
     return cams
 
 
-def hand_tag(points, rotate=()):
+def hand_tag(points, rotate=(), seed=0):
     """손 포인트 기준선의 표시. 포인트나 회전 카메라가 바뀌면 값이 달라져 그 기준선을 다시 계산합니다.
     회전이 없으면 예전과 같은 값이라, 회전을 끈 PC에서는 이미 만든 기준선을 그대로 씁니다."""
     payload = {'points': points, 'rotate_180': list(rotate)} if rotate else points
+    if seed:
+        # 기준 프레임(테스트 옵션)을 쓴 기준선만 값이 바뀝니다(첫 프레임 기준은 예전 값 그대로).
+        payload = {'payload': payload, 'seed_frame': seed}
     return 'points:' + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -171,14 +175,14 @@ def _batched(dest, kind, outputs_of, run, skip_invalid=lambda cam: False):
     return pending
 
 
-def _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand_points=None, prerun=None):
+def _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand_points=None, prerun=None, seed=0):
     from resume_steps import preserve
     groups_path = dest / '_resume' / GROUPS_FILE
     try:
         groups = json.loads(groups_path.read_text())
     except (OSError, ValueError):
         groups = {}
-    group = hand_tag(hand_points, hand_rotate_cams()) if hand_points else 'controller' if object_tracked else 'both'
+    group = hand_tag(hand_points, hand_rotate_cams(), seed) if hand_points else 'controller' if object_tracked else 'both'
     here = pipeline.HERE
 
     def run(cams):
@@ -189,7 +193,7 @@ def _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand
         for cam in cams:
             preserve(dest / f'mask/{cam}', dest)
         if hand_points:
-            _hand_track(pipeline, dest, S, source, env, cams, hand_points, prerun)
+            _hand_track(pipeline, dest, S, source, env, cams, hand_points, prerun, seed)
             for cam in cams:
                 groups[str(cam)] = group
             tmp = groups_path.with_suffix('.tmp')
@@ -223,7 +227,7 @@ def _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand
     return all(groups.get(str(c)) == 'controller' or is_hand_points(groups.get(str(c))) for c in CAMERAS)
 
 
-def _hand_track(pipeline, dest, S, source, env, cams, hand_points, prerun=None):
+def _hand_track(pipeline, dest, S, source, env, cams, hand_points, prerun=None, seed=0):
     """손 포인트 추적(카메라 여러 대, 모델 1회 로드) → mask/<cam>/1, mask_info, hand_track/<cam>(기록·초기 마스크 그림).
     prerun: kaist_runtime이 sam_combo.py(손·물체·채우기 한 프로세스)로 미리 계산한 폴더. 있으면 SAM3를 돌리지 않고
     prerun/hand/cam<N>을 그대로 옮깁니다(같은 포인트·회전으로 sam_hand_rotate.run_job()이 만든 결과). 이때는 GPU 자리를 이미
@@ -232,18 +236,24 @@ def _hand_track(pipeline, dest, S, source, env, cams, hand_points, prerun=None):
     with tempfile.TemporaryDirectory(prefix='.hand-track-', dir=dest) as tmp:
         rotate = hand_rotate_cams()
         jobs = [{'cam': cam, 'points': hand_points[str(cam)], 'out': str(Path(tmp) / f'cam{cam}'),
-                 **({'rotate': 180} if cam in rotate else {})} for cam in cams]
+                 **({'rotate': 180} if cam in rotate else {}), **({'seed_frame': seed} if seed else {})} for cam in cams]
         if prerun is not None:
             done = json.loads((Path(prerun) / 'hand_jobs.json').read_text())
             for job in jobs:
                 same = next((j for j in done if j['cam'] == job['cam']), None)
-                if not same or same['points'] != job['points'] or same.get('rotate') != job.get('rotate'):
+                if not same or same['points'] != job['points'] or same.get('rotate') != job.get('rotate') \
+                        or same.get('seed_frame', 0) != seed:
                     raise ValueError(f'미리 계산한 손 추적이 요청과 다릅니다: camera {job["cam"]}')
                 shutil.move(same['out'], job['out'])
             print(f'[SAM3 한 번 로드] 손 추적: 미리 계산한 결과 사용 (카메라 {", ".join(str(c + 1) for c in cams)})', flush=True)
         else:
-            pipeline.execute([S, str(HAND_TRACKER), '--case', str(dest), '--jobs', json.dumps(jobs)],
-                             dest / '05.log', source, env)
+            if seed:
+                # 기준 프레임 k에서 앞뒤로: sam_seed_frame.py가 sam_hand_rotate.run_job()을 시간 순서 사본 위에서 부릅니다.
+                pipeline.execute([S, str(SEED_TRACKER), 'hand', '--case', str(dest), '--seed-frame', str(seed),
+                                  '--jobs', json.dumps(jobs)], dest / '05.log', source, env)
+            else:
+                pipeline.execute([S, str(HAND_TRACKER), '--case', str(dest), '--jobs', json.dumps(jobs)],
+                                 dest / '05.log', source, env)
         for cam in cams:
             work = Path(tmp) / f'cam{cam}'
             if not (work / 'record.json').is_file():
@@ -394,7 +404,7 @@ HAND_POINT_NOTE = ('<p><b>손 분할 방식: 첫 프레임 포인트 → 손 추
                    '손이 화면 밖으로 나갔다 들어오는 구간, 빠른 움직임, 물체와 겹치는 구간, 팔뚝 혼입을 확인하세요.</p>')
 
 
-def sam3(pipeline, p, ep, new=False, object_tracked=False, hand_points=None, prerun=None):
+def sam3(pipeline, p, ep, new=False, object_tracked=False, hand_points=None, prerun=None, seed=0):
     """pipeline.sam3() with A (one model load per phase), C (hand-only baseline when object_tracked)
     and H (hand_points: hands tracked from first-frame points instead of text baseline + ROI)."""
     if hand_points and not object_tracked:
@@ -441,7 +451,7 @@ def sam3(pipeline, p, ep, new=False, object_tracked=False, hand_points=None, pre
         inputs(dest, prepared)
         save(dest / 'state.json', {'status': 'running', 'input_fingerprint': fp, 'settings': settings, 'version': 'sam3.1'})
         pipeline.execute([P, str(here / 'process_input_worker.py'), 'validate', str(dest)], dest / '05.log', source, env)
-        hand_only = _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand_points, prerun)
+        hand_only = _baseline(pipeline, dest, ep, settings, S, source, env, object_tracked, hand_points, prerun, seed)
 
         def previews():
             pipeline.execute([P, str(here / 'process_input_worker.py'), 'masks', str(dest), '--out', str(dest)],

@@ -85,6 +85,40 @@ $('episode').onchange=()=>{$('prompt').value='';loadEpisodePreview()};
 $('refreshPreview').onclick=loadEpisodePreview;
 $('confirmed').onchange=updateLaunch;$('prompt').oninput=updateLaunch;
 
+// ---- 기준 프레임(테스트 옵션) — 실행 설정과 연속 모드가 함께 씁니다 ----
+// 끔(기본): 지금처럼 RAW 첫 프레임에 포인트. 켬: 슬라이더로 고른 프레임(기본 가운데)에 포인트를 찍고, SAM3가 그 프레임에서 앞뒤로 추적합니다.
+// 슬라이더 칸은 전처리와 같은 동기화 매핑(/api/outputs/seed-frames)으로 계산한 처리 프레임이고, 카메라 4대의 같은 순간 RAW 프레임을 보여 줍니다.
+// 서버에는 그 프레임의 카메라별 RAW 번호 4개(sam_seed_raw)를 보내고, Worker가 SAM3 때 전처리 결과에서 같은 프레임을 찾습니다.
+const seedFrameCache={};
+function seedFramesFor(episode,fps){const key=episode+'|'+fps;if(!seedFrameCache[key])seedFrameCache[key]=api(outputUrl('seed-frames',{episode,fps})).catch(e=>{delete seedFrameCache[key];throw e});return seedFrameCache[key]}
+function makeSeedPicker(box,reload){
+ const st={on:false,episode:'',fps:0,frames:null,k:0,gen:0};
+ box.innerHTML='<label class="check seedOn"><input type="checkbox"> 중간 프레임을 기준으로 포인트 찍기 <small>(테스트 · 그 프레임에서 앞뒤로 추적)</small></label><div class="seedCtl" hidden><input type="range" min="0" step="1" value="0" aria-label="기준 프레임"> <span class="seedLabel"></span></div><p class="help seedNote"></p>';
+ const chk=box.querySelector('input[type=checkbox]'),ctl=box.querySelector('.seedCtl'),range=box.querySelector('input[type=range]'),label=box.querySelector('.seedLabel'),note=box.querySelector('.seedNote');
+ const text=()=>{label.textContent=st.frames?'프레임 '+(st.k+1)+' / '+st.frames.length+' · '+(st.k/st.fps).toFixed(1)+'초':''};
+ async function load(episode,fps){
+  st.episode=episode;st.fps=fps;st.frames=null;const gen=++st.gen;ctl.hidden=!st.on;note.textContent='';
+  if(!st.on||!episode)return;
+  note.textContent='카메라 4대 동기화 프레임을 계산하는 중…';
+  try{
+   const d=await seedFramesFor(episode,fps);if(gen!==st.gen)return;
+   st.frames=d.frames;st.k=Math.floor((d.frames.length-1)/2);range.max=d.frames.length-1;range.value=st.k;text();
+   note.textContent='물체·손이 잘 보이는 프레임을 고르세요. 프레임을 바꾸면 찍은 포인트가 지워집니다.';
+  }catch(e){if(gen!==st.gen)return;st.on=false;chk.checked=false;ctl.hidden=true;note.textContent='기준 프레임을 계산하지 못해 첫 프레임 기준으로 돌아갑니다: '+e.message}
+ }
+ chk.onchange=async()=>{st.on=chk.checked;await load(st.episode,st.fps);reload()};
+ range.oninput=()=>{st.k=+range.value;text()};
+ range.onchange=()=>{st.k=+range.value;text();reload()};
+ return {st,
+  // 에피소드·fps가 바뀌었을 때만 프레임 목록을 다시 받습니다(같으면 지금 고른 프레임 유지).
+  set(episode,fps){return episode===st.episode&&fps===st.fps?Promise.resolve():load(episode,fps)},
+  url(episode,cam){return st.on&&st.frames?outputUrl('preview',{episode,cam,raw_idx:st.frames[st.k][cam-1]}):outputUrl('preview',{episode,cam,position:0})},
+  payload(){return st.on&&st.frames?st.frames[st.k].slice():null},
+  word(){return st.on&&st.frames?'기준 프레임 '+(st.k+1):'첫 프레임'}};
+}
+const runSeed=makeSeedPicker($('seedBox'),()=>loadBboxPicker());
+function seedFpsChanged(){if(runSeed.st.on)loadBboxPicker();if(typeof contSeed!=='undefined'&&contSeed.st.on&&contEp)contShow(contEp,true)}
+
 // 선택 옵션: 첫 프레임 bbox 또는 포인트 + 텍스트 → 단일 물체 추적. RAW cam_1~4 첫 프레임에 그린 bbox(x,y,w,h)나
 // 클릭한 포인트([x,y,label], label 1=포함 0=제외)를 0~1로 정규화해 보냅니다.
 let objectBoxes={},objectPoints={},handPoints={},pickTarget='object',bboxLoaded=new Set(),bboxEpisode='',bboxGeneration=0;
@@ -99,7 +133,7 @@ function objectModeReady(){
  const m=objectMode();if(m==='text')return true;if(bboxEpisode!==$('episode').value)return false;
  return [1,2,3,4].every(c=>(m==='bbox_track'?objectBoxes[c]:camPointsReady(c))&&(!handMode()||camHandReady(c)));
 }
-function objectModeHint(){return handMode()?'카메라 4개 모두 첫 프레임에서 물체와 손을 각각 클릭하세요(포함 포인트 1개 이상씩).':objectMode()==='point_track'?'카메라 4개 모두 첫 프레임에서 물체를 클릭하세요(포함 포인트 1개 이상).':'카메라 4개 모두 첫 프레임에 bbox를 그리세요.'}
+function objectModeHint(){return handMode()?'카메라 4개 모두 '+runSeed.word()+'에서 물체와 손을 각각 클릭하세요(포함 포인트 1개 이상씩).':objectMode()==='point_track'?'카메라 4개 모두 '+runSeed.word()+'에서 물체를 클릭하세요(포함 포인트 1개 이상).':'카메라 4개 모두 첫 프레임에 bbox를 그리세요.'}
 function objectBboxPayload(){
  if(objectMode()!=='bbox_track')return null;
  const result={};for(const c of [1,2,3,4])result[String(c-1)]=objectBoxes[c].map(v=>Math.round(v*10000)/10000);return result;
@@ -128,7 +162,7 @@ function paintBox(canvas,box,points,hands){
 function paintCam(canvas){const c=+canvas.dataset.cam;paintBox(canvas,objectMode()==='bbox_track'?objectBoxes[c]:null,objectMode()==='point_track'?objectPoints[c]:null,handMode()?handPoints[c]:null)}
 function bboxStatus(){
  const point=objectMode()==='point_track',hand=handMode(),done=[1,2,3,4].filter(c=>point?camPointsReady(c):objectBoxes[c]).length,handDone=[1,2,3,4].filter(camHandReady).length,word=point?'포인트':'bbox';
- $('bboxStatus').textContent=bboxLoaded.size<4?'첫 프레임 사진을 불러오는 중…'
+ $('bboxStatus').textContent=bboxLoaded.size<4?runSeed.word()+' 사진을 불러오는 중…'
   :hand&&(done<4||handDone<4)?'물체 '+done+'/4 · 손 '+handDone+'/4 · 카메라마다 물체와 손을 각각 클릭해야 실행할 수 있습니다. 지금 찍는 대상: '+(pickTarget==='hand'?'손':'물체')+' (H 키로 전환)'
   :done<4?word+' '+done+'/4 · 남은 카메라에도 '+(point?'물체를 클릭해야':'그려야')+' 실행할 수 있습니다.'
   :hand?'물체 4/4 · 손 4/4 완료. 손은 텍스트 분할 없이 클릭한 손을 추적합니다. 결과는 마스크 검수에서 확인합니다.'
@@ -155,14 +189,15 @@ document.addEventListener('keydown',e=>{
 function loadBboxPicker(){
  const episode=$('episode').value,mode=objectMode(),on=mode!=='text',point=mode==='point_track',hand=handMode(),generation=++bboxGeneration;
  objectBoxes={};objectPoints={};handPoints={};bboxLoaded=new Set();bboxEpisode='';$('bboxPicker').classList.toggle('hidden',!on);
- $('bboxHelpBox').hidden=point;$('bboxHelpPoint').hidden=!point;$('bboxHelpHand').hidden=!hand;$('pickTarget').hidden=!hand;setPickTarget('object');
+ $('bboxHelpBox').hidden=point;$('bboxHelpPoint').hidden=!point;$('seedBox').hidden=!point||!episode;$('bboxHelpHand').hidden=!hand;$('pickTarget').hidden=!hand;setPickTarget('object');
  if(!on){updateLaunch();return}
  if(!episode){$('bboxImages').textContent='에피소드를 선택하세요.';$('bboxStatus').textContent='';updateLaunch();return}
- $('bboxImages').innerHTML=[1,2,3,4].map(c=>'<figure><div class="bboxStage"><img alt="카메라 '+c+' 첫 프레임" data-cam="'+c+'"><canvas data-cam="'+c+'" role="img" aria-label="카메라 '+c+' '+(hand?'물체·손 포인트 찍기':'물체 '+(point?'포인트 찍기':'bbox 그리기'))+'"></canvas></div><figcaption>카메라 '+c+' · 첫 프레임 · <span data-box="'+c+'">'+(point?'포인트 없음':'bbox 없음')+'</span></figcaption></figure>').join('');
+ const seedWait=point?runSeed.set(episode,targetFps()):Promise.resolve();
+ $('bboxImages').innerHTML=[1,2,3,4].map(c=>'<figure><div class="bboxStage"><img alt="카메라 '+c+' 첫 프레임" data-cam="'+c+'"><canvas data-cam="'+c+'" role="img" aria-label="카메라 '+c+' '+(hand?'물체·손 포인트 찍기':'물체 '+(point?'포인트 찍기':'bbox 그리기'))+'"></canvas></div><figcaption>카메라 '+c+' · <span class="seedWord">'+(point?runSeed.word():'첫 프레임')+'</span> · <span data-box="'+c+'">'+(point?'포인트 없음':'bbox 없음')+'</span></figcaption></figure>').join('');
  for(const img of $('bboxImages').querySelectorAll('img')){
   const cam=+img.dataset.cam,canvas=img.nextElementSibling,label=$('bboxImages').querySelector('[data-box="'+cam+'"]');
   img.onload=()=>{if(generation!==bboxGeneration)return;bboxLoaded.add(cam);if(bboxLoaded.size===4)bboxEpisode=episode;paintCam(canvas);bboxStatus()};
-  img.onerror=()=>{if(generation!==bboxGeneration)return;$('bboxStatus').textContent='첫 프레임 사진을 불러오지 못했습니다. 다시 불러오기를 눌러주세요.';updateLaunch()};
+  img.onerror=()=>{if(generation!==bboxGeneration)return;$('bboxStatus').textContent=runSeed.word()+' 사진을 불러오지 못했습니다. 다시 불러오기를 눌러주세요.';updateLaunch()};
   const at=e=>{const r=canvas.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
   if(point){
    // 왼쪽 클릭 = 포함, Shift+클릭 또는 오른쪽 클릭 = 제외. 대상(물체/손)마다 카메라당 최대 20개.
@@ -187,7 +222,8 @@ function loadBboxPicker(){
     paintCam(canvas);bboxStatus()};
    canvas.onpointercancel=()=>{start=null;paintCam(canvas)};
   }
-  img.src=outputUrl('preview',{episode,cam,position:0});
+  if(point)seedWait.then(()=>{if(generation!==bboxGeneration)return;img.src=runSeed.url(episode,cam);for(const w of $('bboxImages').querySelectorAll('.seedWord'))w.textContent=runSeed.word()});
+  else img.src=outputUrl('preview',{episode,cam,position:0});
  }
  bboxStatus();
 }

@@ -127,6 +127,8 @@ def folder(req):
  # 손 포인트 방식(선택): sam_hand_mode='point_track'와 sam_hand_points가 함께, 물체 bbox/포인트 추적일 때만 옵니다.
  if ('sam_hand_mode' in req)!=('sam_hand_points' in req) or ('sam_hand_mode' in req and (req['sam_hand_mode']!='point_track' or mode not in need)):raise ValueError('Invalid SAM hand mode')
  if 'sam_hand_points' in req and len(json.dumps(req['sam_hand_points']))>6000:raise ValueError('Invalid SAM hand points')
+ # 기준 프레임(테스트 옵션): 물체 포인트 추적일 때만, 카메라 4대의 RAW 프레임 번호 [c1,c2,c3,c4]로 옵니다. 없으면 첫 프레임 기준(기존 요청 그대로).
+ if 'sam_seed_raw' in req and (mode!='point_track' or not isinstance(req['sam_seed_raw'],list) or len(req['sam_seed_raw'])!=4 or any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<1000000 for v in req['sam_seed_raw'])):raise ValueError('Invalid SAM seed frame')
  # SAM3 후 겹침 자동 정리(선택, 이 PC 설정): sam3 단계에만 'object'(물체에서 지우기) 또는 'hand'(손에서 지우기)로 옵니다.
  if 'sam_overlap_clean' in req and (req['stage']!='sam3' or req['sam_overlap_clean'] not in OVERLAP_DROP):raise ValueError('Invalid overlap clean option')
  # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
@@ -239,6 +241,7 @@ def run(p):
    if req.get('sam_object_mode')=='point_track':cmd.extend(['--object-mode','point_track','--object-points',json.dumps(req['sam_object_points'])])
    elif req.get('sam_object_mode'):cmd.extend(['--object-mode',req['sam_object_mode'],'--object-bboxes',json.dumps(req['sam_object_bboxes'])])
    if req.get('sam_hand_mode')=='point_track':cmd.extend(['--hand-points',json.dumps(req['sam_hand_points'])])
+   if req.get('sam_seed_raw'):cmd.extend(['--seed-raw',json.dumps(req['sam_seed_raw'])])
    print('WORKER stage='+req['stage']+' episode='+req['episode']+' run='+req['run_id']+' gpu_slot='+('-' if slot is None else str(slot)),flush=True)
    sys.path.insert(0,str(ADAPTER.parent))
    from pipeline_progress import parse

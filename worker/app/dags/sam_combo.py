@@ -66,6 +66,7 @@ def main():
     ap.add_argument('--object-tracker', type=Path, required=True)
     ap.add_argument('--object-jobs', required=True)
     ap.add_argument('--fill', default=None)
+    ap.add_argument('--seed-frame', type=int, default=0, help='기준 프레임(테스트 옵션): k에서 앞뒤로 추적(sam_seed_frame.py)')
     a = ap.parse_args()
     case = a.case.resolve()
     hand_jobs, object_jobs = json.loads(a.hand_jobs), json.loads(a.object_jobs)
@@ -92,8 +93,15 @@ def main():
     p.model.batched_grounding_batch_size = 4
     p.model.postprocess_batch_size = 4
     t = time.monotonic()
+    seed_mod = None
+    if a.seed_frame:
+        import sam_seed_frame as seed_mod
+        print(f'[SAM3 한 번 로드] 기준 프레임 {a.seed_frame}에서 앞뒤로 추적합니다 (테스트 옵션)', flush=True)
     for job in hand.parse_jobs(json.dumps(hand_jobs)):
-        hand.run_job(p, case, job, 0.5)
+        if seed_mod:
+            seed_mod.hand_job(p, case, job, 0.5, a.seed_frame)
+        else:
+            hand.run_job(p, case, job, 0.5)
     print(f'[SAM3 한 번 로드] 손 {len(hand_jobs)}대 완료 ({time.monotonic() - t:.1f}초)', flush=True)
 
     # 물체: sam_object_multi.py와 같이 추적기 main()을 카메라마다 호출
@@ -102,6 +110,9 @@ def main():
     spec.loader.exec_module(tracker)
     t = time.monotonic()
     for job in object_jobs:
+        if seed_mod:
+            seed_mod.object_job(tracker, a.object_tracker, case, job, a.seed_frame)
+            continue
         sys.argv = [str(a.object_tracker), '--case', str(case), '--cam', str(job['cam']), *job['args'], '--out', job['out']]
         tracker.main()
     print(f'[SAM3 한 번 로드] 물체 {len(object_jobs)}대 완료 ({time.monotonic() - t:.1f}초)', flush=True)
