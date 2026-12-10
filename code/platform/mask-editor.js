@@ -12,6 +12,11 @@ const hcEdit={cams:[null,null,null,null],history:[],future:[],stroke:null,tap:nu
  names:{0:null,1:'hand'},wandCam:null,wandLoaded:false,hover:null,warmTimer:0,applyWait:false,
  // 옛 워커(묶음 저장·픽셀 수 조회 없음)에서는 예전 방식으로 동작합니다.
  legacySave:false,legacyAreas:false};
+// 백그라운드 저장 대기열: 프레임을 옮길 때 수정 내용을 떼어 내 순서대로 저장하고, 화면은 바로 다음 프레임으로 갑니다.
+// tail = 마지막 저장이 끝나는 약속(실패해도 reject하지 않음), pending = 'path|frame' → 저장 중인 건수
+const hcSaveQueue={tail:Promise.resolve(),pending:new Map()};
+function hcSaveKey(path,frame){return path+'|'+frame}
+function hcSaveBusy(path,frame){return frame===undefined?hcSaveQueue.pending.size>0:hcSaveQueue.pending.has(hcSaveKey(path,frame))}
 const HC_TAP_DELAY=260;
 // 마법봉 일괄 적용 상태(같은 카메라의 빈 마스크 프레임에 현재 점 프롬프트를 차례로 적용·저장)
 const hcBatch={running:false,stop:false,track:false,leaveOk:false};  // track: 추적 일괄 교체(워커 작업이라 중간에 멈출 수 없음)
@@ -72,7 +77,7 @@ function hcEditControls(){
   tag.textContent=[d?'':none?(e.obj===0?'물체':'손')+' 마스크 없음 · 칠하면 새로 만듦':'',w].filter(Boolean).join(' · ');tag.hidden=!tag.textContent;
   // Enter·Esc·일괄 적용이 동작하는 카메라(마지막으로 누른 카메라)와 분할 중인 카메라를 화면에서 바로 알 수 있게 표시합니다.
   const fig=tag.closest('figure');fig.classList.toggle('hcWandActive',cam===hcEdit.wandCam&&hcWandPending(e));fig.classList.toggle('hcWandBusy',Boolean(e?.ready&&e.wand?.busy))}}
- if(!busy&&!$('hcEditState').classList.contains('error'))hcEditMessage('');  // 수정 중 안내 문구는 띄우지 않습니다(이동·나가기 때 자동 저장)
+ if(!busy&&!$('hcEditState').classList.contains('error'))hcEditMessage(hcSaveBusy()?'이전 프레임 수정 저장 중…':'');  // 수정 중 안내 문구는 띄우지 않습니다(이동·나가기 때 자동 저장)
 }
 
 // ---- 타일 렌더링 ----
@@ -374,39 +379,64 @@ function hcEditPng(e){
  for(let i=0;i<px.data.length;i+=4){const v=px.data[i]>=128?255:0;px.data[i]=px.data[i+1]=px.data[i+2]=v;px.data[i+3]=255}
  ctx.putImageData(px,0,0);return out.toDataURL('image/png').split(',')[1];
 }
+// 저장할 내용을 지금 캔버스에서 떼어 냅니다(이후 화면을 비워도 저장 내용은 그대로).
+function hcEditItems(cams){return cams.map(cam=>{const e=hcEdit.cams[cam];return {cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,png:hcEditPng(e)}})}
+function hcPostTo(path,data){return hcRequest(path+'/edit',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(data)})}
+// items를 저장합니다. 저장된 항목은 done에 넣습니다(옛 워커의 카메라별 저장이 중간에 실패해도 어디까지 저장됐는지 알 수 있게).
+async function hcSaveItems(path,items,done=[]){
+ // 수정한 카메라를 요청 한 번으로 저장합니다. 응답에 새 검수 기준값(basis)·승인 상태가 함께 옵니다.
+ if(!hcEdit.legacySave){
+  let many=null;
+  try{many=await hcPostTo(path,{op:'save_many',masks:items.map(it=>({cam:it.cam,obj:it.obj,frame:it.frame,file_sha256:it.file_sha256,mask_png:it.png}))})}
+  catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacySave=true}  // 옛 워커: 아래 카메라별 저장으로
+  if(many){done.push(...items);if(hcMeta&&hcPath===path){hcMeta.basis=many.basis;hcMeta.approval=many.approval}return}
+ }
+ try{
+  for(const it of items){
+   // 저장할 때마다 검수 기준값(basis)이 바뀌므로 카메라마다 최신 값을 다시 받아 저장합니다.
+   const fresh=await hcRequest(path+'/edit?'+new URLSearchParams({cam:it.cam,obj:it.obj,frame:it.frame}));
+   if(fresh.file_sha256!==it.file_sha256)throw Error('카메라 '+(it.cam+1)+' 마스크가 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.');
+   await hcPostTo(path,{cam:it.cam,obj:it.obj,frame:it.frame,basis:fresh.basis,file_sha256:it.file_sha256,mask_png:it.png});done.push(it);
+  }
+ }finally{try{const meta=await hcRequest(path);if(meta&&hcMeta&&hcPath===path&&meta.episode===hcMeta.episode)hcMeta=meta}catch(_){}}
+}
+// 저장 뒤: 서버 이미지 캐시를 새로 받게 하고, 빈 마스크 목록·작업 현황을 갱신합니다.
+async function hcSaveAfter(path,items){
+ if(hcPath!==path)return;hcImageRev++;
+ for(const it of items)try{hcEmptySaved(it.cam,it.obj,it.frame,await hcPngArea(it.png))}catch(_){}
+ if(typeof loadJobs==='function')loadJobs();
+}
+// 프레임 이동 때: 수정 내용을 떼어 내 대기열에 넣고 바로 돌아옵니다. 저장은 순서대로 뒤에서 진행합니다.
+// 저장 중인 프레임으로 다시 오면 hcShowFrame이 그 저장이 끝난 뒤 이미지를 받습니다. 실패하면 오류를 보여 줍니다.
+function hcSaveInBackground(){
+ const cams=hcEditDirtyCams();if(!cams.length)return;
+ const path=hcPath,frame=hcFrame,items=hcEditItems(cams),key=hcSaveKey(path,frame);
+ hcSaveQueue.pending.set(key,(hcSaveQueue.pending.get(key)||0)+1);
+ hcSaveQueue.tail=hcSaveQueue.tail.then(async()=>{
+  try{await hcSaveItems(path,items);await hcSaveAfter(path,items)}
+  catch(err){if(hcPath===path){const msg='프레임 '+(frame+1)+' 수정 저장 실패: '+err.message+' 그 프레임으로 돌아가 다시 수정해 주세요.';hcEditMessage(msg,true);hcStatus(msg,true)}}
+  finally{const n=(hcSaveQueue.pending.get(key)||1)-1;if(n>0)hcSaveQueue.pending.set(key,n);else hcSaveQueue.pending.delete(key);hcEditControls();hcEnable()}
+ });
+}
+// 지금 화면의 수정을 저장하고 끝날 때까지 기다립니다(Enter·대상 변경·일괄 작업 전 등).
 async function hcSaveEdits(){
  const cams=hcEditDirtyCams();if(!cams.length||hcEdit.saving||hcBusy)return true;
  if(hcApproved()&&!await uiConfirm('수정한 마스크를 저장하면 기존 승인이 해제되고 다시 검수해야 합니다. 저장할까요?'))return false;
  hcStop();hcEdit.saving=true;hcEditControls();hcEditMessage('');  // 자동 저장은 조용히 진행합니다(실패할 때만 오류 표시)
- const frame=hcFrame,path=hcPath,messages=[],sent=[];let ok=true,refresh=true;
+ const frame=hcFrame,path=hcPath,done=[];let ok=true;
  try{
-  // 수정한 카메라를 요청 한 번으로 저장합니다. 응답에 새 검수 기준값(basis)·승인 상태가 함께 옵니다.
-  let many=null;
-  if(!hcEdit.legacySave){
-   const entries=cams.map(cam=>hcEdit.cams[cam]);sent.push(...entries.map(e=>[e.cam,e.obj,e.frame,hcEditPng(e)]));
-   try{many=await hcPost({op:'save_many',masks:entries.map(e=>({cam:e.cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,mask_png:hcEditPng(e)}))})}
-   catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacySave=true;sent.length=0}  // 옛 워커: 아래 카메라별 저장으로
-   if(many){entries.forEach(e=>{e.dirty=false});if(hcMeta&&hcPath===path){hcMeta.basis=many.basis;hcMeta.approval=many.approval}}
-  }
-  if(!many)for(const cam of cams){
-   const e=hcEdit.cams[cam];
-   // 저장할 때마다 검수 기준값(basis)이 바뀌므로 카메라마다 최신 값을 다시 받아 저장합니다.
-   const fresh=await hcRequest(hcPath+'/edit?'+new URLSearchParams({cam,obj:e.obj,frame:e.frame}));
-   if(fresh.file_sha256!==e.data.file_sha256)throw Error('카메라 '+(cam+1)+' 마스크가 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.');
-   const payload={cam,obj:e.obj,frame:e.frame,basis:fresh.basis,file_sha256:e.data.file_sha256,mask_png:hcEditPng(e)};
-   const result=await hcPost(payload);sent.push([cam,e.obj,e.frame,payload.mask_png]);
-   e.dirty=false;messages.push('카메라 '+(cam+1)+': '+result.message);
-  }
-  refresh=!many;
+  await hcSaveQueue.tail;  // 뒤에서 진행 중인 저장이 먼저 끝나야 기준값(basis) 순서가 맞습니다
+  const items=hcEditItems(cams);
+  try{await hcSaveItems(path,items,done)}
+  finally{for(const it of done){const e=hcEdit.cams[it.cam];if(e)e.dirty=false}}
  }catch(err){ok=false;hcEditMessage(err.message,true)}
  finally{hcEdit.saving=false}
- if(refresh)try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===hcMeta.episode)hcMeta=meta}catch(_){}
  // 저장된 마스크로 서버 이미지를 새로 받습니다. 새 이미지가 뜰 때까지는 수정한 화면을 그대로 보여 줘 깜빡임이 없습니다.
- if(ok)for(const [cam,obj,f,png] of sent)try{hcEmptySaved(cam,obj,f,await hcPngArea(png))}catch(_){}
- // 프레임 이동 중(hcFrameAsking) 자동 저장이면 다시 불러오지 않습니다. 이동이 새 이미지를 받고, 여기서 부르면
+ if(done.length)await hcSaveAfter(path,done);
+ // 프레임 이동 중(hcFrameAsking)이면 다시 불러오지 않습니다. 이동이 새 이미지를 받고, 여기서 부르면
  // 이 프레임이 대기 이동(hcFramePending)으로 들어가 가려던 프레임을 덮어써 제자리로 돌아갑니다.
- if(ok){hcImageRev++;if(!hcFrameAsking)await hcShowFrame(frame,true,true);if(typeof loadJobs==='function')loadJobs()}
- else hcEditControls();
+ if(ok&&!hcFrameAsking)await hcShowFrame(frame,true,true);
+ else if(!ok)hcEditControls();
  hcEnable();return ok;
 }
 // 프레임 이동·재생·대상 변경 등을 하기 전에 호출합니다. 수정한 내용이 있으면 묻지 않고 그대로 저장한 뒤 진행합니다.
@@ -425,7 +455,11 @@ function hcEditLeaveOk(retry){
   return false;
  }
  if(hcBatch.running)hcBatch.stop=true;
- if(!hcEditDirty())return true;
+ if(!hcEditDirty()){
+  // 뒤에서 저장 중이면 끝난 뒤 나갑니다(그 전에 나가면 이미지·목록 갱신이 다른 화면에 섞일 수 있음).
+  if(!hcSaveBusy())return true;
+  hcEditMessage('이전 프레임 수정 저장 중… 끝나면 이동합니다.');hcSaveQueue.tail.then(()=>{if(typeof retry==='function')retry()});return false;
+ }
  if(!hcEdit.saving)hcSaveEdits().then(ok=>{if(ok&&typeof retry==='function')retry()});
  return false;
 }
@@ -480,7 +514,7 @@ document.addEventListener('keydown',e=>{
  else if(key==='enter'&&!e.repeat&&hcEditDirty()){e.preventDefault();if(!hcEdit.saving)hcSaveEdits()}
  else if(key==='escape'){if(hcWandClear())e.preventDefault();else if(hcEdit.solo!==null){e.preventDefault();hcToggleSolo(hcEdit.solo)}}
 });
-window.addEventListener('beforeunload',e=>{if(hcEditDirty()||hcBatch.running){e.preventDefault();e.returnValue=''}});
+window.addEventListener('beforeunload',e=>{if(hcEditDirty()||hcSaveBusy()||hcBatch.running){e.preventDefault();e.returnValue=''}});
 
 // ---- 마법봉 일괄 적용 ----
 // 한 프레임에서 점(포함/제외)과 이름으로 결과를 확인한 뒤, 같은 카메라·같은 대상(손/물체)에서 마스크가 비어 있는
@@ -714,7 +748,6 @@ async function hcEmptyFind(){
 async function hcGoEmpty(step){
  if(hcEmptyNav.running||hcBatch.running||!hcMeta||hcStage!=='mask'||hcFrameLoading||!hcEmptyList())return;
  hcStop();
- if(hcEditDirty()&&!await hcEditResolve('이동'))return;
  const list=hcEmptyList(),obj=Number($('hcEditObj').value);if(!list)return;
  hcEmptyNavControls();
  const ahead=list.items.filter(x=>step>0?x.frame>hcFrame:x.frame<hcFrame),item=step>0?ahead[0]:ahead[ahead.length-1];

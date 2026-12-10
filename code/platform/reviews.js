@@ -130,11 +130,15 @@ async function hcShowFrame(value,skipEditCheck=false,keepEditsUntilLoaded=false)
  if(!hcMeta)return;
  if(hcFrameLoading||hcFrameAsking){hcFramePending=Number(value);return}
  if(hcBatch.running){$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;hcStatus('마법봉 일괄 적용 중에는 프레임을 옮길 수 없습니다. 끝나거나 일괄 중지를 누른 뒤 이동하세요.',true);return}
+ // 수정한 내용은 뒤에서 저장하고 바로 이동합니다. 승인된 검수는 승인 해제 확인이 필요해 예전처럼 저장이 끝난 뒤 이동합니다.
+ if(!skipEditCheck&&hcEditDirty()&&!hcApproved()){hcStop();hcSaveInBackground()}
  if(!skipEditCheck&&hcEditDirty()){hcStop();hcFrameAsking=true;let ok;try{ok=await hcEditResolve()}finally{hcFrameAsking=false}
   if(!ok){hcFramePending=null;$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;return}if(!hcMeta||hcFrameLoading)return
   if(hcFramePending!==null){value=hcFramePending;hcFramePending=null}}
  if(!keepEditsUntilLoaded)hcEditReset();hcShownMode=$('hcMaskMode').value;hcFrameLoading=true;hcFrame=Math.max(0,Math.min(hcMeta.frames-1,Number(value)));$('hcSlider').value=hcFrame;$('hcFrameLabel').textContent=(hcFrame+1)+' / '+hcMeta.frames+'프레임';['hcPrevFrame','hcNextFrame','hcFirst','hcMiddle','hcLast','hcMaskMode'].forEach(id=>$(id).disabled=true);
  const epoch=++hcEpoch,frame=hcFrame,mode=$('hcMaskMode').value;
+ // 이 프레임의 수정을 아직 뒤에서 저장 중이면 끝난 뒤 받아야 저장된 마스크가 보입니다.
+ if(hcSaveBusy(hcPath,frame)){await hcSaveQueue.tail;if(epoch!==hcEpoch)return}
  await Promise.all([0,1,2,3].map(cam=>new Promise(resolve=>{
   const img=$('hcImage'+cam),url=hcImageUrl(cam,frame,mode);
   img.onload=()=>{if(img.naturalWidth)img.parentElement.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;if(epoch===hcEpoch&&mode==='overlay'){hcVisited[cam].add(frame);hcEnable()}resolve()};
@@ -170,6 +174,8 @@ async function hcDecide(decision){
  if(!confirmed||generation!==hcLoadGeneration||!hcMeta||hcApproved())return;
  if(decision==='approve'&&$('hcApprove').disabled)return;
  hcStop();hcBusy=true;hcEnable();$('hcSpotNav')?.remove();$('hcResult').textContent='검수 기준과 변경 여부를 확인하고 기록하는 중…';
+ try{await hcSaveQueue.tail}catch(_){}  // 뒤에서 저장 중인 수정이 끝나야 최신 기준값(basis)으로 기록합니다
+ if(generation!==hcLoadGeneration||!hcMeta){hcBusy=false;hcEnable();return}
  const data={decision,basis:hcMeta.basis,note:$('hcNote').value};
  if(hcStage==='mask')data.checked=[0,1,2,3].map(cam=>$('hcCam'+cam).checked);
  else{data.checked_views=Array(8).fill($('hcTrackingReviewed').checked);data.checked=[...document.querySelectorAll('.hcEventCheck')].map(c=>c.checked)}
