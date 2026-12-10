@@ -278,9 +278,10 @@ def _refine_note(ep,data):
   REFINE_PROGRESS.mkdir(exist_ok=True)
   tmp=path.with_name(path.name+'.'+uuid.uuid4().hex[:6]+'.tmp');tmp.write_text(json.dumps({**data,'updated':time.time()},ensure_ascii=False));tmp.replace(path)
  except OSError:pass   # 진행 표시는 부가 기능: 실패해도 작업은 계속
-def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_of):
+def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_of,extra=None):
  """CPU 마스크 다듬기 공통: script(wrist_cut.py/gap_fill.py/shadow_cut.py)를 sam-env python으로 돌려 out/<cam>_<frame>.png를 받고,
- obj 마스크로 저장합니다(edit_history kind). job_of(cam,draft,src)는 카메라별 입력 폴더를 돌려줍니다."""
+ obj 마스크로 저장합니다(edit_history kind). job_of(cam,draft,src)는 카메라별 입력 폴더를 돌려줍니다.
+ extra: 스크립트 요청에 더할 설정(예: 그림자 기준 dark). 수정 이력 edit.json의 params에도 남깁니다."""
  if not str(operator).strip():raise ValueError('검수자 정보가 필요합니다.')
  import re,shutil,subprocess
  with episode_lock(project,ep):
@@ -298,7 +299,7 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
    res={}
    with tempfile.TemporaryFile(mode='w+') as err:
     proc=subprocess.Popen([_sam_python(config),str(ROOT/script)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True)
-    proc.stdin.write(json.dumps({'jobs':jobs,'out':str(out)}));proc.stdin.close()
+    proc.stdin.write(json.dumps({**(extra or {}),'jobs':jobs,'out':str(out)}));proc.stdin.close()
     last=0;fracs=[0.0]*4
     for line in proc.stdout:  # 스크립트가 10프레임마다 {"p":{"cam","frac"}}, 카메라마다 {"job"}, 끝에 {"ok"}를 씁니다
      if time.time()-started>900:proc.kill();raise ValueError(script+' 계산 시간 초과(15분)')
@@ -332,7 +333,7 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
     review.write_mask(project,ep,cam,obj,f,mask);changed.append([cam,f])
    if history is not None:
     d=review.root(project,ep);history=d/'review/edit_history'/event
-    audit={'event':event,'kind':kind,'episode':ep,'object':obj,'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],
+    audit={'event':event,'kind':kind,'episode':ep,'object':obj,'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],'params':extra or {},
            'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
     (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
   finally:
@@ -354,9 +355,18 @@ def gap_fill(review,project,ep,data,operator,config,auto=False):
 # ---- 바닥 그림자 지우기 ----
 # 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크(1)에서 뺍니다(shadow_cut.py).
 # 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
+# 지우는 기준 dark(피부 밝기 대비 %, 30~70, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
+SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,30,70
+def shadow_dark(v):
+ if v is None:return SHADOW_DARK_DEFAULT
+ if isinstance(v,bool) or not isinstance(v,int) or not SHADOW_DARK_MIN<=v<=SHADOW_DARK_MAX:
+  raise ValueError(f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX} 사이 정수(%)여야 합니다.')
+ return v
 def shadow_cut(review,project,ep,data,operator,config,auto=False):
- return _cpu_refine(review,project,ep,data,operator,config,auto,'shadow_cut','shadow_cut.py',1,
-                    lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')})
+ dark=shadow_dark(data.get('dark'))
+ return {**_cpu_refine(review,project,ep,data,operator,config,auto,'shadow_cut','shadow_cut.py',1,
+                    lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')},
+                    extra={'dark':dark}),'dark':dark}
 def _auto_range(review,project,ep):
  # SAM3 직후 자동 정리(전체 프레임). 마스크 검수 대기 상태가 아니면(예: 이미 승인됨) None.
  d=review.root(project,ep)
@@ -369,10 +379,10 @@ def gap_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
  return gap_fill(review,project,ep,rng,'자동(SAM3 후 손가락 사이 빈틈 채우기)',config,auto=True)
-def shadow_auto(review,project,ep,config):
+def shadow_auto(review,project,ep,config,dark=None):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
- return shadow_cut(review,project,ep,rng,'자동(SAM3 후 바닥 그림자 지우기)',config,auto=True)
+ return shadow_cut(review,project,ep,{**rng,'dark':dark},'자동(SAM3 후 바닥 그림자 지우기)',config,auto=True)
 def wrist_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
@@ -435,7 +445,7 @@ def apply_fill(review,project,ep,data):
 
 if __name__=='__main__':
  parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill','wrist_auto','gap_auto','shadow_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
- parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);args=parser.parse_args()
+ parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);parser.add_argument('--dark',type=int);args=parser.parse_args()
  try:
   review,project,ep=context(args.config,args.episode)
   if args.action=='frame':value=frame_data(review,project,ep,args.cam,args.obj,args.frame)
@@ -448,7 +458,7 @@ if __name__=='__main__':
   elif args.action=='apply_fill':value=apply_fill(review,project,ep,json.load(sys.stdin))
   elif args.action=='wrist_auto':value=wrist_auto(review,project,ep,args.config)
   elif args.action=='gap_auto':value=gap_auto(review,project,ep,args.config)
-  elif args.action=='shadow_auto':value=shadow_auto(review,project,ep,args.config)
+  elif args.action=='shadow_auto':value=shadow_auto(review,project,ep,args.config,args.dark)
   else:
    # 저장 요청(POST /edit)의 op로 묶음 저장·픽셀 수 조회를 구분합니다(워커 서비스 경로를 늘리지 않습니다).
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None

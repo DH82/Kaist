@@ -26,12 +26,12 @@ def overlap_auto(req):
   if v.get('skipped'):print('겹침 자동 정리 건너뜀: '+v['skipped'],flush=True)
   else:print(f"겹침 자동 정리 완료: {v['frames']}개 프레임 · 마스크 {v['changed']}장 · {v['removed_px']}px 지움",flush=True)
  except Exception as e:print('겹침 자동 정리 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
-def _cpu_auto(req,action,name,desc):
+def _cpu_auto(req,action,name,desc,args=()):
  """SAM3가 끝난 직후(작업 성공 기록 전) CPU 마스크 다듬기(mask_editor.py <action>)를 돌립니다. 실패해도 SAM3 결과는 그대로 두고 로그만 남깁니다."""
  print(f'SAM3 후 {name}: {desc}',flush=True)
  try:
   cfg=json.loads(CONFIG.read_text())
-  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),action,'--config',str(CONFIG),'--episode',req['episode']],
+  r=subprocess.run([cfg['control_python'],str(ROOT/'mask_editor.py'),action,'--config',str(CONFIG),'--episode',req['episode'],*args],
                    capture_output=True,text=True,timeout=1800)
   if r.returncode:print(f'{name} 실패(SAM3 결과는 그대로, 검수 화면에서 다시 할 수 있습니다): '+r.stderr.strip()[-800:],flush=True);return
   v=json.loads(r.stdout)
@@ -40,7 +40,9 @@ def _cpu_auto(req,action,name,desc):
  except Exception as e:print(f'{name} 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
 def wrist_auto(req):_cpu_auto(req,'wrist_auto','손목 경계 자동 정리','손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.')
 def gap_auto(req):_cpu_auto(req,'gap_auto','손가락 사이 빈틈 자동 채우기','손·물체 사이 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다.')
-def shadow_auto(req):_cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기','손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다.')
+def shadow_auto(req):
+ dark=req.get('sam_shadow_dark',55)
+ _cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기',f'손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다(기준 피부 밝기의 {dark}%).',('--dark',str(dark)))
 FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
 FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
 def sam_env(cfg):
@@ -140,6 +142,8 @@ def folder(req):
  if 'sam_gap_fill' in req and (req['stage']!='sam3' or req['sam_gap_fill'] is not True):raise ValueError('Invalid gap fill option')
  # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_shadow_cut' in req and (req['stage']!='sam3' or req['sam_shadow_cut'] is not True):raise ValueError('Invalid shadow cut option')
+ # 그림자 지우기 기준(이 PC 설정, 피부 밝기 대비 %): 기본값(55)이 아닐 때만 그림자 자동이 켜진 sam3 단계에 옵니다.
+ if 'sam_shadow_dark' in req and (req.get('sam_shadow_cut') is not True or isinstance(req['sam_shadow_dark'],bool) or not isinstance(req['sam_shadow_dark'],int) or not 30<=req['sam_shadow_dark']<=70):raise ValueError('Invalid shadow cut level')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}

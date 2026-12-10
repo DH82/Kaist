@@ -831,10 +831,18 @@ def set_gap_fill_default(data:OverlapCleanDefault,req:Request):
 # ---- SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬) ----
 # 켜 두면 SAM3 직후(빈 마스크 채우기 다음, 손목·빈틈·겹침 정리 전), 손가락 사이로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크에서 뺍니다(shadow_cut.py).
 SHADOW_CUT_MODES={'off':'끔','on':'켬 (기본)'}
+# 지우는 기준 dark(피부 밝기 대비 %, 30~70, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 자동 실행과 검수 화면 '그림자' 버튼에 같이 씁니다.
+SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,30,70
 def shadow_cut_default():
- with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_auto'").fetchone()
+ with settings_db() as c:
+  r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_auto'").fetchone()
+  q=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_dark'").fetchone()
  mode=r['value'] if r and r['value'] in SHADOW_CUT_MODES else 'on'
- return {'mode':mode,'label':SHADOW_CUT_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':SHADOW_CUT_MODES}
+ try:dark=int(q['value']) if q else SHADOW_DARK_DEFAULT
+ except ValueError:dark=SHADOW_DARK_DEFAULT
+ if not SHADOW_DARK_MIN<=dark<=SHADOW_DARK_MAX:dark=SHADOW_DARK_DEFAULT
+ return {'mode':mode,'label':SHADOW_CUT_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':SHADOW_CUT_MODES,
+         'dark':dark,'dark_default':SHADOW_DARK_DEFAULT,'dark_min':SHADOW_DARK_MIN,'dark_max':SHADOW_DARK_MAX,'dark_by':q['by'] if q else None,'dark_at':q['at'] if q else None}
 
 @app.get('/api/shadow-cut-default')
 def get_shadow_cut_default(req:Request):
@@ -847,6 +855,17 @@ def set_shadow_cut_default(data:OverlapCleanDefault,req:Request):
  if data.mode not in SHADOW_CUT_MODES:raise HTTPException(400,'바닥 그림자 자동 지우기 설정을 확인하세요.')
  with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('shadow_cut_auto',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
  access.audit(req,'shadow-cut-default '+data.mode)
+ return shadow_cut_default()
+
+class ShadowCutLevel(BaseModel):
+ dark:int
+
+@app.post('/api/shadow-cut-level')
+def set_shadow_cut_level(data:ShadowCutLevel,req:Request):
+ guard(req);u=access.user(req)
+ if not SHADOW_DARK_MIN<=data.dark<=SHADOW_DARK_MAX:raise HTTPException(400,f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX}% 사이로 입력하세요.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('shadow_cut_dark',?,?,?)",(str(data.dark),u.get('label') or u['name'],time.time()))
+ access.audit(req,f'shadow-cut-level {data.dark}')
  return shadow_cut_default()
 
 # ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
@@ -1043,7 +1062,10 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and gap_fill_default()['mode']=='on':conf['sam_gap_fill']=True
    # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬)
-   if data.mode=='pipeline' and shadow_cut_default()['mode']=='on':conf['sam_shadow_cut']=True
+   if data.mode=='pipeline' and (sc:=shadow_cut_default())['mode']=='on':
+    conf['sam_shadow_cut']=True
+    # 지우는 기준이 기본값(55%)이 아닐 때만 키를 넣습니다(기본이면 실행 conf가 그대로).
+    if sc['dark']!=SHADOW_DARK_DEFAULT:conf['sam_shadow_dark']=sc['dark']
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
   if hand_choice is not None:

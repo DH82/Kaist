@@ -11,8 +11,11 @@
 (12-10 ep_20261209_014640·015606·035116 시험: 카메라 3번 초반·마지막 구간 집중 제거, 손이 조각난 프레임 0.
  가장자리 띠 추가 후 015606·035116 손 마스크 안 아주 어두운(피부 50% 이하) 픽셀 약 70~90% 감소, 분홍 천 장면도 피부 안 깎임)
 
+지우는 기준(dark, 피부 밝기 대비 %, 기본 55): 사용자가 PC 설정·검수 화면에서 바꿉니다. 낮출수록 더 어두운 곳만 지웁니다(덜 지움).
+  덩어리 기준 = dark, 반그림자 넓히기 = dark+10, 가장자리 띠 = dark-5 (기본값 55일 때 55/65/50으로 예전과 같음).
+
 CLI (sam-env 등 cv2·numpy가 있는 python):
-  python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>"}
+  python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>","dark":55}
   out/<cam>_<frame>.png 에 바뀐 손 마스크만 쓰고, 마지막 줄에 요약 JSON을 출력합니다.
 """
 import json
@@ -22,8 +25,9 @@ import sys
 import cv2
 import numpy as np
 
-DARK = 0.55        # 후보: 밝기(L)가 피부의 이 비율 이하
-SOFT = 0.65        # 덩어리 둘레로 넓힐 때의 밝기 비율(반그림자)
+DARK_PCT = 55      # 기본 지우는 기준(피부 밝기 대비 %). 아래 비율은 모두 이 값에서 나옵니다.
+DARK_MIN, DARK_MAX = 30, 70   # 사용자가 고를 수 있는 범위
+SOFT_ADD = 0.10    # 덩어리 둘레로 넓힐 때(반그림자): dark + 0.10
 OPEN = 3           # 열기 크기(px): 이보다 가는 점·선은 버립니다(손가락 사이 틈은 가늘어서 크게 잡지 않음)
 MIN_BLOB = 30      # 이보다 작은 덩어리는 버립니다(px)
 GROW = 3           # 둘레 넓히기 횟수(1회 = 1px)
@@ -32,12 +36,23 @@ RING_OUT, RING_IN = 15, 5   # 책상 그림자 기준을 볼 손 바깥 고리(�
 MIN_BG = 50        # 고리 안 그림자 진 책상이 이보다 적으면 그 프레임은 건드리지 않습니다
 L_WEIGHT = 0.4     # 색 거리에서 밝기(L) 비중
 EDGE = 6           # 가장자리 띠: 손 마스크 바깥에서 이 거리(px) 안
-EDGE_DARK = 0.50   # 가장자리 띠 밝기 기준(더 엄격)
+EDGE_SUB = 0.05    # 가장자리 띠 밝기 기준(더 엄격): dark - 0.05
 MIN_PX = 10        # 프레임에서 이보다 적게 바뀌면 쓰지 않습니다
 
 
-def cut_frame(hand, obj, img):
-    """hand/obj: bool HxW(obj는 None 가능), img: BGR -> 지울 픽셀(bool HxW)"""
+def check_dark(v):
+    """지우는 기준(%)을 확인해 정수로 돌려줍니다(None이면 기본값)."""
+    if v is None:
+        return DARK_PCT
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != int(v) or not DARK_MIN <= v <= DARK_MAX:
+        raise ValueError(f'그림자 지우기 기준은 {DARK_MIN}~{DARK_MAX} 사이 정수(%)여야 합니다: {v!r}')
+    return int(v)
+
+
+def cut_frame(hand, obj, img, dark=DARK_PCT):
+    """hand/obj: bool HxW(obj는 None 가능), img: BGR, dark: 기준(피부 밝기 대비 %) -> 지울 픽셀(bool HxW)"""
+    DARK = dark / 100
+    SOFT, EDGE_DARK = DARK + SOFT_ADD, DARK - EDGE_SUB
     none = np.zeros_like(hand)
     if not hand.any():
         return none
@@ -52,7 +67,7 @@ def cut_frame(hand, obj, img):
            ~(cv2.dilate(hu, np.ones((RING_IN, RING_IN), np.uint8)) > 0)
     if obj is not None:
         ring &= ~obj
-    bg = ring & (L[..., 0] < sl * DARK)
+    bg = ring & (L[..., 0] < sl * DARK_PCT / 100)   # 책상 그림자 색 기준은 기준값과 상관없이 고정(바꾸는 건 지우는 정도만)
     if bg.sum() < MIN_BG:
         return none
     table = np.median(L[bg], axis=0)
@@ -87,6 +102,7 @@ def cut_frame(hand, obj, img):
 def run_job(job, out_dir):
     cam, a, b = int(job['cam']), int(job['from']), int(job['to'])
     hdir, odir, cdir = job['hand_dir'], job['object_dir'], job['color_dir']
+    dark = check_dark(job.get('dark'))
     frames = sorted(int(n[:-4]) for n in os.listdir(hdir) if n.endswith('.png') and n[:-4].isdigit()) \
         if os.path.isdir(hdir) else []
     changed = px_total = 0
@@ -100,13 +116,13 @@ def run_job(job, out_dir):
         img = cv2.imread(os.path.join(cdir, f'{f}.png'), cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(os.path.join(cdir, f'{f}.png'))
-        cut = cut_frame(hand, obj, img)
+        cut = cut_frame(hand, obj, img, dark)
         removed = int(cut.sum())
         if removed >= MIN_PX:
             cv2.imwrite(os.path.join(out_dir, f'{cam}_{f}.png'), (hand & ~cut).astype(np.uint8) * 255)
             changed += 1
             px_total += removed
-    return {'cam': cam, 'changed_frames': changed, 'removed_px': px_total}
+    return {'cam': cam, 'changed_frames': changed, 'removed_px': px_total, 'dark': dark}
 
 
 def _init_worker():
@@ -122,7 +138,8 @@ def main():
     req = json.load(sys.stdin)
     out = req['out']
     os.makedirs(out, exist_ok=False)
-    jobs = req['jobs']
+    dark = check_dark(req.get('dark'))
+    jobs = [{**job, 'dark': dark} for job in req['jobs']]
     res = []
     if jobs:
         import multiprocessing as mp

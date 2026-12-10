@@ -55,7 +55,7 @@ function hcEditControls(){
  $('hcWandUndo').disabled=busy||!we?.wand.points.length;
  hcEmptyNavControls();
  $('hcBatchApply').textContent='빈 '+($('hcEditObj').value==='0'?'물체':'손')+' 마스크 프레임만 채우기';
- $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=$('hcShadowRun').disabled=$('hcShadowFrame').disabled=busy||hcBatch.running;
+ $('hcShadowDark').disabled=$('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=$('hcShadowRun').disabled=$('hcShadowFrame').disabled=busy||hcBatch.running;
  $('hcBatchApply').disabled=busy||hcBatch.running;  // 조건이 안 맞으면 누를 때 이유를 보여 줍니다(꺼 두면 '반응 없음'처럼 보임)
  $('hcBatchStop').hidden=!hcBatch.running||hcBatch.track;
  // 추적 일괄 교체는 '마스크 수정 → 대상'에서 고른 마스크(손 / 물체)에만 진행합니다.
@@ -869,8 +869,11 @@ async function hcRefineRun(kind,single=false){
  const blocked=hcEditBlocked();if(blocked){hcStatus(blocked,true);return}
  if(!await hcEditResolve(k.title))return;
  const episode=hcMeta.episode;
+ // 그림자: 칸의 기준값(%)을 먼저 PC 설정에 저장한 뒤 그 값으로 지웁니다.
+ let extra={},note='';
+ if(kind==='shadow'){const sv=await shadowDarkSave($('hcShadowDark'));if(!sv)return;extra={dark:sv.dark};note=' · 기준 피부 밝기의 '+sv.dark+'%'}
  const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
- const span=single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)');
+ const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note;
  if(single?hcApproved()&&!await hcAsk(k.title+' · 현재 프레임',span+'에 '+k.title+'를 적용합니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.',k.title):!await hcAsk(k.title,span+' · 카메라 4대\n\n'+k.what+'\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),k.title))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
@@ -888,7 +891,7 @@ async function hcRefineRun(kind,single=false){
    }
   })();
   let r;
-  try{r=await hcPost({op:k.op,from,to})}finally{polling=false;await poll}
+  try{r=await hcPost({op:k.op,from,to,...extra})}finally{polling=false;await poll}
   summary=r.changed?k.title+' 완료 · '+span+' · '+k.target+' '+r.changed+'장('+r.frames+'개 프레임) · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+' · 결과를 넘겨 보며 확인하세요.':span+': '+k.none;
  }catch(err){summary=k.title+' 실패: '+err.message;error=true}
  finally{delete hcEmptyNav.lists[k.obj];hcBatch.running=false;hcEdit.saving=false}

@@ -262,9 +262,10 @@ function autoFixView(){
   const v=autoFix[f.key];
   if(!v){$(f.sel+'Note').textContent='';continue}
   $(f.sel).value=v.mode;
-  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손':'손 위의 물체')+')':''));
+  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손':'손 위의 물체')+')':f.key==='shadowCut'&&v.dark!==v.dark_default?'(기준 '+v.dark+'%)':''));
   $(f.sel+'Note').textContent=v.by?v.by+' 변경':'';
  }
+ shadowDarkView();
  const loaded=AUTO_FIX.some(f=>autoFix[f.key]);
  $('autoFixSummary').textContent=!loaded?'설정을 불러오지 못했습니다':on.length?'켜짐: '+on.join(' · '):'모두 끔';
 }
@@ -277,6 +278,22 @@ for(const f of AUTO_FIX)$(f.sel).onchange=async()=>{
  catch(e){notice(e.message,true)}
  autoFixView();
 };
+// 바닥 그림자 지우는 기준(피부 밝기 대비 %, 30~70, 기본 55; 낮을수록 덜 지움): 실행 설정과 검수 화면 '② 그림자' 칸이 같은 PC 설정을 씁니다.
+// 어느 쪽에서 바꿔도 바로 저장되고, 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.
+function shadowDarkView(){
+ const v=autoFix.shadowCut;if(!v||v.dark==null)return;
+ for(const id of ['shadowCutDark','hcShadowDark'])if($(id)&&document.activeElement!==$(id))$(id).value=v.dark;
+ if($('shadowCutDarkNote'))$('shadowCutDarkNote').textContent=v.dark===v.dark_default?'기본값':(v.dark_by?v.dark_by+' 변경':'')+' (기본 '+v.dark_default+')';
+}
+async function shadowDarkSave(input){
+ const v=autoFix.shadowCut,n=Number(input.value);
+ if(!Number.isInteger(n)||n<30||n>70){notice('그림자 지우는 기준은 30~70 사이 정수(%)로 입력하세요.',true);shadowDarkView();return null}
+ if(v&&v.dark===n)return v;
+ try{autoFix.shadowCut=await api('/api/shadow-cut-level',{method:'POST',body:JSON.stringify({dark:n})});notice('바닥 그림자 지우는 기준을 피부 밝기의 '+n+'%로 저장했습니다. 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.')}
+ catch(e){notice(e.message,true);autoFixView();return null}
+ autoFixView();return autoFix.shadowCut;
+}
+for(const id of ['shadowCutDark','hcShadowDark'])$(id).onchange=()=>shadowDarkSave($(id));
 $('samDefaultSave').onclick=async()=>{
  try{samDefault=await api('/api/sam-default',{method:'POST',body:JSON.stringify({mode:samMode()})});notice('이 PC의 기본 분할 방식을 "'+samDefault.label+'"(으)로 저장했습니다.');samDefaultView();if(typeof contHandView==='function')contHandView()}
  catch(e){notice(e.message,true)}

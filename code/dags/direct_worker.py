@@ -73,7 +73,10 @@ def request_for(stage,run_id,params):
  # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬)
  if stage=='sam3' and params.get('sam_gap_fill') is True:req['sam_gap_fill']=True
  # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬)
- if stage=='sam3' and params.get('sam_shadow_cut') is True:req['sam_shadow_cut']=True
+ if stage=='sam3' and params.get('sam_shadow_cut') is True:
+  req['sam_shadow_cut']=True
+  # 그림자 지우기 기준(이 PC 설정, %): 기본값이 아닐 때만 실행 conf에 있습니다.
+  if isinstance(params.get('sam_shadow_dark'),int) and not isinstance(params['sam_shadow_dark'],bool):req['sam_shadow_dark']=params['sam_shadow_dark']
  return req
 
 POKE_WAIT_SECONDS=8  # 한 번 확인할 때 짧은 작업의 완료를 기다리는 최대 시간
