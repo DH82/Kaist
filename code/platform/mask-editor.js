@@ -422,26 +422,36 @@ function hcSaveInBackground(){
  });
 }
 // 지금 화면의 수정을 저장하고 끝날 때까지 기다립니다(Enter·대상 변경·일괄 작업 전 등).
+// 저장은 백그라운드 저장 대기열(hcSaveQueue)에 넣어 순서를 지킵니다. 저장하는 동안 다른 프레임으로 옮기면(hcShowFrame)
+// 화면은 바로 이동하고, 이 저장은 뒤에서 끝까지 진행합니다(그 뒤에는 이 프레임 화면을 건드리지 않고 실패만 알립니다).
 async function hcSaveEdits(){
  const cams=hcEditDirtyCams();if(!cams.length||hcEdit.saving||hcBusy)return true;
  if(hcApproved()&&!await uiConfirm('수정한 마스크를 저장하면 기존 승인이 해제되고 다시 검수해야 합니다. 저장할까요?'))return false;
- hcStop();hcEdit.saving=true;hcEditControls();hcEditMessage('');  // 자동 저장은 조용히 진행합니다(실패할 때만 오류 표시)
- const frame=hcFrame,path=hcPath,done=[];let ok=true;
- try{
-  await hcSaveQueue.tail;  // 뒤에서 진행 중인 저장이 먼저 끝나야 기준값(basis) 순서가 맞습니다
-  const items=hcEditItems(cams);
-  try{await hcSaveItems(path,items,done)}
-  finally{for(const it of done){const e=hcEdit.cams[it.cam];if(e)e.dirty=false}}
- }catch(err){ok=false;hcEditMessage(err.message,true)}
- finally{hcEdit.saving=false}
+ if(hcEdit.saving||hcBusy||!hcEditDirtyCams().length)return true;
+ const token={};hcStop();hcEdit.saving=token;hcEditControls();hcEditMessage('');  // 자동 저장은 조용히 진행합니다(실패할 때만 오류 표시)
+ const frame=hcFrame,path=hcPath,epoch=hcEpoch,items=hcEditItems(hcEditDirtyCams()),key=hcSaveKey(path,frame),done=[];let error=null;
+ hcSaveQueue.pending.set(key,(hcSaveQueue.pending.get(key)||0)+1);
+ const job=hcSaveQueue.tail.then(async()=>{  // 뒤에서 진행 중인 저장이 먼저 끝나야 기준값(basis) 순서가 맞습니다
+  try{await hcSaveItems(path,items,done)}catch(err){error=err}
+  try{if(done.length)await hcSaveAfter(path,done)}catch(_){}
+  finally{const n=(hcSaveQueue.pending.get(key)||1)-1;if(n>0)hcSaveQueue.pending.set(key,n);else hcSaveQueue.pending.delete(key)}
+ });
+ hcSaveQueue.tail=job;
+ await job;
+ const stayed=hcPath===path&&hcEpoch===epoch&&hcEdit.saving===token;  // 저장하는 동안 이 프레임에 머물렀는지
+ if(hcEdit.saving===token)hcEdit.saving=false;
+ if(!stayed){
+  if(error&&hcPath===path){const msg='프레임 '+(frame+1)+' 수정 저장 실패: '+error.message+' 그 프레임으로 돌아가 다시 수정해 주세요.';hcEditMessage(msg,true);hcStatus(msg,true)}
+  hcEditControls();hcEnable();return !error;
+ }
+ for(const it of done){const e=hcEdit.cams[it.cam];if(e)e.dirty=false}
+ if(error)hcEditMessage(error.message,true);
  // 저장된 마스크로 서버 이미지를 새로 받습니다. 새 이미지가 뜰 때까지는 수정한 화면을 그대로 보여 줘 깜빡임이 없습니다.
- if(done.length)await hcSaveAfter(path,done);
  // 프레임 이동 중(hcFrameAsking)이면 다시 불러오지 않습니다. 이동이 새 이미지를 받고, 여기서 부르면
  // 이 프레임이 대기 이동(hcFramePending)으로 들어가 가려던 프레임을 덮어써 제자리로 돌아갑니다.
- // 저장하는 동안 다른 프레임으로 가려 했으면(hcFramePending) 그리로 가고, 아니면 저장된 이 프레임을 새로 받습니다.
- if(ok&&!hcFrameAsking){const next=hcFramePending;hcFramePending=null;if(next!==null&&next!==frame)await hcShowFrame(next,true);else await hcShowFrame(frame,true,true)}
- else if(!ok){if(!hcFrameAsking)hcFramePending=null;hcEditControls()}
- hcEnable();return ok;
+ if(!error&&!hcFrameAsking){const next=hcFramePending;hcFramePending=null;if(next!==null&&next!==frame)await hcShowFrame(next,true);else await hcShowFrame(frame,true,true)}
+ else if(error){if(!hcFrameAsking)hcFramePending=null;hcEditControls()}
+ hcEnable();return !error;
 }
 // 프레임 이동·재생·대상 변경 등을 하기 전에 호출합니다. 수정한 내용이 있으면 묻지 않고 그대로 저장한 뒤 진행합니다.
 // 저장에 실패하면(원본 변경 등) 오류를 보여 주고 머무릅니다(false). action은 예전 호출과의 호환용입니다.

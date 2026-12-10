@@ -128,10 +128,12 @@ async function openReview(episode,stage='mask'){
 let hcFramePending=null,hcFrameAsking=false;
 async function hcShowFrame(value,skipEditCheck=false,keepEditsUntilLoaded=false){
  if(!hcMeta)return;
- // Enter 등으로 저장하는 중(hcEdit.saving)이면 그 저장이 지금 수정을 맡고 있으므로, 이동할 곳만 기억했다가 저장이 끝나면 갑니다
- // (여기서 백그라운드 저장을 또 시작하면 같은 수정을 두 번 저장해 두 번째가 '다른 곳에서 변경됨'으로 실패합니다).
- if(hcFrameLoading||hcFrameAsking||hcEdit.saving){hcFramePending=Number(value);return}
+ if(hcFrameLoading||hcFrameAsking){hcFramePending=Number(value);return}
  if(hcBatch.running){$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;hcStatus('마법봉 일괄 적용 중에는 프레임을 옮길 수 없습니다. 끝나거나 일괄 중지를 누른 뒤 이동하세요.',true);return}
+ // Enter·마법봉 저장(hcSaveEdits)이 진행 중이면 그 저장이 지금 수정을 맡고 있으므로 기다리지 않고 바로 이동합니다.
+ // 저장 중에는 편집이 막혀 있어 수정한 카메라 = 저장 중인 내용입니다. dirty를 지워야 아래에서 같은 수정을 또 저장하지 않습니다
+ // (두 번 저장하면 두 번째가 '다른 곳에서 변경됨'으로 실패). 저장은 뒤에서 끝나고, 이 프레임으로 돌아오면 끝난 뒤 이미지를 받습니다.
+ if(hcEdit.saving){for(const cam of hcEditDirtyCams())hcEdit.cams[cam].dirty=false;hcEdit.saving=false}
  // 수정한 내용은 뒤에서 저장하고 바로 이동합니다. 승인된 검수는 승인 해제 확인이 필요해 예전처럼 저장이 끝난 뒤 이동합니다.
  if(!skipEditCheck&&hcEditDirty()&&!hcApproved()){hcStop();hcSaveInBackground()}
  if(!skipEditCheck&&hcEditDirty()){hcStop();hcFrameAsking=true;let ok;try{ok=await hcEditResolve()}finally{hcFrameAsking=false}
