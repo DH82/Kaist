@@ -438,8 +438,9 @@ async function hcSaveEdits(){
  if(done.length)await hcSaveAfter(path,done);
  // 프레임 이동 중(hcFrameAsking)이면 다시 불러오지 않습니다. 이동이 새 이미지를 받고, 여기서 부르면
  // 이 프레임이 대기 이동(hcFramePending)으로 들어가 가려던 프레임을 덮어써 제자리로 돌아갑니다.
- if(ok&&!hcFrameAsking)await hcShowFrame(frame,true,true);
- else if(!ok)hcEditControls();
+ // 저장하는 동안 다른 프레임으로 가려 했으면(hcFramePending) 그리로 가고, 아니면 저장된 이 프레임을 새로 받습니다.
+ if(ok&&!hcFrameAsking){const next=hcFramePending;hcFramePending=null;if(next!==null&&next!==frame)await hcShowFrame(next,true);else await hcShowFrame(frame,true,true)}
+ else if(!ok){if(!hcFrameAsking)hcFramePending=null;hcEditControls()}
  hcEnable();return ok;
 }
 // 프레임 이동·재생·대상 변경 등을 하기 전에 호출합니다. 수정한 내용이 있으면 묻지 않고 그대로 저장한 뒤 진행합니다.
