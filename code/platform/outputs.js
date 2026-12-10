@@ -91,10 +91,15 @@ $('confirmed').onchange=updateLaunch;$('prompt').oninput=updateLaunch;
 // 서버에는 그 프레임의 카메라별 RAW 번호 4개(sam_seed_raw)를 보내고, Worker가 SAM3 때 전처리 결과에서 같은 프레임을 찾습니다.
 const seedFrameCache={};
 function seedFramesFor(episode,fps){const key=episode+'|'+fps;if(!seedFrameCache[key])seedFrameCache[key]=api(outputUrl('seed-frames',{episode,fps})).catch(e=>{delete seedFrameCache[key];throw e});return seedFrameCache[key]}
+// 켜기/끄기와 고른 프레임 위치(전체 길이 대비 비율)는 브라우저에 저장해, 새로고침·다음 RAW·연속 모드에서도 이어서 씁니다(실행 설정과 연속 모드가 같은 값을 씀).
+const SEED_PREF_KEY='kaistSeedFrame';
+function seedPrefGet(){try{const v=JSON.parse(localStorage.getItem(SEED_PREF_KEY)||'{}');return {on:!!v.on,ratio:typeof v.ratio==='number'&&v.ratio>=0&&v.ratio<=1?v.ratio:0.5}}catch(e){return {on:false,ratio:0.5}}}
+function seedPrefSet(patch){try{localStorage.setItem(SEED_PREF_KEY,JSON.stringify(Object.assign(seedPrefGet(),patch)))}catch(e){}}
 function makeSeedPicker(box,reload){
- const st={on:false,episode:'',fps:0,frames:null,k:0,gen:0};
+ const st={on:seedPrefGet().on,episode:'',fps:0,frames:null,k:0,gen:0};
  box.innerHTML='<label class="check seedOn"><input type="checkbox"> 중간 프레임을 기준으로 포인트 찍기 <small>(테스트 · 그 프레임에서 앞뒤로 추적)</small></label><div class="seedCtl" hidden><input type="range" min="0" step="1" value="0" aria-label="기준 프레임"> <span class="seedLabel"></span></div><p class="help seedNote"></p>';
  const chk=box.querySelector('input[type=checkbox]'),ctl=box.querySelector('.seedCtl'),range=box.querySelector('input[type=range]'),label=box.querySelector('.seedLabel'),note=box.querySelector('.seedNote');
+ chk.checked=st.on;
  const text=()=>{label.textContent=st.frames?'프레임 '+(st.k+1)+' / '+st.frames.length+' · '+(st.k/st.fps).toFixed(1)+'초':''};
  async function load(episode,fps){
   st.episode=episode;st.fps=fps;st.frames=null;const gen=++st.gen;ctl.hidden=!st.on;note.textContent='';
@@ -102,16 +107,16 @@ function makeSeedPicker(box,reload){
   note.textContent='카메라 4대 동기화 프레임을 계산하는 중…';
   try{
    const d=await seedFramesFor(episode,fps);if(gen!==st.gen)return;
-   st.frames=d.frames;st.k=Math.floor((d.frames.length-1)/2);range.max=d.frames.length-1;range.value=st.k;text();
-   note.textContent='물체·손이 잘 보이는 프레임을 고르세요. 프레임을 바꾸면 찍은 포인트가 지워집니다.';
+   st.frames=d.frames;st.k=Math.min(d.frames.length-1,Math.max(0,Math.round(seedPrefGet().ratio*(d.frames.length-1))));range.max=d.frames.length-1;range.value=st.k;text();
+   note.textContent='물체·손이 잘 보이는 프레임을 고르세요. 프레임을 바꾸면 찍은 포인트가 지워집니다. 고른 위치(비율)는 다음 RAW에도 그대로 씁니다.';
   }catch(e){if(gen!==st.gen)return;st.on=false;chk.checked=false;ctl.hidden=true;note.textContent='기준 프레임을 계산하지 못해 첫 프레임 기준으로 돌아갑니다: '+e.message}
  }
- chk.onchange=async()=>{st.on=chk.checked;await load(st.episode,st.fps);reload()};
+ chk.onchange=async()=>{st.on=chk.checked;seedPrefSet({on:st.on});await load(st.episode,st.fps);reload()};
  range.oninput=()=>{st.k=+range.value;text()};
- range.onchange=()=>{st.k=+range.value;text();reload()};
+ range.onchange=()=>{st.k=+range.value;text();if(st.frames&&st.frames.length>1)seedPrefSet({ratio:st.k/(st.frames.length-1)});reload()};
  return {st,
   // 에피소드·fps가 바뀌었을 때만 프레임 목록을 다시 받습니다(같으면 지금 고른 프레임 유지).
-  set(episode,fps){return episode===st.episode&&fps===st.fps?Promise.resolve():load(episode,fps)},
+  set(episode,fps){if(episode===st.episode&&fps===st.fps)return Promise.resolve();st.on=chk.checked=seedPrefGet().on;return load(episode,fps)},
   url(episode,cam){return st.on&&st.frames?outputUrl('preview',{episode,cam,raw_idx:st.frames[st.k][cam-1]}):outputUrl('preview',{episode,cam,position:0})},
   payload(){return st.on&&st.frames?st.frames[st.k].slice():null},
   word(){return st.on&&st.frames?'기준 프레임 '+(st.k+1):'첫 프레임'}};

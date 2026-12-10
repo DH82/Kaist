@@ -59,7 +59,7 @@ function contHandProfileView(force=false){
  $('contHandNote').textContent=sel.value!==sug.id?'이 RAW에만 적용':sug.why==='rule'?'자동 규칙':sug.why==='assigned'?'지정된 값':'이 PC 기본값';
 }
 $('contHandProfile').onchange=()=>contHandProfileView();
-// 기준 프레임(테스트 옵션, outputs.js makeSeedPicker): 켜 두면 RAW마다 가운데 프레임에서 시작합니다. 프레임을 바꾸면 사진·포인트만 다시 불러옵니다.
+// 기준 프레임(테스트 옵션, outputs.js makeSeedPicker): 켜기/끄기와 마지막으로 고른 위치(비율)는 브라우저에 저장되어 RAW마다 이어서 씁니다. 프레임을 바꾸면 사진·포인트만 다시 불러옵니다.
 const contSeed=makeSeedPicker($('contSeedBox'),()=>{if(contEp)contShow(contEp,true)});
 async function contShow(ep,onlyImages=false){
  contEp=ep||'';contPoints={};contHand={};contHistory=[];contLoaded=new Set();const gen=++contGen;contSetTarget('object');
