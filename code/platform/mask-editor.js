@@ -152,6 +152,7 @@ function hcEditReset(){
 // 재생 중이거나 프레임을 빠르게 넘기는 동안에는 불러오지 않습니다.
 function hcEditWarm(){
  hcEmptyNavControls();
+ if(hcShadowPv.open)hcShadowPvLoad();  // 그림자 미리보기가 열려 있으면 새 프레임으로 다시 계산
  clearTimeout(hcEdit.warmTimer);
  hcEdit.warmTimer=setTimeout(()=>{if(hcEdit.hover!==null&&!hcTimer&&!hcBatch.running&&!hcEditBlocked())hcEditLoad(hcEdit.hover)},150);
 }
@@ -901,6 +902,75 @@ async function hcRefineRun(kind,single=false){
  }
  hcEditControls();hcStatus(summary,error);
 }
+// ---- 그림자 기준 미리보기 ----
+// '② 그림자' 숫자 칸을 누르면 도구 줄 아래에 슬라이더 줄이 열리고, 지금 프레임의 카메라 4대에 '이 기준이면 지워질 곳'을 하늘색으로 겹쳐 보여 줍니다.
+// 워커가 프레임마다 '픽셀이 처음 지워지는 기준(%)' 지도를 한 번 계산해 보내면(shadow_cut.py 미리보기), 슬라이더를 끄는 동안은 서버 없이 다시 칠하기만 합니다.
+// 저장된 손 마스크 기준이며 마스크는 바뀌지 않습니다. 슬라이더를 놓으면 그 값이 이 PC 기준으로 저장됩니다(숫자 칸·실행 설정과 같은 값).
+const hcShadowPv={open:false,key:null,maps:[null,null,null,null],seq:0,raf:0};
+function hcShadowPvPanel(){
+ let p=$('hcShadowPanel');if(p)return p;
+ p=document.createElement('div');p.id='hcShadowPanel';p.className='hcShadowPanel';p.hidden=true;
+ p.innerHTML='<b>② 그림자 지우는 기준</b><span class="hcSpvScale">덜 지움</span><input type="range" id="hcShadowRange" min="30" max="70" step="1" aria-label="그림자 지우는 기준(%)"><span class="hcSpvScale">더 지움</span>'+
+  '<strong id="hcShadowRangeVal"></strong><span class="hcSpvLegend"><i></i>지워질 곳</span><span id="hcShadowPvInfo" class="hcSpvInfo" aria-live="polite"></span>'+
+  '<button class="smallbtn" id="hcShadowPvApply" title="지금 기준으로 이 프레임 4개 카메라의 손 마스크에서 그림자를 뺍니다.">이 프레임에 적용</button><button class="smallbtn" id="hcShadowPvClose" title="미리보기 닫기 (Esc)">닫기</button>';
+ document.querySelector('.hcFixRow').after(p);
+ $('hcShadowRange').oninput=()=>{$('hcShadowDark').value=$('hcShadowRange').value;hcShadowPvSchedule()};
+ $('hcShadowRange').onchange=()=>shadowDarkSave($('hcShadowRange'),true);
+ $('hcShadowPvApply').onclick=()=>hcRefineRun('shadow',true);
+ $('hcShadowPvClose').onclick=hcShadowPvClose;
+ return p;
+}
+function hcShadowPvCanvas(cam){
+ let c=$('hcShadowPv'+cam);if(c)return c;
+ const img=$('hcImage'+cam);if(!img)return null;
+ c=document.createElement('canvas');c.id='hcShadowPv'+cam;c.className='hcShadowPvCanvas';img.parentElement.appendChild(c);return c;
+}
+function hcShadowPvOpen(){
+ if(!hcMeta||hcStage!=='mask')return;
+ const p=hcShadowPvPanel(),v=Number($('hcShadowDark').value)||55;
+ $('hcShadowRange').value=Math.max(30,Math.min(70,v));p.hidden=false;hcShadowPv.open=true;hcShadowPv.key=null;hcShadowPvLoad();
+}
+function hcShadowPvClose(){
+ hcShadowPv.open=false;hcShadowPv.key=null;hcShadowPv.seq++;hcShadowPv.maps=[null,null,null,null];
+ if($('hcShadowPanel'))$('hcShadowPanel').hidden=true;
+ for(let cam=0;cam<4;cam++){const c=$('hcShadowPv'+cam);if(c)c.remove()}
+}
+async function hcShadowPvLoad(){
+ if(!hcShadowPv.open||!hcMeta)return;
+ const key=hcPath+'|'+hcFrame+'|'+hcImageRev;if(key===hcShadowPv.key)return;
+ hcShadowPv.key=key;const seq=++hcShadowPv.seq,frame=hcFrame;
+ hcShadowPv.maps=[null,null,null,null];hcShadowPvRender();
+ $('hcShadowPvInfo').textContent='프레임 '+(frame+1)+' 계산 중…';
+ try{
+  const r=await hcPost({op:'shadow_preview',frame});
+  const maps=await Promise.all(r.maps.map(async m=>{
+   const im=await hcEditImage('data:image/png;base64,'+m.png);
+   const c=document.createElement('canvas');c.width=m.width;c.height=m.height;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0);
+   const px=ctx.getImageData(0,0,m.width,m.height).data,lv=new Uint8Array(m.width*m.height);
+   for(let i=0;i<lv.length;i++)lv[i]=px[i*4];
+   return {cam:m.cam,width:m.width,height:m.height,lv};
+  }));
+  if(seq!==hcShadowPv.seq)return;
+  for(const m of maps)hcShadowPv.maps[m.cam]=m;hcShadowPvRender();
+ }catch(err){if(seq===hcShadowPv.seq){hcShadowPv.key=null;$('hcShadowPvInfo').textContent='미리보기 실패: '+err.message}}
+}
+function hcShadowPvSchedule(){if(!hcShadowPv.raf)hcShadowPv.raf=requestAnimationFrame(()=>{hcShadowPv.raf=0;hcShadowPvRender()})}
+function hcShadowPvRender(){
+ if(!hcShadowPv.open)return;
+ const v=Number($('hcShadowRange').value),counts=[];$('hcShadowRangeVal').textContent=v+'%';
+ for(let cam=0;cam<4;cam++){
+  const m=hcShadowPv.maps[cam],c=hcShadowPvCanvas(cam);if(!c)continue;
+  if(!m){c.getContext('2d').clearRect(0,0,c.width,c.height);continue}
+  if(c.width!==m.width||c.height!==m.height){c.width=m.width;c.height=m.height}
+  const ctx=c.getContext('2d'),img=ctx.createImageData(m.width,m.height),d=img.data,lv=m.lv;let n=0;
+  for(let i=0;i<lv.length;i++){const l=lv[i];if(l&&l<=v){const j=i*4;d[j]=0;d[j+1]=229;d[j+2]=255;d[j+3]=235;n++}}
+  ctx.putImageData(img,0,0);counts.push((cam+1)+'번 '+n.toLocaleString());
+ }
+ if(hcShadowPv.maps.some(Boolean))$('hcShadowPvInfo').textContent='프레임 '+(hcFrame+1)+' · 지워질 픽셀: '+counts.join(' · ');
+}
+$('hcShadowDark').onfocus=$('hcShadowDark').onclick=()=>{if(!hcShadowPv.open)hcShadowPvOpen()};
+$('hcShadowDark').addEventListener('input',()=>{if(hcShadowPv.open){const n=Number($('hcShadowDark').value);if(n>=30&&n<=70){$('hcShadowRange').value=n;hcShadowPvSchedule()}}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&hcShadowPv.open&&!document.querySelector('dialog[open]')){e.preventDefault();e.stopImmediatePropagation();hcShadowPvClose()}},true);
 // ---- 추적 일괄 교체 ----
 // 마지막으로 클릭한 카메라의 마법봉 결과(노란 영역)를 시드로, SAM3 트래커가 클릭한 프레임에서 앞뒤로 따라갑니다.
 // 일괄 프레임 구간(비우면 전체)의 이 카메라 손/물체 마스크를 기존 마스크가 있어도 모두 새 결과로 교체합니다

@@ -379,6 +379,20 @@ def gap_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
  return gap_fill(review,project,ep,rng,'자동(SAM3 후 손가락 사이 빈틈 채우기)',config,auto=True)
+def shadow_preview(review,project,ep,data,config):
+ """검수 화면 그림자 기준 슬라이더 미리보기(저장 안 함): 이 프레임의 카메라 4대에 대해 '픽셀이 처음 지워지는 기준(%)' 지도를 돌려줍니다.
+ 저장된 손 마스크 기준입니다(화면에서 고치고 아직 저장하지 않은 내용은 반영되지 않음)."""
+ import subprocess
+ frame=data.get('frame')
+ if type(frame) is not int:raise ValueError('Invalid mask coordinates')
+ with episode_lock(project,ep):
+  d,draft,_,meta=target(review,project,ep,0,1,frame)
+  src=review.source(d)
+  items=[{'cam':cam,'hand':str(draft/f'mask/{cam}/1/{frame}.png'),'object':str(draft/f'mask/{cam}/0/{frame}.png'),'color':str(src/f'color/{cam}/{frame}.png')} for cam in range(4)]
+ r=subprocess.run([_sam_python(config),str(ROOT/'shadow_cut.py')],input=json.dumps({'preview':items}),capture_output=True,text=True,timeout=120)
+ if r.returncode:raise ValueError('그림자 미리보기 계산 실패: '+r.stderr.strip()[-600:])
+ v=json.loads(r.stdout.strip().splitlines()[-1])
+ return {'frame':frame,'maps':v['maps'],'min':v['min'],'max':v['max']}
 def shadow_auto(review,project,ep,config,dark=None):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
@@ -469,6 +483,7 @@ if __name__=='__main__':
    elif op=='wrist_clean':value=wrist_clean(review,project,ep,payload,payload.get('operator',''),args.config)
    elif op=='gap_fill':value=gap_fill(review,project,ep,payload,payload.get('operator',''),args.config)
    elif op=='shadow_cut':value=shadow_cut(review,project,ep,payload,payload.get('operator',''),args.config)
+   elif op=='shadow_preview':value=shadow_preview(review,project,ep,payload,args.config)
    else:value=save_frame(review,project,ep,payload,payload.get('operator',''))
   print(json.dumps(value,ensure_ascii=False))
  except Exception as e:print(str(e),file=sys.stderr);sys.exit(1)

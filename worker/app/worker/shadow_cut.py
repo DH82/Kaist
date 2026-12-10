@@ -17,7 +17,13 @@
 CLI (sam-env 등 cv2·numpy가 있는 python):
   python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>","dark":55}
   out/<cam>_<frame>.png 에 바뀐 손 마스크만 쓰고, 마지막 줄에 요약 JSON을 출력합니다.
+
+미리보기(검수 화면에서 기준 슬라이더를 끌며 지워질 곳 보기, 저장하지 않음):
+  python shadow_cut.py < {"preview":[{"cam":0,"hand":"<손 마스크 png>","object":"<물체 png 또는 없음>","color":"<원본 png>"}]}
+  카메라마다 '픽셀이 처음 지워지는 기준(%)' 지도(8비트 PNG, 0 = 70%까지 안 지워짐)를 base64로 출력합니다.
+  화면은 지도 값이 1~슬라이더 값인 픽셀을 칠하면 됩니다(기준을 올리면 지우는 곳이 늘어나기만 하므로).
 """
+import base64
 import json
 import os
 import sys
@@ -99,6 +105,45 @@ def cut_frame(hand, obj, img, dark=DARK_PCT):
     return grow | edge
 
 
+def level_map(hand, obj, img):
+    """기준 DARK_MIN~DARK_MAX(%)마다 cut_frame을 돌려, 픽셀마다 처음 지워지는 기준값을 담은 uint8 지도(0 = 안 지워짐).
+    손 둘레만 잘라 계산합니다(가장 큰 이웃 연산인 바깥 고리 15px보다 넉넉히 둘러 잘라 결과는 전체 이미지 계산과 같음)."""
+    out = np.zeros(hand.shape, np.uint8)
+    ys, xs = np.nonzero(hand)
+    if not len(ys):
+        return out
+    m = RING_OUT + EDGE + 10
+    y0, y1 = max(0, ys.min() - m), min(hand.shape[0], ys.max() + m + 1)
+    x0, x1 = max(0, xs.min() - m), min(hand.shape[1], xs.max() + m + 1)
+    h, o, im = hand[y0:y1, x0:x1], None if obj is None else obj[y0:y1, x0:x1], img[y0:y1, x0:x1]
+    sub = out[y0:y1, x0:x1]
+    for d in range(DARK_MAX, DARK_MIN - 1, -1):   # 높은 기준부터: 낮은 기준에서도 지워지면 값이 더 낮게 덮입니다
+        sub[cut_frame(h, o, im, d)] = d
+    return out
+
+
+def _preview_one(it):
+    hand = cv2.imread(it['hand'], cv2.IMREAD_GRAYSCALE)
+    img = cv2.imread(it['color'], cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(it['color'])
+    if hand is None:
+        hand = np.zeros(img.shape[:2], np.uint8)
+    op = it.get('object')
+    obj = cv2.imread(op, cv2.IMREAD_GRAYSCALE) > 127 if op and os.path.isfile(op) else None
+    lv = level_map(hand > 127, obj, img)
+    ok, png = cv2.imencode('.png', lv)
+    return {'cam': int(it['cam']), 'width': int(lv.shape[1]), 'height': int(lv.shape[0]),
+            'png': base64.b64encode(png.tobytes()).decode()}
+
+
+def preview(items):
+    # 카메라마다 독립이라 프로세스를 나눠 동시에 계산합니다(카메라당 약 0.15초).
+    import multiprocessing as mp
+    with mp.get_context('fork').Pool(min(len(items), 4, os.cpu_count() or 1), initializer=_init_worker) as pool:
+        return pool.map(_preview_one, items)
+
+
 def run_job(job, out_dir):
     cam, a, b = int(job['cam']), int(job['from']), int(job['to'])
     hdir, odir, cdir = job['hand_dir'], job['object_dir'], job['color_dir']
@@ -136,6 +181,9 @@ def _run(args):
 def main():
     # 카메라(작업)별 계산은 서로 독립이라 프로세스를 나눠 동시에 돌립니다(결과는 순서대로 출력, 내용은 순차 실행과 같음).
     req = json.load(sys.stdin)
+    if 'preview' in req:
+        print(json.dumps({'ok': True, 'maps': preview(req['preview']), 'min': DARK_MIN, 'max': DARK_MAX}), flush=True)
+        return
     out = req['out']
     os.makedirs(out, exist_ok=False)
     dark = check_dark(req.get('dark'))

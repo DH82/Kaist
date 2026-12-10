@@ -285,11 +285,11 @@ function shadowDarkView(){
  for(const id of ['shadowCutDark','hcShadowDark'])if($(id)&&document.activeElement!==$(id))$(id).value=v.dark;
  if($('shadowCutDarkNote'))$('shadowCutDarkNote').textContent=v.dark===v.dark_default?'기본값':(v.dark_by?v.dark_by+' 변경':'')+' (기본 '+v.dark_default+')';
 }
-async function shadowDarkSave(input){
+async function shadowDarkSave(input,quiet=false){
  const v=autoFix.shadowCut,n=Number(input.value);
  if(!Number.isInteger(n)||n<30||n>70){notice('그림자 지우는 기준은 30~70 사이 정수(%)로 입력하세요.',true);shadowDarkView();return null}
  if(v&&v.dark===n)return v;
- try{autoFix.shadowCut=await api('/api/shadow-cut-level',{method:'POST',body:JSON.stringify({dark:n})});notice('바닥 그림자 지우는 기준을 피부 밝기의 '+n+'%로 저장했습니다. 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.')}
+ try{autoFix.shadowCut=await api('/api/shadow-cut-level',{method:'POST',body:JSON.stringify({dark:n})});if(!quiet)notice('바닥 그림자 지우는 기준을 피부 밝기의 '+n+'%로 저장했습니다. 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.')}
  catch(e){notice(e.message,true);autoFixView();return null}
  autoFixView();return autoFix.shadowCut;
 }
