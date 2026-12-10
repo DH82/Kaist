@@ -872,7 +872,8 @@ async function hcRefineRun(kind,single=false){
  const episode=hcMeta.episode;
  // 그림자: 칸의 기준값(%)을 먼저 PC 설정에 저장한 뒤 그 값으로 지웁니다.
  let extra={},note='';
- if(kind==='shadow'){const sv=await shadowDarkSave($('hcShadowDark'));if(!sv)return;extra={dark:sv.dark};note=' · 기준 피부 밝기의 '+sv.dark+'%'}
+ // 미리보기 줄이 열려 있으면 그 슬라이더 값(카메라별일 수 있음)을 씁니다. 카메라별이면 카메라마다 자기 기준으로 지웁니다.
+ if(kind==='shadow'){const sv=hcShadowPv.open?await shadowDarksSave(hcShadowPvValues(),true):await shadowDarkSave($('hcShadowDark'));if(!sv)return;extra={dark:sv.dark??sv.darks};note=' · 기준 피부 밝기의 '+shadowDarkLabel(sv)}
  const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
  const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note;
  if(single?hcApproved()&&!await hcAsk(k.title+' · 현재 프레임',span+'에 '+k.title+'를 적용합니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.',k.title):!await hcAsk(k.title,span+' · 카메라 4대\n\n'+k.what+'\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),k.title))return;
@@ -907,15 +908,32 @@ async function hcRefineRun(kind,single=false){
 // 워커가 프레임마다 '픽셀이 처음 지워지는 기준(%)' 지도를 한 번 계산해 보내면(shadow_cut.py 미리보기), 슬라이더를 끄는 동안은 서버 없이 다시 칠하기만 합니다.
 // 저장된 손 마스크 기준이며 마스크는 바뀌지 않습니다. 슬라이더를 놓으면 그 값이 이 PC 기준으로 저장됩니다(숫자 칸·실행 설정과 같은 값).
 const hcShadowPv={open:false,key:null,maps:[null,null,null,null],seq:0,raf:0};
+// 카메라별: 체크하면 카메라 1~4 슬라이더가 따로 나오고 각 카메라 화면·적용에 자기 값을 씁니다(끄면 슬라이더 하나가 4대 공통).
+function hcShadowPvPerCam(){return !!$('hcShadowPerCam')?.checked}
+function hcShadowPvValues(){
+ if(hcShadowPvPerCam())return [0,1,2,3].map(cam=>Number($('hcShadowRange'+cam).value));
+ const v=Number($('hcShadowRange').value);return [v,v,v,v];
+}
+function hcShadowPvSave(){shadowDarksSave(hcShadowPvValues(),true)}
 function hcShadowPvPanel(){
  let p=$('hcShadowPanel');if(p)return p;
  p=document.createElement('div');p.id='hcShadowPanel';p.className='hcShadowPanel';p.hidden=true;
- p.innerHTML='<b>② 그림자 지우는 기준</b><span class="hcSpvScale">덜 지움</span><input type="range" id="hcShadowRange" min="30" max="70" step="1" aria-label="그림자 지우는 기준(%)"><span class="hcSpvScale">더 지움</span>'+
-  '<strong id="hcShadowRangeVal"></strong><span class="hcSpvLegend"><i></i>지워질 곳</span><span id="hcShadowPvInfo" class="hcSpvInfo" aria-live="polite"></span>'+
-  '<button class="smallbtn" id="hcShadowPvApply" title="지금 기준으로 이 프레임 4개 카메라의 손 마스크에서 그림자를 뺍니다.">이 프레임에 적용</button><button class="smallbtn" id="hcShadowPvClose" title="미리보기 닫기 (Esc)">닫기</button>';
+ const slider=(id,label)=>'<span class="hcSpvOne">'+label+'<span class="hcSpvScale">덜</span><input type="range" id="'+id+'" min="30" max="70" step="1"><span class="hcSpvScale">더</span><strong id="'+id+'Val"></strong></span>';
+ p.innerHTML='<b>② 그림자 지우는 기준</b><label class="hcSpvPer" title="카메라마다 조명·그림자가 달라 기준을 따로 정할 때 켭니다. 각 카메라 화면과 적용·SAM3 후 자동 지우기에 카메라별 값을 씁니다."><input type="checkbox" id="hcShadowPerCam"> 카메라별</label>'+
+  '<span id="hcShadowAll">'+slider('hcShadowRange','<span class="hcSpvScale">낮을수록 덜 지움</span>')+'</span>'+
+  '<span id="hcShadowCams" hidden>'+[0,1,2,3].map(cam=>slider('hcShadowRange'+cam,'<em>'+(cam+1)+'번</em>')).join('')+'</span>'+
+  '<span class="hcSpvLegend"><i></i>지워질 곳</span><span id="hcShadowPvInfo" class="hcSpvInfo" aria-live="polite"></span>'+
+  '<button class="smallbtn" id="hcShadowPvApply" title="지금 기준(카메라별이면 카메라마다 자기 값)으로 이 프레임 4개 카메라의 손 마스크에서 그림자를 뺍니다.">이 프레임에 적용</button><button class="smallbtn" id="hcShadowPvClose" title="미리보기 닫기 (Esc)">닫기</button>';
  document.querySelector('.hcFixRow').after(p);
- $('hcShadowRange').oninput=()=>{$('hcShadowDark').value=$('hcShadowRange').value;hcShadowPvSchedule()};
- $('hcShadowRange').onchange=()=>shadowDarkSave($('hcShadowRange'),true);
+ $('hcShadowRange').oninput=()=>{$('hcShadowDark').value=$('hcShadowRange').value;$('hcShadowDark').placeholder='';for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=$('hcShadowRange').value;hcShadowPvSchedule()};
+ $('hcShadowRange').onchange=hcShadowPvSave;
+ for(let cam=0;cam<4;cam++){$('hcShadowRange'+cam).oninput=hcShadowPvSchedule;$('hcShadowRange'+cam).onchange=hcShadowPvSave}
+ $('hcShadowPerCam').onchange=()=>{
+  const per=hcShadowPvPerCam();$('hcShadowAll').hidden=per;$('hcShadowCams').hidden=!per;
+  // 카메라별을 끄면 4대를 공통 슬라이더 값으로 맞춥니다.
+  if(!per){for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=$('hcShadowRange').value;$('hcShadowDark').value=$('hcShadowRange').value;$('hcShadowDark').placeholder=''}
+  hcShadowPvSchedule();hcShadowPvSave();
+ };
  $('hcShadowPvApply').onclick=()=>hcRefineRun('shadow',true);
  $('hcShadowPvClose').onclick=hcShadowPvClose;
  return p;
@@ -927,8 +945,11 @@ function hcShadowPvCanvas(cam){
 }
 function hcShadowPvOpen(){
  if(!hcMeta||hcStage!=='mask')return;
- const p=hcShadowPvPanel(),v=Number($('hcShadowDark').value)||55;
- $('hcShadowRange').value=Math.max(30,Math.min(70,v));p.hidden=false;hcShadowPv.open=true;hcShadowPv.key=null;hcShadowPvLoad();
+ const p=hcShadowPvPanel(),sv=typeof autoFix!=='undefined'&&autoFix.shadowCut?.darks,box=Number($('hcShadowDark').value);
+ const darks=$('hcShadowDark').value.trim()!==''&&box>=30&&box<=70?[box,box,box,box]:sv||[55,55,55,55];
+ for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=darks[cam];$('hcShadowRange').value=darks[0];
+ $('hcShadowPerCam').checked=new Set(darks).size>1;$('hcShadowAll').hidden=$('hcShadowPerCam').checked;$('hcShadowCams').hidden=!$('hcShadowPerCam').checked;
+ p.hidden=false;hcShadowPv.open=true;hcShadowPv.key=null;hcShadowPvLoad();
 }
 function hcShadowPvClose(){
  hcShadowPv.open=false;hcShadowPv.key=null;hcShadowPv.seq++;hcShadowPv.maps=[null,null,null,null];
@@ -957,9 +978,10 @@ async function hcShadowPvLoad(){
 function hcShadowPvSchedule(){if(!hcShadowPv.raf)hcShadowPv.raf=requestAnimationFrame(()=>{hcShadowPv.raf=0;hcShadowPvRender()})}
 function hcShadowPvRender(){
  if(!hcShadowPv.open)return;
- const v=Number($('hcShadowRange').value),counts=[];$('hcShadowRangeVal').textContent=v+'%';
+ const vs=hcShadowPvValues(),counts=[];$('hcShadowRangeVal').textContent=$('hcShadowRange').value+'%';
+ for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam+'Val').textContent=$('hcShadowRange'+cam).value+'%';
  for(let cam=0;cam<4;cam++){
-  const m=hcShadowPv.maps[cam],c=hcShadowPvCanvas(cam);if(!c)continue;
+  const v=vs[cam],m=hcShadowPv.maps[cam],c=hcShadowPvCanvas(cam);if(!c)continue;
   if(!m){c.getContext('2d').clearRect(0,0,c.width,c.height);continue}
   if(c.width!==m.width||c.height!==m.height){c.width=m.width;c.height=m.height}
   const ctx=c.getContext('2d'),img=ctx.createImageData(m.width,m.height),d=img.data,lv=m.lv;let n=0;
@@ -969,7 +991,7 @@ function hcShadowPvRender(){
  if(hcShadowPv.maps.some(Boolean))$('hcShadowPvInfo').textContent='프레임 '+(hcFrame+1)+' · 지워질 픽셀: '+counts.join(' · ');
 }
 $('hcShadowDark').onfocus=$('hcShadowDark').onclick=()=>{if(!hcShadowPv.open)hcShadowPvOpen()};
-$('hcShadowDark').addEventListener('input',()=>{if(hcShadowPv.open){const n=Number($('hcShadowDark').value);if(n>=30&&n<=70){$('hcShadowRange').value=n;hcShadowPvSchedule()}}});
+$('hcShadowDark').addEventListener('input',()=>{if(hcShadowPv.open){const n=Number($('hcShadowDark').value);if(n>=30&&n<=70){$('hcShadowRange').value=n;for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=n;$('hcShadowPerCam').checked=false;$('hcShadowAll').hidden=false;$('hcShadowCams').hidden=true;hcShadowPvSchedule()}}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&hcShadowPv.open&&!document.querySelector('dialog[open]')){e.preventDefault();e.stopImmediatePropagation();hcShadowPvClose()}},true);
 // ---- 추적 일괄 교체 ----
 // 마지막으로 클릭한 카메라의 마법봉 결과(노란 영역)를 시드로, SAM3 트래커가 클릭한 프레임에서 앞뒤로 따라갑니다.

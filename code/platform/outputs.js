@@ -262,7 +262,7 @@ function autoFixView(){
   const v=autoFix[f.key];
   if(!v){$(f.sel+'Note').textContent='';continue}
   $(f.sel).value=v.mode;
-  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손':'손 위의 물체')+')':f.key==='shadowCut'&&v.dark!==v.dark_default?'(기준 '+v.dark+'%)':''));
+  if(v.mode!=='off')on.push(f.short+(f.key==='overlap'?'('+(v.mode==='hand'?'물체 위의 손':'손 위의 물체')+')':f.key==='shadowCut'&&v.dark!==v.dark_default&&v.darks?'(기준 '+shadowDarkLabel(v)+')':''));
   $(f.sel+'Note').textContent=v.by?v.by+' 변경':'';
  }
  shadowDarkView();
@@ -280,18 +280,37 @@ for(const f of AUTO_FIX)$(f.sel).onchange=async()=>{
 };
 // 바닥 그림자 지우는 기준(피부 밝기 대비 %, 30~70, 기본 55; 낮을수록 덜 지움): 실행 설정과 검수 화면 '② 그림자' 칸이 같은 PC 설정을 씁니다.
 // 어느 쪽에서 바꿔도 바로 저장되고, 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.
+// 카메라별로 다르게 저장할 수도 있습니다(검수 화면 미리보기 줄의 '카메라별'). 그때 숫자 칸은 비워 두고 '카메라별'로 표시하며,
+// 숫자 칸에 값을 넣으면 카메라 4대가 모두 그 값이 됩니다. darks = 항상 카메라 4대 값, dark = 4대가 같을 때 그 값(다르면 null).
+function shadowDarkLabel(v){return v.dark==null?'카메라별 '+v.darks.join('·')+'%':v.dark+'%'}
 function shadowDarkView(){
- const v=autoFix.shadowCut;if(!v||v.dark==null)return;
- for(const id of ['shadowCutDark','hcShadowDark'])if($(id)&&document.activeElement!==$(id))$(id).value=v.dark;
- if($('shadowCutDarkNote'))$('shadowCutDarkNote').textContent=v.dark===v.dark_default?'기본값':(v.dark_by?v.dark_by+' 변경':'')+' (기본 '+v.dark_default+')';
+ const v=autoFix.shadowCut;if(!v||!v.darks)return;
+ for(const id of ['shadowCutDark','hcShadowDark'])if($(id)&&document.activeElement!==$(id)){$(id).value=v.dark==null?'':v.dark;$(id).placeholder=v.dark==null?(id==='hcShadowDark'?'개별':'카메라별'):''}
+ if($('shadowCutDarkNote'))$('shadowCutDarkNote').textContent=v.dark==null?'카메라별 '+v.darks.map((d,i)=>(i+1)+'번 '+d).join(' · ')+(v.dark_by?' · '+v.dark_by+' 변경':''):
+  v.dark===v.dark_default?'기본값':(v.dark_by?v.dark_by+' 변경':'')+' (기본 '+v.dark_default+')';
 }
-async function shadowDarkSave(input,quiet=false){
- const v=autoFix.shadowCut,n=Number(input.value);
- if(!Number.isInteger(n)||n<30||n>70){notice('그림자 지우는 기준은 30~70 사이 정수(%)로 입력하세요.',true);shadowDarkView();return null}
- if(v&&v.dark===n)return v;
- try{autoFix.shadowCut=await api('/api/shadow-cut-level',{method:'POST',body:JSON.stringify({dark:n})});if(!quiet)notice('바닥 그림자 지우는 기준을 피부 밝기의 '+n+'%로 저장했습니다. 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.')}
+// 저장은 요청 순서대로 하나씩 보냅니다(슬라이더를 연달아 놓아도 마지막 값이 남도록).
+let shadowDarkChain=Promise.resolve();
+function shadowDarkPost(body,text,quiet){const r=shadowDarkChain.then(()=>shadowDarkPostNow(body,text,quiet));shadowDarkChain=r.catch(()=>{});return r}
+async function shadowDarkPostNow(body,text,quiet){
+ try{autoFix.shadowCut=await api('/api/shadow-cut-level',{method:'POST',body:JSON.stringify(body)});if(!quiet)notice('바닥 그림자 지우는 기준을 피부 밝기의 '+text+'로 저장했습니다. 이후 SAM3 후 자동 지우기와 검수 화면 버튼에 적용됩니다.')}
  catch(e){notice(e.message,true);autoFixView();return null}
  autoFixView();return autoFix.shadowCut;
+}
+// 숫자 칸(카메라 4대 공통) 저장. 카메라별로 저장된 상태에서 칸이 비어 있으면 카메라별 값을 그대로 둡니다.
+async function shadowDarkSave(input,quiet=false){
+ const v=autoFix.shadowCut;
+ if(input.value.trim()===''&&v&&v.dark==null)return v;
+ const n=Number(input.value);
+ if(!Number.isInteger(n)||n<30||n>70){notice('그림자 지우는 기준은 30~70 사이 정수(%)로 입력하세요.',true);shadowDarkView();return null}
+ if(v&&v.dark===n)return v;
+ return shadowDarkPost({dark:n},n+'%',quiet);
+}
+// 카메라별 저장(검수 화면 미리보기 줄). 4대가 같으면 공통 값으로 저장됩니다.
+async function shadowDarksSave(darks,quiet=false){
+ const v=autoFix.shadowCut;
+ if(v&&v.darks&&v.darks.every((d,i)=>d===darks[i]))return v;
+ return shadowDarkPost({darks},new Set(darks).size===1?darks[0]+'%':'카메라별 '+darks.join('·')+'%',quiet);
 }
 for(const id of ['shadowCutDark','hcShadowDark'])$(id).onchange=()=>shadowDarkSave($(id));
 $('samDefaultSave').onclick=async()=>{

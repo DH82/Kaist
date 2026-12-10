@@ -357,16 +357,18 @@ def gap_fill(review,project,ep,data,operator,config,auto=False):
 # 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
 # 지우는 기준 dark(피부 밝기 대비 %, 30~70, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
 SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,30,70
+# 카메라마다 다르게: 정수 하나(4대 공통) 또는 [cam0,cam1,cam2,cam3] 목록. 항상 카메라 4대 목록으로 돌려줍니다.
 def shadow_dark(v):
- if v is None:return SHADOW_DARK_DEFAULT
- if isinstance(v,bool) or not isinstance(v,int) or not SHADOW_DARK_MIN<=v<=SHADOW_DARK_MAX:
-  raise ValueError(f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX} 사이 정수(%)여야 합니다.')
- return v
+ if v is None:return [SHADOW_DARK_DEFAULT]*4
+ vals=v if isinstance(v,list) else [v]*4
+ if len(vals)!=4 or any(isinstance(x,bool) or not isinstance(x,int) or not SHADOW_DARK_MIN<=x<=SHADOW_DARK_MAX for x in vals):
+  raise ValueError(f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX} 사이 정수(%)여야 합니다(카메라별이면 4개).')
+ return list(vals)
 def shadow_cut(review,project,ep,data,operator,config,auto=False):
- dark=shadow_dark(data.get('dark'))
+ darks=shadow_dark(data.get('dark'))
  return {**_cpu_refine(review,project,ep,data,operator,config,auto,'shadow_cut','shadow_cut.py',1,
                     lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')},
-                    extra={'dark':dark}),'dark':dark}
+                    extra={'darks':darks}),'darks':darks}
 def _auto_range(review,project,ep):
  # SAM3 직후 자동 정리(전체 프레임). 마스크 검수 대기 상태가 아니면(예: 이미 승인됨) None.
  d=review.root(project,ep)
@@ -459,7 +461,7 @@ def apply_fill(review,project,ep,data):
 
 if __name__=='__main__':
  parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill','wrist_auto','gap_auto','shadow_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
- parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);parser.add_argument('--dark',type=int);args=parser.parse_args()
+ parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);parser.add_argument('--dark');args=parser.parse_args()
  try:
   review,project,ep=context(args.config,args.episode)
   if args.action=='frame':value=frame_data(review,project,ep,args.cam,args.obj,args.frame)
@@ -472,7 +474,7 @@ if __name__=='__main__':
   elif args.action=='apply_fill':value=apply_fill(review,project,ep,json.load(sys.stdin))
   elif args.action=='wrist_auto':value=wrist_auto(review,project,ep,args.config)
   elif args.action=='gap_auto':value=gap_auto(review,project,ep,args.config)
-  elif args.action=='shadow_auto':value=shadow_auto(review,project,ep,args.config,args.dark)
+  elif args.action=='shadow_auto':value=shadow_auto(review,project,ep,args.config,None if args.dark is None else [int(x) for x in args.dark.split(',')] if ',' in args.dark else int(args.dark))
   else:
    # 저장 요청(POST /edit)의 op로 묶음 저장·픽셀 수 조회를 구분합니다(워커 서비스 경로를 늘리지 않습니다).
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None

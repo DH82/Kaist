@@ -41,8 +41,10 @@ def _cpu_auto(req,action,name,desc,args=()):
 def wrist_auto(req):_cpu_auto(req,'wrist_auto','손목 경계 자동 정리','손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.')
 def gap_auto(req):_cpu_auto(req,'gap_auto','손가락 사이 빈틈 자동 채우기','손·물체 사이 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다.')
 def shadow_auto(req):
- dark=req.get('sam_shadow_dark',55)
- _cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기',f'손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다(기준 피부 밝기의 {dark}%).',('--dark',str(dark)))
+ dark=req.get('sam_shadow_dark',55)  # 정수(카메라 4대 공통) 또는 카메라별 4개 목록
+ text=','.join(map(str,dark)) if isinstance(dark,list) else str(dark)
+ label=('카메라별 '+' · '.join(f'{i+1}번 {d}%' for i,d in enumerate(dark))) if isinstance(dark,list) else f'{dark}%'
+ _cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기',f'손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다(기준 피부 밝기의 {label}).',('--dark',text))
 FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
 FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
 def sam_env(cfg):
@@ -143,7 +145,9 @@ def folder(req):
  # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_shadow_cut' in req and (req['stage']!='sam3' or req['sam_shadow_cut'] is not True):raise ValueError('Invalid shadow cut option')
  # 그림자 지우기 기준(이 PC 설정, 피부 밝기 대비 %): 기본값(55)이 아닐 때만 그림자 자동이 켜진 sam3 단계에 옵니다.
- if 'sam_shadow_dark' in req and (req.get('sam_shadow_cut') is not True or isinstance(req['sam_shadow_dark'],bool) or not isinstance(req['sam_shadow_dark'],int) or not 30<=req['sam_shadow_dark']<=70):raise ValueError('Invalid shadow cut level')
+ if 'sam_shadow_dark' in req:
+  v=req['sam_shadow_dark'];vals=v if isinstance(v,list) and len(v)==4 else [v]
+  if req.get('sam_shadow_cut') is not True or any(isinstance(x,bool) or not isinstance(x,int) or not 30<=x<=70 for x in vals):raise ValueError('Invalid shadow cut level')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}

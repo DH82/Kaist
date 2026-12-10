@@ -838,11 +838,15 @@ def shadow_cut_default():
   r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_auto'").fetchone()
   q=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_dark'").fetchone()
  mode=r['value'] if r and r['value'] in SHADOW_CUT_MODES else 'on'
- try:dark=int(q['value']) if q else SHADOW_DARK_DEFAULT
- except ValueError:dark=SHADOW_DARK_DEFAULT
- if not SHADOW_DARK_MIN<=dark<=SHADOW_DARK_MAX:dark=SHADOW_DARK_DEFAULT
+ # 저장값: '55'(카메라 4대 공통) 또는 '55,55,45,55'(카메라별). darks = 항상 카메라 4대, dark = 4대가 같을 때 그 값(다르면 None).
+ try:
+  vals=[int(x) for x in q['value'].split(',')] if q else [SHADOW_DARK_DEFAULT]
+  darks=vals*4 if len(vals)==1 else vals
+  if len(darks)!=4 or not all(SHADOW_DARK_MIN<=x<=SHADOW_DARK_MAX for x in darks):raise ValueError
+ except ValueError:darks=[SHADOW_DARK_DEFAULT]*4
+ dark=darks[0] if len(set(darks))==1 else None
  return {'mode':mode,'label':SHADOW_CUT_MODES[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':SHADOW_CUT_MODES,
-         'dark':dark,'dark_default':SHADOW_DARK_DEFAULT,'dark_min':SHADOW_DARK_MIN,'dark_max':SHADOW_DARK_MAX,'dark_by':q['by'] if q else None,'dark_at':q['at'] if q else None}
+         'dark':dark,'darks':darks,'dark_default':SHADOW_DARK_DEFAULT,'dark_min':SHADOW_DARK_MIN,'dark_max':SHADOW_DARK_MAX,'dark_by':q['by'] if q else None,'dark_at':q['at'] if q else None}
 
 @app.get('/api/shadow-cut-default')
 def get_shadow_cut_default(req:Request):
@@ -858,14 +862,17 @@ def set_shadow_cut_default(data:OverlapCleanDefault,req:Request):
  return shadow_cut_default()
 
 class ShadowCutLevel(BaseModel):
- dark:int
+ dark:int|None=None          # 카메라 4대 공통
+ darks:list[int]|None=None   # 카메라별 [cam0,cam1,cam2,cam3]
 
 @app.post('/api/shadow-cut-level')
 def set_shadow_cut_level(data:ShadowCutLevel,req:Request):
  guard(req);u=access.user(req)
- if not SHADOW_DARK_MIN<=data.dark<=SHADOW_DARK_MAX:raise HTTPException(400,f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX}% 사이로 입력하세요.')
- with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('shadow_cut_dark',?,?,?)",(str(data.dark),u.get('label') or u['name'],time.time()))
- access.audit(req,f'shadow-cut-level {data.dark}')
+ darks=data.darks if data.darks is not None else [data.dark]*4 if data.dark is not None else None
+ if darks is None or len(darks)!=4 or not all(SHADOW_DARK_MIN<=x<=SHADOW_DARK_MAX for x in darks):raise HTTPException(400,f'그림자 지우기 기준은 {SHADOW_DARK_MIN}~{SHADOW_DARK_MAX}% 사이로 입력하세요.')
+ value=str(darks[0]) if len(set(darks))==1 else ','.join(map(str,darks))
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('shadow_cut_dark',?,?,?)",(value,u.get('label') or u['name'],time.time()))
+ access.audit(req,f'shadow-cut-level {value}')
  return shadow_cut_default()
 
 # ---- 손 형상(MANO β) 기본값(이 PC 설정) ----
@@ -1064,8 +1071,9 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
    # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and (sc:=shadow_cut_default())['mode']=='on':
     conf['sam_shadow_cut']=True
-    # 지우는 기준이 기본값(55%)이 아닐 때만 키를 넣습니다(기본이면 실행 conf가 그대로).
-    if sc['dark']!=SHADOW_DARK_DEFAULT:conf['sam_shadow_dark']=sc['dark']
+    # 지우는 기준이 기본값(55%)이 아닐 때만 키를 넣습니다(기본이면 실행 conf가 그대로). 카메라별로 다르면 4개 목록.
+    if sc['dark'] is None:conf['sam_shadow_dark']=sc['darks']
+    elif sc['dark']!=SHADOW_DARK_DEFAULT:conf['sam_shadow_dark']=sc['dark']
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
   if hand_choice is not None:

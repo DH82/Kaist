@@ -13,6 +13,7 @@
 
 지우는 기준(dark, 피부 밝기 대비 %, 기본 55): 사용자가 PC 설정·검수 화면에서 바꿉니다. 낮출수록 더 어두운 곳만 지웁니다(덜 지움).
   덩어리 기준 = dark, 반그림자 넓히기 = dark+10, 가장자리 띠 = dark-5 (기본값 55일 때 55/65/50으로 예전과 같음).
+  카메라마다 다르게 하려면 "darks":[cam0,cam1,cam2,cam3] (있으면 dark보다 우선).
 
 CLI (sam-env 등 cv2·numpy가 있는 python):
   python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>","dark":55}
@@ -187,7 +188,12 @@ def main():
     out = req['out']
     os.makedirs(out, exist_ok=False)
     dark = check_dark(req.get('dark'))
-    jobs = [{**job, 'dark': dark} for job in req['jobs']]
+    darks = req.get('darks')
+    if darks is not None:
+        if not isinstance(darks, list) or len(darks) != 4:
+            raise ValueError('카메라별 그림자 기준은 카메라 4대 값이어야 합니다.')
+        darks = [check_dark(v) for v in darks]
+    jobs = [{**job, 'dark': darks[int(job['cam'])] if darks else dark} for job in req['jobs']]
     res = []
     if jobs:
         import multiprocessing as mp

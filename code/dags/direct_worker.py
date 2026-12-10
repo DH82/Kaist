@@ -76,7 +76,9 @@ def request_for(stage,run_id,params):
  if stage=='sam3' and params.get('sam_shadow_cut') is True:
   req['sam_shadow_cut']=True
   # 그림자 지우기 기준(이 PC 설정, %): 기본값이 아닐 때만 실행 conf에 있습니다.
-  if isinstance(params.get('sam_shadow_dark'),int) and not isinstance(params['sam_shadow_dark'],bool):req['sam_shadow_dark']=params['sam_shadow_dark']
+  # 정수(카메라 4대 공통) 또는 카메라별 4개 목록. 값 검사는 워커(runner)가 합니다.
+  v=params.get('sam_shadow_dark')
+  if (isinstance(v,int) and not isinstance(v,bool)) or (isinstance(v,list) and len(v)==4):req['sam_shadow_dark']=v
  return req
 
 POKE_WAIT_SECONDS=8  # 한 번 확인할 때 짧은 작업의 완료를 기다리는 최대 시간
