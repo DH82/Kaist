@@ -55,7 +55,7 @@ function hcEditControls(){
  $('hcWandUndo').disabled=busy||!we?.wand.points.length;
  hcEmptyNavControls();
  $('hcBatchApply').textContent='빈 '+($('hcEditObj').value==='0'?'물체':'손')+' 마스크 프레임만 채우기';
- $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=busy||hcBatch.running;
+ $('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=$('hcShadowRun').disabled=$('hcShadowFrame').disabled=busy||hcBatch.running;
  $('hcBatchApply').disabled=busy||hcBatch.running;  // 조건이 안 맞으면 누를 때 이유를 보여 줍니다(꺼 두면 '반응 없음'처럼 보임)
  $('hcBatchStop').hidden=!hcBatch.running||hcBatch.track;
  // 추적 일괄 교체는 '마스크 수정 → 대상'에서 고른 마스크(손 / 물체)에만 진행합니다.
@@ -490,7 +490,7 @@ $('hcWandUndo').onclick=hcWandUndoPoint;
 $('hcBatchFrom').oninput=$('hcBatchTo').oninput=hcEditControls;
 $('hcEditUndo').onclick=hcEditUndo;$('hcEditRedo').onclick=hcEditRedo;
 $('hcDiscardEdits').onclick=hcEditDiscard;$('hcSaveEdits').onclick=()=>hcSaveEdits();
-$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcWristRun').onclick=()=>hcRefineRun('wrist',false);$('hcWristFrame').onclick=()=>hcRefineRun('wrist',true);$('hcGapRun').onclick=()=>hcRefineRun('gap',false);$('hcGapFrame').onclick=()=>hcRefineRun('gap',true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
+$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcWristRun').onclick=()=>hcRefineRun('wrist',false);$('hcWristFrame').onclick=()=>hcRefineRun('wrist',true);$('hcGapRun').onclick=()=>hcRefineRun('gap',false);$('hcGapFrame').onclick=()=>hcRefineRun('gap',true);$('hcShadowRun').onclick=()=>hcRefineRun('shadow',false);$('hcShadowFrame').onclick=()=>hcRefineRun('shadow',true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
 $('hcWandText').oninput=()=>{hcEdit.names[Number($('hcEditObj').value)]=$('hcWandText').value};
 $('hcWandText').onchange=hcWandRerun;$('hcWandPrompt').onchange=()=>{$('hcWandText').disabled=$('hcWandPrompt').value!=='name';hcWandRerun()};$('hcWandThr').onchange=hcWandRerun;
 let hcEditObjValue=$('hcEditObj').value;
@@ -837,9 +837,10 @@ async function hcOverlapRun(single=false){
  }
  hcEditControls();hcStatus(summary,error);
 }
-// ---- 손목 경계 정리 · 손가락 사이 빈틈 채우기 (워커 CPU 다듬기) ----
+// ---- 손목 경계 정리 · 손가락 사이 빈틈 채우기 · 바닥 그림자 지우기 (워커 CPU 다듬기) ----
 // wrist: 손 마스크의 손목 경계를 팔 축에 수직인 직선으로 자르고 앞뒤 프레임과 위치·기울기를 맞춥니다(wrist_cut.py).
 // gap: 손·물체 사이에 끼어 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다(gap_fill.py).
+// shadow: 손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다(shadow_cut.py).
 // 범위: 마법봉 일괄 영역의 프레임 구간(비우면 전체) × 카메라 4대. single=true: 현재 프레임 하나만, 확인창 없이 저장.
 const HC_REFINE={
  wrist:{op:'wrist_clean',title:'손목 경계 정리',obj:1,target:'손 마스크',
@@ -847,7 +848,10 @@ const HC_REFINE={
   none:'정리할 손목 경계가 없습니다(이미 고르거나, 손목이 보이지 않음).'},
  gap:{op:'gap_fill',title:'손가락 사이 빈틈 채우기',obj:0,target:'물체 마스크',
   what:'손과 물체 마스크 사이에 끼어 둘 다 비어 있는 곳(손 윤곽의 틈·손가락 사이) 가운데 색이 주변 물체와 가장 비슷한 픽셀을 물체 마스크로 채웁니다.\n· 피부색·배경색 픽셀은 채우지 않습니다. 손 마스크는 바뀌지 않습니다.',
-  none:'채울 손·물체 사이 빈틈이 없습니다.'}};
+  none:'채울 손·물체 사이 빈틈이 없습니다.'},
+ shadow:{op:'shadow_cut',title:'바닥 그림자 지우기',obj:1,target:'손 마스크',
+  what:'책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크에서 뺍니다.\n· 피부보다 확연히 어둡고 손 바깥 책상 그림자 색에 가까운 덩어리만 뺍니다. 손이 물체 위에 있는 프레임은 대개 그대로입니다. 물체 마스크는 바뀌지 않습니다.',
+  none:'지울 바닥 그림자가 없습니다.'}};
 async function hcRefineRun(kind,single=false){
  const k=HC_REFINE[kind];
  if(hcBatch.running||hcEdit.saving||hcBusy||!hcMeta)return;

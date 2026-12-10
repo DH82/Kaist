@@ -1,0 +1,122 @@
+"""손 마스크 안 바닥 그림자 지우기: 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는
+그림자 진 책상을 SAM3가 손으로 함께 잡은 곳을 손 마스크에서 뺍니다.
+
+프레임마다(CPU, 프레임당 수 ms):
+  피부 기준 = 손 마스크 안쪽(9px 깎은 곳)의 Lab 중앙값, 책상 그림자 기준 = 손 바로 바깥 고리(물체 마스크 제외) 중 피부 밝기의 55% 이하인 곳의 Lab 중앙값
+  후보 = 손 마스크 안에서 밝기가 피부의 55% 이하이고, 색이 피부보다 책상 그림자에 더 가까운 픽셀 → 3×3 열기 → 30px 이상 덩어리
+  덩어리 둘레의 반그림자(피부의 65% 이하·책상 그림자에 더 가까움)를 3px까지 더해 손 마스크에서 뺍니다.
+손 바깥에 그림자 진 책상이 거의 없으면(손이 물체 위에 있을 때 등) 그 프레임은 건드리지 않습니다. 물체 마스크는 바뀌지 않습니다.
+(12-10 ep_20261209_014640·015606·035116 시험: 카메라 3번 초반·마지막 구간 집중 제거, 손이 조각난 프레임 0)
+
+CLI (sam-env 등 cv2·numpy가 있는 python):
+  python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>"}
+  out/<cam>_<frame>.png 에 바뀐 손 마스크만 쓰고, 마지막 줄에 요약 JSON을 출력합니다.
+"""
+import json
+import os
+import sys
+
+import cv2
+import numpy as np
+
+DARK = 0.55        # 후보: 밝기(L)가 피부의 이 비율 이하
+SOFT = 0.65        # 덩어리 둘레로 넓힐 때의 밝기 비율(반그림자)
+OPEN = 3           # 열기 크기(px): 이보다 가는 점·선은 버립니다(손가락 사이 틈은 가늘어서 크게 잡지 않음)
+MIN_BLOB = 30      # 이보다 작은 덩어리는 버립니다(px)
+GROW = 3           # 둘레 넓히기 횟수(1회 = 1px)
+CORE = 9           # 피부 기준을 잡을 때 손 마스크를 깎는 크기(px)
+RING_OUT, RING_IN = 15, 5   # 책상 그림자 기준을 볼 손 바깥 고리(팽창 크기)
+MIN_BG = 50        # 고리 안 그림자 진 책상이 이보다 적으면 그 프레임은 건드리지 않습니다
+L_WEIGHT = 0.4     # 색 거리에서 밝기(L) 비중
+MIN_PX = 10        # 프레임에서 이보다 적게 바뀌면 쓰지 않습니다
+
+
+def cut_frame(hand, obj, img):
+    """hand/obj: bool HxW(obj는 None 가능), img: BGR -> 지울 픽셀(bool HxW)"""
+    none = np.zeros_like(hand)
+    if not hand.any():
+        return none
+    hu = hand.astype(np.uint8)
+    core = cv2.erode(hu, np.ones((CORE, CORE), np.uint8)) > 0
+    if core.sum() < 200:
+        return none
+    L = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    skin = np.median(L[core], axis=0)
+    sl = skin[0]
+    ring = (cv2.dilate(hu, np.ones((RING_OUT, RING_OUT), np.uint8)) > 0) & \
+           ~(cv2.dilate(hu, np.ones((RING_IN, RING_IN), np.uint8)) > 0)
+    if obj is not None:
+        ring &= ~obj
+    bg = ring & (L[..., 0] < sl * DARK)
+    if bg.sum() < MIN_BG:
+        return none
+    table = np.median(L[bg], axis=0)
+    w = np.array([L_WEIGHT, 1, 1], np.float32)
+    nearer = (((L - table) * w) ** 2).sum(-1) < (((L - skin) * w) ** 2).sum(-1)
+    cand = hand & (L[..., 0] < sl * DARK) & nearer
+    cand = cv2.morphologyEx(cand.astype(np.uint8), cv2.MORPH_OPEN, np.ones((OPEN, OPEN), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cand, 8)
+    keep = np.zeros_like(hand)
+    for i in range(1, n):
+        if st[i, 4] >= MIN_BLOB:
+            keep |= lab == i
+    if not keep.any():
+        return none
+    soft = hand & (L[..., 0] < sl * SOFT) & nearer
+    grow = keep.copy()
+    for _ in range(GROW):
+        grow = ((cv2.dilate(grow.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & soft) | keep
+    return grow
+
+
+def run_job(job, out_dir):
+    cam, a, b = int(job['cam']), int(job['from']), int(job['to'])
+    hdir, odir, cdir = job['hand_dir'], job['object_dir'], job['color_dir']
+    frames = sorted(int(n[:-4]) for n in os.listdir(hdir) if n.endswith('.png') and n[:-4].isdigit()) \
+        if os.path.isdir(hdir) else []
+    changed = px_total = 0
+    todo = [f for f in frames if a <= f <= b]
+    for i, f in enumerate(todo):
+        if i % 10 == 0:
+            print(json.dumps({'p': {'cam': cam, 'frac': round(i / max(1, len(todo)), 3)}}), flush=True)
+        hand = cv2.imread(os.path.join(hdir, f'{f}.png'), cv2.IMREAD_GRAYSCALE) > 127
+        op = os.path.join(odir, f'{f}.png')
+        obj = cv2.imread(op, cv2.IMREAD_GRAYSCALE) > 127 if os.path.isfile(op) else None
+        img = cv2.imread(os.path.join(cdir, f'{f}.png'), cv2.IMREAD_COLOR)
+        if img is None:
+            raise FileNotFoundError(os.path.join(cdir, f'{f}.png'))
+        cut = cut_frame(hand, obj, img)
+        removed = int(cut.sum())
+        if removed >= MIN_PX:
+            cv2.imwrite(os.path.join(out_dir, f'{cam}_{f}.png'), (hand & ~cut).astype(np.uint8) * 255)
+            changed += 1
+            px_total += removed
+    return {'cam': cam, 'changed_frames': changed, 'removed_px': px_total}
+
+
+def _init_worker():
+    cv2.setNumThreads(1)  # 카메라마다 프로세스 1개: OpenCV 내부 스레드까지 겹치지 않게
+
+
+def _run(args):
+    return run_job(*args)
+
+
+def main():
+    # 카메라(작업)별 계산은 서로 독립이라 프로세스를 나눠 동시에 돌립니다(결과는 순서대로 출력, 내용은 순차 실행과 같음).
+    req = json.load(sys.stdin)
+    out = req['out']
+    os.makedirs(out, exist_ok=False)
+    jobs = req['jobs']
+    res = []
+    if jobs:
+        import multiprocessing as mp
+        with mp.get_context('fork').Pool(min(len(jobs), 4, os.cpu_count() or 1), initializer=_init_worker) as pool:
+            for r in pool.imap(_run, [(job, out) for job in jobs]):
+                res.append(r)
+                print(json.dumps({'job': r}, ensure_ascii=False), flush=True)
+    print(json.dumps({'ok': True, 'jobs': res}, ensure_ascii=False), flush=True)
+
+
+if __name__ == '__main__':
+    main()

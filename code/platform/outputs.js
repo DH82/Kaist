@@ -242,13 +242,14 @@ async function loadSamDefault(apply){
  samDefaultView();
  if(typeof contHandView==='function')contHandView();
 }
-// SAM3 후 자동 정리(이 PC 기본값; 저장값이 없으면 빈 마스크·손목·빈틈 켬, 겹침은 손 위의 물체): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
-// 이후 이 PC의 모든 실행(연속 모드·전처리 일괄 포함)에 적용됩니다. 순서는 SAM3 후 실제 실행 순서(①~④)입니다.
+// SAM3 후 자동 정리(이 PC 기본값; 저장값이 없으면 빈 마스크·손목·빈틈·그림자 켬, 겹침은 손 위의 물체): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
+// 이후 이 PC의 모든 실행(연속 모드·전처리 일괄 포함)에 적용됩니다. 순서는 SAM3 후 실제 실행 순서(①~⑤)입니다.
 const AUTO_FIX=[
  {key:'emptyFill',sel:'emptyFillAuto',api:'/api/empty-fill-default',name:'빈 마스크 채우기',short:'빈 마스크'},
  {key:'wristClean',sel:'wristCleanAuto',api:'/api/wrist-clean-default',name:'손목 경계 정리',short:'손목'},
  {key:'gapFill',sel:'gapFillAuto',api:'/api/gap-fill-default',name:'손가락 사이 빈틈 채우기',short:'빈틈'},
- {key:'overlap',sel:'overlapAuto',api:'/api/overlap-clean-default',name:'손·물체 겹침 정리',short:'겹침'}];
+ {key:'overlap',sel:'overlapAuto',api:'/api/overlap-clean-default',name:'손·물체 겹침 정리',short:'겹침'},
+ {key:'shadowCut',sel:'shadowCutAuto',api:'/api/shadow-cut-default',name:'바닥 그림자 지우기',short:'그림자'}];
 const autoFix={};
 function autoFixView(){
  const on=[];

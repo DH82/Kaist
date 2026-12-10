@@ -40,6 +40,7 @@ def _cpu_auto(req,action,name,desc):
  except Exception as e:print(f'{name} 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
 def wrist_auto(req):_cpu_auto(req,'wrist_auto','손목 경계 자동 정리','손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.')
 def gap_auto(req):_cpu_auto(req,'gap_auto','손가락 사이 빈틈 자동 채우기','손·물체 사이 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다.')
+def shadow_auto(req):_cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기','손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다.')
 FILL_MIN_PX=64   # 빈 마스크 기준(추적 자동 QC의 minimum_mask_pixels와 같음)
 FILL_GAP=10      # 이어 붙이기: 이 프레임 수 안의 이웃 마스크만 기준으로 씁니다.
 def sam_env(cfg):
@@ -137,6 +138,8 @@ def folder(req):
  if 'sam_wrist_clean' in req and (req['stage']!='sam3' or req['sam_wrist_clean'] is not True):raise ValueError('Invalid wrist clean option')
  # SAM3 후 손가락 사이 빈틈 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_gap_fill' in req and (req['stage']!='sam3' or req['sam_gap_fill'] is not True):raise ValueError('Invalid gap fill option')
+ # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
+ if 'sam_shadow_cut' in req and (req['stage']!='sam3' or req['sam_shadow_cut'] is not True):raise ValueError('Invalid shadow cut option')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
@@ -297,8 +300,8 @@ def run(p):
       if f:stack.enter_context(f)
      return stack
     empty_fill_auto(req,gpu=regain if nonlocal_state['released'] else None)
-   if req['stage']=='sam3' and result.returncode==0 and not nonlocal_state['released'] and any(req.get(k) for k in ('sam_wrist_clean','sam_gap_fill','sam_overlap_clean')):
-    # 아래 세 정리는 CPU만 씁니다. GPU 자리·SAM3 자리를 여기서 돌려줘 다음 SAM3가 바로 시작하게 합니다
+   if req['stage']=='sam3' and result.returncode==0 and not nonlocal_state['released'] and any(req.get(k) for k in ('sam_wrist_clean','sam_gap_fill','sam_overlap_clean','sam_shadow_cut')):
+    # 아래 정리들은 CPU만 씁니다. GPU 자리·SAM3 자리를 여기서 돌려줘 다음 SAM3가 바로 시작하게 합니다
     # (12-04 측정: 자리를 쥔 채 정리하면 SAM3 한 건마다 약 90초씩 다음 SAM3가 기다렸음). 성공 기록은 정리가 끝난 뒤라
     # 검수 화면은 지금처럼 정리된 마스크로 열립니다. 잠금은 열린 파일에 붙어 있어 닫으면 바로 풀립니다(SAM3 프로세스는 이미 끝남).
     give_back('SAM3 후 자동 정리(CPU, GPU 반납)')
@@ -306,6 +309,7 @@ def run(p):
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_gap_fill'):gap_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_shadow_cut'):shadow_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:
     # 최종 결과는 이미 NAS results에 검증 저장됐습니다. 작업 폴더 미러링·로컬 정리는 별도 프로세스가 이어서 합니다(상태: jobs/_nas_sync/<ep>).

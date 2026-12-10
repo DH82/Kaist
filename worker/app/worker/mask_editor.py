@@ -279,7 +279,7 @@ def _refine_note(ep,data):
   tmp=path.with_name(path.name+'.'+uuid.uuid4().hex[:6]+'.tmp');tmp.write_text(json.dumps({**data,'updated':time.time()},ensure_ascii=False));tmp.replace(path)
  except OSError:pass   # 진행 표시는 부가 기능: 실패해도 작업은 계속
 def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_of):
- """CPU 마스크 다듬기 공통: script(wrist_cut.py/gap_fill.py)를 sam-env python으로 돌려 out/<cam>_<frame>.png를 받고,
+ """CPU 마스크 다듬기 공통: script(wrist_cut.py/gap_fill.py/shadow_cut.py)를 sam-env python으로 돌려 out/<cam>_<frame>.png를 받고,
  obj 마스크로 저장합니다(edit_history kind). job_of(cam,draft,src)는 카메라별 입력 폴더를 돌려줍니다."""
  if not str(operator).strip():raise ValueError('검수자 정보가 필요합니다.')
  import re,shutil,subprocess
@@ -351,6 +351,12 @@ def wrist_clean(review,project,ep,data,operator,config,auto=False):
 def gap_fill(review,project,ep,data,operator,config,auto=False):
  return _cpu_refine(review,project,ep,data,operator,config,auto,'gap_fill','gap_fill.py',0,
                     lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')})
+# ---- 바닥 그림자 지우기 ----
+# 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크(1)에서 뺍니다(shadow_cut.py).
+# 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
+def shadow_cut(review,project,ep,data,operator,config,auto=False):
+ return _cpu_refine(review,project,ep,data,operator,config,auto,'shadow_cut','shadow_cut.py',1,
+                    lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')})
 def _auto_range(review,project,ep):
  # SAM3 직후 자동 정리(전체 프레임). 마스크 검수 대기 상태가 아니면(예: 이미 승인됨) None.
  d=review.root(project,ep)
@@ -363,6 +369,10 @@ def gap_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
  return gap_fill(review,project,ep,rng,'자동(SAM3 후 손가락 사이 빈틈 채우기)',config,auto=True)
+def shadow_auto(review,project,ep,config):
+ rng=_auto_range(review,project,ep)
+ if isinstance(rng,str):return {'skipped':rng}
+ return shadow_cut(review,project,ep,rng,'자동(SAM3 후 바닥 그림자 지우기)',config,auto=True)
 def wrist_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
@@ -424,7 +434,7 @@ def apply_fill(review,project,ep,data):
   return {'saved':len(saved),'skipped':skipped,'hand':sum(1 for _,o,_ in saved if o==1),'object':sum(1 for _,o,_ in saved if o==0)}
 
 if __name__=='__main__':
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill','wrist_auto','gap_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['frame','save','wand_source','track_source','apply_track','overlap_auto','fill_source','apply_fill','wrist_auto','gap_auto','shadow_auto']);parser.add_argument('--config',required=True);parser.add_argument('--episode',required=True)
  parser.add_argument('--cam',type=int);parser.add_argument('--obj',type=int);parser.add_argument('--frame',type=int);args=parser.parse_args()
  try:
   review,project,ep=context(args.config,args.episode)
@@ -438,6 +448,7 @@ if __name__=='__main__':
   elif args.action=='apply_fill':value=apply_fill(review,project,ep,json.load(sys.stdin))
   elif args.action=='wrist_auto':value=wrist_auto(review,project,ep,args.config)
   elif args.action=='gap_auto':value=gap_auto(review,project,ep,args.config)
+  elif args.action=='shadow_auto':value=shadow_auto(review,project,ep,args.config)
   else:
    # 저장 요청(POST /edit)의 op로 묶음 저장·픽셀 수 조회를 구분합니다(워커 서비스 경로를 늘리지 않습니다).
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None
@@ -447,6 +458,7 @@ if __name__=='__main__':
    elif op=='overlap_clean':value=overlap_clean(review,project,ep,payload,payload.get('operator',''))
    elif op=='wrist_clean':value=wrist_clean(review,project,ep,payload,payload.get('operator',''),args.config)
    elif op=='gap_fill':value=gap_fill(review,project,ep,payload,payload.get('operator',''),args.config)
+   elif op=='shadow_cut':value=shadow_cut(review,project,ep,payload,payload.get('operator',''),args.config)
    else:value=save_frame(review,project,ep,payload,payload.get('operator',''))
   print(json.dumps(value,ensure_ascii=False))
  except Exception as e:print(str(e),file=sys.stderr);sys.exit(1)
