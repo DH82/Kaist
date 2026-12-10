@@ -5,8 +5,11 @@
   피부 기준 = 손 마스크 안쪽(9px 깎은 곳)의 Lab 중앙값, 책상 그림자 기준 = 손 바로 바깥 고리(물체 마스크 제외) 중 피부 밝기의 55% 이하인 곳의 Lab 중앙값
   후보 = 손 마스크 안에서 밝기가 피부의 55% 이하이고, 색이 피부보다 책상 그림자에 더 가까운 픽셀 → 3×3 열기 → 30px 이상 덩어리
   덩어리 둘레의 반그림자(피부의 65% 이하·책상 그림자에 더 가까움)를 3px까지 더해 손 마스크에서 뺍니다.
+  가장자리 띠: 손가락 아래로 SAM3가 2~4px 넘어 잡은 가는 그림자는 위 덩어리 조건(열기·30px)에 걸러지므로,
+  손 마스크 가장자리 6px 안에서 피부의 50% 이하로 어둡고 책상 그림자에 더 가까운 픽셀을 손 바깥과 맞닿은 곳부터 이어서 뺍니다.
 손 바깥에 그림자 진 책상이 거의 없으면(손이 물체 위에 있을 때 등) 그 프레임은 건드리지 않습니다. 물체 마스크는 바뀌지 않습니다.
-(12-10 ep_20261209_014640·015606·035116 시험: 카메라 3번 초반·마지막 구간 집중 제거, 손이 조각난 프레임 0)
+(12-10 ep_20261209_014640·015606·035116 시험: 카메라 3번 초반·마지막 구간 집중 제거, 손이 조각난 프레임 0.
+ 가장자리 띠 추가 후 015606·035116 손 마스크 안 아주 어두운(피부 50% 이하) 픽셀 약 70~90% 감소, 분홍 천 장면도 피부 안 깎임)
 
 CLI (sam-env 등 cv2·numpy가 있는 python):
   python shadow_cut.py < {"jobs":[{"cam":0,"hand_dir":"..","object_dir":"..","color_dir":"..","from":0,"to":149}],"out":"<새 폴더>"}
@@ -28,6 +31,8 @@ CORE = 9           # 피부 기준을 잡을 때 손 마스크를 깎는 크기(
 RING_OUT, RING_IN = 15, 5   # 책상 그림자 기준을 볼 손 바깥 고리(팽창 크기)
 MIN_BG = 50        # 고리 안 그림자 진 책상이 이보다 적으면 그 프레임은 건드리지 않습니다
 L_WEIGHT = 0.4     # 색 거리에서 밝기(L) 비중
+EDGE = 6           # 가장자리 띠: 손 마스크 바깥에서 이 거리(px) 안
+EDGE_DARK = 0.50   # 가장자리 띠 밝기 기준(더 엄격)
 MIN_PX = 10        # 프레임에서 이보다 적게 바뀌면 쓰지 않습니다
 
 
@@ -60,13 +65,23 @@ def cut_frame(hand, obj, img):
     for i in range(1, n):
         if st[i, 4] >= MIN_BLOB:
             keep |= lab == i
-    if not keep.any():
-        return none
-    soft = hand & (L[..., 0] < sl * SOFT) & nearer
     grow = keep.copy()
-    for _ in range(GROW):
-        grow = ((cv2.dilate(grow.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & soft) | keep
-    return grow
+    if keep.any():
+        soft = hand & (L[..., 0] < sl * SOFT) & nearer
+        for _ in range(GROW):
+            grow = ((cv2.dilate(grow.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & soft) | keep
+    # 가장자리 띠: 손가락 아래로 SAM3가 넘어 잡은 가는 그림자. 손 바깥과 맞닿은 어두운 픽셀만 바깥쪽부터 이어서 뺍니다.
+    dist = cv2.distanceTransform(hu, cv2.DIST_L2, 3)
+    band = hand & (dist <= EDGE) & (L[..., 0] < sl * EDGE_DARK) & nearer
+    outside = ~hand
+    seed = band & (cv2.dilate(outside.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    edge = seed.copy()
+    for _ in range(EDGE):
+        nxt = (cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & band
+        if (nxt == edge).all():
+            break
+        edge = nxt
+    return grow | edge
 
 
 def run_job(job, out_dir):
