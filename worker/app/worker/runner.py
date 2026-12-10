@@ -281,7 +281,7 @@ def run(p):
        last_update=now;previous=key
     result=proc
     proc.wait()
-   # 순서: 빈 마스크 채우기 → 손목 경계 정리 → 손가락 사이 빈틈 채우기 → 겹침 정리
+   # 순서: 빈 마스크 채우기 → 바닥 그림자 지우기 → 손목 경계 정리 → 손가락 사이 빈틈 채우기 → 겹침 정리
    # (손목을 먼저 잘라야 잘린 팔뚝 옆 빈틈이 생기고, 빈틈은 물체로만 채우므로 마지막 겹침 정리와 충돌하지 않습니다).
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_empty_fill'):
     def regain():
@@ -306,10 +306,11 @@ def run(p):
     # 검수 화면은 지금처럼 정리된 마스크로 열립니다. 잠금은 열린 파일에 붙어 있어 닫으면 바로 풀립니다(SAM3 프로세스는 이미 끝남).
     give_back('SAM3 후 자동 정리(CPU, GPU 반납)')
     print('SAM3 후 자동 정리는 CPU만 쓰므로 GPU 자리를 돌려줬습니다(다음 SAM3가 바로 시작할 수 있음).',flush=True)
+   # 손 윤곽을 먼저 확정(그림자)한 뒤 윤곽 모양을 쓰는 손목 정리·손 경계까지 물체를 채우는 빈틈 채우기, 마지막에 겹침 정리.
+   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_shadow_cut'):shadow_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_wrist_clean'):wrist_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_gap_fill'):gap_auto(req)
    if req['stage']=='sam3' and result.returncode==0 and req.get('sam_overlap_clean'):overlap_auto(req)
-   if req['stage']=='sam3' and result.returncode==0 and req.get('sam_shadow_cut'):shadow_auto(req)
    write(p/'status.json',{**status(p),'state':{0:'success',75:'waiting'}.get(result.returncode,'failed'),'returncode':result.returncode,'finished':time.time()})
    if req['stage']=='publish' and result.returncode==0:
     # 최종 결과는 이미 NAS results에 검증 저장됐습니다. 작업 폴더 미러링·로컬 정리는 별도 프로세스가 이어서 합니다(상태: jobs/_nas_sync/<ep>).

@@ -829,7 +829,7 @@ def set_gap_fill_default(data:OverlapCleanDefault,req:Request):
  return gap_fill_default()
 
 # ---- SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬) ----
-# 켜 두면 SAM3 직후(겹침 정리 다음), 손가락 사이로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크에서 뺍니다(shadow_cut.py).
+# 켜 두면 SAM3 직후(빈 마스크 채우기 다음, 손목·빈틈·겹침 정리 전), 손가락 사이로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크에서 뺍니다(shadow_cut.py).
 SHADOW_CUT_MODES={'off':'끔','on':'켬 (기본)'}
 def shadow_cut_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='shadow_cut_auto'").fetchone()
