@@ -411,6 +411,9 @@ async function hcSaveAfter(path,items){
 function hcSaveInBackground(){
  const cams=hcEditDirtyCams();if(!cams.length)return;
  const path=hcPath,frame=hcFrame,items=hcEditItems(cams),key=hcSaveKey(path,frame);
+ // 떼어 낸 수정은 이 대기열이 저장합니다. dirty를 지우지 않으면 hcShowFrame이 같은 수정을 한 번 더 저장하려다
+ // (파일이 이미 바뀌어) 실패하고 편집이 잠긴 채 원래 프레임에 머뭅니다.
+ for(const cam of cams)hcEdit.cams[cam].dirty=false;
  hcSaveQueue.pending.set(key,(hcSaveQueue.pending.get(key)||0)+1);
  hcSaveQueue.tail=hcSaveQueue.tail.then(async()=>{
   try{await hcSaveItems(path,items);await hcSaveAfter(path,items)}
