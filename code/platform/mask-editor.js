@@ -403,7 +403,9 @@ async function hcSaveEdits(){
  if(refresh)try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===hcMeta.episode)hcMeta=meta}catch(_){}
  // 저장된 마스크로 서버 이미지를 새로 받습니다. 새 이미지가 뜰 때까지는 수정한 화면을 그대로 보여 줘 깜빡임이 없습니다.
  if(ok)for(const [cam,obj,f,png] of sent)try{hcEmptySaved(cam,obj,f,await hcPngArea(png))}catch(_){}
- if(ok){hcImageRev++;await hcShowFrame(frame,true,true);if(typeof loadJobs==='function')loadJobs()}
+ // 프레임 이동 중(hcFrameAsking) 자동 저장이면 다시 불러오지 않습니다. 이동이 새 이미지를 받고, 여기서 부르면
+ // 이 프레임이 대기 이동(hcFramePending)으로 들어가 가려던 프레임을 덮어써 제자리로 돌아갑니다.
+ if(ok){hcImageRev++;if(!hcFrameAsking)await hcShowFrame(frame,true,true);if(typeof loadJobs==='function')loadJobs()}
  else hcEditControls();
  hcEnable();return ok;
 }
