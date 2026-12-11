@@ -241,7 +241,8 @@ def result_artifacts(source, cfg):
         settings = read(Path(source) / 'hands' / 'settings.json')
     except (OSError, ValueError):
         return artifacts
-    if settings.get('shape_profile'):
+    # HandQuery 피팅(2026-12-11)도 공유 형상 보정 파일이 없고, 추정한 손 형상(β)을 shape_profile_used.json에 남깁니다.
+    if settings.get('shape_profile') or str(settings.get('algorithm', '')).startswith('handquery'):
         artifacts = [a for a in artifacts if a != 'hands/hand_v1/shared_shape.pkl']
         artifacts.append('hands/hand_v1/shape_profile_used.json')
     return artifacts

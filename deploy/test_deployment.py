@@ -30,9 +30,32 @@ class WeightPathsTests(unittest.TestCase):
                     path.mkdir()
                 overrides.append(f'{key}={path}')
             result = resolve_weights(None, {}, overrides)
-            self.assertEqual(len(result), 10)
+            self.assertEqual(len(result), 11)
             self.assertEqual(result['WEIGHT_MANO_FACES'], result['WEIGHT_MANO_FACES_MONO'])
             self.assertEqual(resolve_weights(None, result), result)
+
+    def test_added_weight_is_fetched_from_nas_once(self):
+        import hashlib
+        import weights
+        with tempfile.TemporaryDirectory() as folder:
+            nas, root = Path(folder) / 'nas', Path(folder) / 'weights'
+            src = nas / 'Weight/handquery/checkpoints'
+            src.mkdir(parents=True); root.mkdir()
+            (src / 'handquery_vitb.pt').write_bytes(b'checkpoint')
+            good = {'handquery': {'handquery_vitb.pt': (10, hashlib.sha256(b'checkpoint').hexdigest())}}
+            with patch.object(weights, 'NAS_FETCH', {'handquery': {'handquery_vitb.pt': (10, '0' * 64)}}):
+                with self.assertRaises(ValueError):
+                    weights.fetch_missing(root, {}, nas, Path(folder) / 'state', log=lambda *_: None)
+            self.assertEqual(list((root / 'handquery/checkpoints').iterdir()), [])
+            with patch.object(weights, 'NAS_FETCH', good):
+                self.assertEqual(weights.fetch_missing(root, {}, nas, Path(folder) / 'state', log=lambda *_: None), {})
+                self.assertEqual((root / 'handquery/checkpoints/handquery_vitb.pt').read_bytes(), b'checkpoint')
+                (src / 'handquery_vitb.pt').unlink()   # 이미 있으면 NAS를 다시 보지 않음
+                self.assertEqual(weights.fetch_missing(root, {}, nas, Path(folder) / 'state', log=lambda *_: None), {})
+                # weight 폴더 없이 경로를 따로 지정하는 PC: 상태 폴더에 받고 변수를 돌려줌
+                (src / 'handquery_vitb.pt').write_bytes(b'checkpoint')
+                added = weights.fetch_missing(None, {}, nas, Path(folder) / 'state', log=lambda *_: None)
+                self.assertEqual(added, {'WEIGHT_HANDQUERY': str((Path(folder) / 'state/handquery/checkpoints').resolve())})
 
     def test_missing_assets_and_unknown_names_fail(self):
         with self.assertRaises(ValueError):

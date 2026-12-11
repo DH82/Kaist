@@ -207,6 +207,7 @@ def started_in_batch(request, since):
     return False
 
 
+# (2026-12-11: 18단계는 HandQuery 2D 추정으로 바뀌어 VRAM 약 2GB입니다. 아래 규칙은 그대로 둡니다.)
 # 겹쳐 실행(2026-12-03): 앞 에피소드가 HaMBA를 끝내고 MANO 피팅(19, VRAM 약 3GB)에 들어가면
 # 다음 에피소드 1개의 3D 복원 준비·3D 복원(VRAM 약 13GB)을 함께 시작합니다. 다음 에피소드의 MANO 피팅(HaMBA, 13~21GB)은
 # 앞 에피소드의 MANO 피팅이 끝난 뒤에만 시작하므로 HaMBA와 3D 복원은 겹치지 않습니다. KAIST_BATCH_OVERLAP=0이면 예전처럼 1개씩.

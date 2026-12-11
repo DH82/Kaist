@@ -60,11 +60,13 @@ NAS의 PC 번호·그룹을 직접 정해야 하면 `--pc-id pc2 --nas-gid 65537
 | `vitpose` | ViTPose 체크포인트 폴더 | `kaist-full/PhysTwin/Mono/data_process/Hamba/_DATA/vitpose_ckpts` |
 | `hamba` | hamba.ckpt가 있는 폴더 | `kaist-full/PhysTwin/Mono/data_process/Hamba/ckpts/hamba/checkpoints` |
 | `superglue` | SuperPoint / SuperGlue weight 폴더 | `kaist-full/PhysTwin/data_process/models/weights` |
+| `handquery` | handquery_vitb.pt가 있는 폴더 (손 피팅, 2026-12-11~) | `handquery/checkpoints` |
 | `mano-faces` | mano_faces.pkl 파일 | `kaist-full/PhysTwin/data/mano_faces.pkl` |
 | `mano-faces-mono` | Mono 단계용 mano_faces.pkl(보통 `mano-faces`와 같음) | `kaist-full/PhysTwin/Mono/data/mano_faces.pkl` |
 
 - `hf-hub`에는 hub **캐시 폴더**를 줍니다. SAM3.1뿐 아니라 TRELLIS·DINOv2 캐시도 들어 있어야 하며, `.pt` 파일 하나를 지정할 수는 없습니다.
 - `mano-faces`만 지정하면 Mono 단계에도 같은 파일을 씁니다.
+- `handquery`는 이 PC에 없으면 `./start.sh`·업데이터가 NAS `Weight/handquery/checkpoints/handquery_vitb.pt`에서 받아 weight 폴더에 넣고 sha256을 확인합니다(`repro/weights.py`의 `NAS_FETCH`). `gpu/env/weights.txt`에는 넣지 않았습니다(그 파일이 바뀌면 Python 환경을 처음부터 다시 빌드함).
 - MANO v7이 쓰는 MediaPipe 손 검출 모델은 `mediapipe` 패키지(`gpu/env/hamba.lock`) 안에 있어 따로 지정하지 않습니다.
 - SAM3.1(Hugging Face 접근 승인)과 MANO(라이선스 등록)는 다시 받으려면 승인 절차가 필요합니다. weight 폴더는 지우지 않도록 주의합니다.
 

@@ -20,7 +20,7 @@
 | 일괄 실행 실패 | 한 에피소드 실패 시 전체 중단 | 실패 에피소드만 건너뜀, 업데이트 전 결과는 항상 3D부터 다시, PC 간 이관 |
 | MANO 실행 | `18_fit_hands.py` CLI (원본 그대로) | 같은 진입점, `data_process_hands.py` 최적화(CUDA graph) |
 | MANO 피팅 속도 | 프레임당 12.8–13.2 s (에피소드당 약 34분) | 프레임당 약 1.9 s (약 6.8배) |
-| MANO 알고리즘 | `mano-geometric-shared-shape-v6` | `…-v7` (손가락 시간 가중치 5e5→500, MediaPipe 크롭 재검출, 관절 ±4프레임 평활) |
+| MANO 알고리즘 | `mano-geometric-shared-shape-v6` | `…-v7` (손가락 시간 가중치 5e5→500, MediaPipe 크롭 재검출, 관절 ±4프레임 평활) → **2026-12-11부터 `handquery-multiview-mano-v1`** (4.9) |
 | MANO 보정 실패 | 멈춤 | 다른 기준 카메라·MediaPipe 재검출로 구제(`shape_rescue`) |
 | 손 형상 프로필 | — | 사람별 β 고정. NAS `settings.json`으로 PC별 켜기(PC1만)·12-03 촬영분 `User2` 자동, 다른 날짜는 실행할 때 선택(PC 기본값) — [hand-profile.md](hand-profile.md) |
 
@@ -207,6 +207,29 @@ MANO 코드가 같아도 다음 변경은 입력을 바꿔 결과에 영향을 �
 | `32cf50e`, `11222cc` | 11-19, 11-26 | 손 포인트 추적, 카메라 2 손 180° 회전 추적 → 손 마스크가 달라짐 |
 | `e86b5ab` | 11-27 | 카메라 동기화 기준을 PC 도착 시각에서 카메라 시각(`hw_timestamp_ms`)으로 변경(모든 카메라에서 쓸 수 있을 때). 11-27 데이터의 어긋난 4카메라 묶음 15.8% → 0.7% |
 | `240d164` | 11-30 | RAW 전처리에서 캘리브레이션 점검·보정 제안. 보정을 적용하면 카메라 위치가 달라짐 |
+
+### 4.9 2026-12-11 — HandQuery 방식으로 교체 (`handquery-multiview-mano-v1`)
+
+오른손 한 손 피팅(운영의 모든 실행)을 HaMBA → MediaPipe → v7 피팅에서 **HandQuery**(arXiv 2611.36369, 다시점 MANO 정점 2D 추정 + MANO 피팅)로 바꿨습니다. v7에서 검지 끝마디가 뒤로 꺾이는 문제(12-07 30개 평가: 꺾임 이상 28.7% → 2.1%) 때문입니다.
+
+| | v7 | HandQuery |
+|---|---|---|
+| 18단계 | HaMBA 손 복원(카메라별) | HandQuery 신경망: 4카메라 영상 + 승인된 손 마스크 bbox → MANO 정점 778개의 2D 위치·불확실도·가시성 |
+| 19단계 | MediaPipe 관절 + 마스크 항으로 프레임별 MANO 피팅 | 정점 2D에 MANO를 직접 맞춤(3단계 150/300/200회, 시간 평활 1e6) → v7과 같은 파일 형식으로 변환 |
+| 손 형상(β) | 에피소드별 공유 형상 보정 또는 사람별 프로필 | 에피소드 영상에서 추정. **형상 프로필은 쓰지 않음**(지정돼 있어도 무시하고 로그에 남김) |
+| 소요 시간 | 에피소드당 수 분 | 약 1~2분 (150프레임 76초, RTX 5090) |
+| 해상도 | 848×480이 아니면 늘린 사본 | 원본 그대로(카메라 내부 파라미터 사용) |
+
+- **결과 파일 구조는 그대로입니다.** `hands/hand_v1/{hand_reg.pkl, hand_reg_params.pkl, hand_reg_cidx.pkl, integrity.json}`, `hands/settings.json`, `hands/review/{mano_review.mp4, validation.json, frames/}`의 이름·키·모양·dtype이 v7과 같고(파라미터는 기준 카메라 0 좌표계의 회전행렬, `world = calibrate[0] @ (MANO + transl)`), 같은 검증(`mano_integrity`)을 통과해야 저장됩니다.
+- 달라지는 파일: `hand_v1/shared_shape.pkl`·`shared_shape.json`·`mediapipe_v7.json`, `hands/hamba/`, `hands/observations.pkl`, `hands/_runtime/`은 만들지 않습니다. 대신 `hand_v1/shape_profile_used.json`(추정한 β, `profile_id: null`)과 중간 결과 `hands/handquery/{right_pred2d.npz, scene_inputs.npz, right_mano_fit.npz, net.json, fit.json}`이 생깁니다. NAS `results`에는 `shared_shape.pkl` 대신 `shape_profile_used.json`이 저장됩니다(형상 프로필 실행과 같은 목록).
+- `gt_valid (4,21,1)`: v7은 카메라별 MediaPipe 관절 신뢰도, HandQuery는 카메라별 관절 가시성입니다.
+- 코드: `00_scripts/18_fit_hands.py`(실행·재개·계약), `00_scripts/hq_stage_worker.py`(추론·피팅·변환·검수 영상), `00_scripts/handquery/`(HandQuery 추론 코드, Apache-2.0, github.com/ReconWorldLab/handquery `e078118` 그대로). Python 환경은 기존 hamba-env를 그대로 씁니다(새 패키지 없음).
+- weight: `handquery/checkpoints/handquery_vitb.pt`(632 MB). 없으면 업데이터가 NAS `Weight/handquery/checkpoints/`에서 받습니다.
+- 양손(`--hand-side both`)은 HandQuery로 검증하지 않아 v7 경로가 그대로 남아 있습니다(운영 Worker는 항상 오른손).
+- 업데이트 전에 3D 복원까지 끝나고 MANO를 기다리던 실행은 다른 `00_scripts` 변경 때와 같이 3D 복원부터 다시 합니다.
+- 알려진 한계(12-09 100개 비교): v7 실루엣 IoU가 낮던(약 0.74) 에피소드 약 30개에서 HandQuery의 꺾임 이상 비율이 오히려 높았습니다(70~98%). 원인은 아직 확인하지 못했습니다.
+- Docker를 쓰지 않는 PC(native GPU Worker)는 `00_scripts`를 수동으로 옮기고 체크포인트를 `<dependency_root 또는 pipeline_root>/handquery/checkpoints/`에 둡니다.
+- 되돌리기: 이 커밋을 `git revert` 하고 업데이트합니다.
 
 ## 5. 관련 파일
 

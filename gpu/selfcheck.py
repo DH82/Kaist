@@ -47,6 +47,10 @@ if not RUNTIME_ONLY:
     check('3D 복원 (reconstruction_worker check)', [py['phystwin'], str(scripts / 'reconstruction_worker.py'), 'check'], cwd=phystwin)
     mono = phystwin / 'Mono'
     hamba_env = {'PYTHONPATH': f"{mono/'data_process'}:{mono/'data_process/Hamba'}:{env.get('PYTHONPATH','')}"}
+    hq_rel = 'handquery/checkpoints/handquery_vitb.pt'
+    hq_ckpt = next((b / hq_rel for b in (root, Path(json.loads((scripts / 'runtime.local.json').read_text()).get('dependency_root') or root)) if (b / hq_rel).is_file()), root / hq_rel)
+    check('HandQuery·MANO (hq_stage_worker check)', [py['hamba'], str(scripts / 'hq_stage_worker.py'), 'check', '--mono', str(mono), '--ckpt', str(hq_ckpt)], cwd=mono,
+          extra_env={'PYTHONPATH': f"{scripts}:{mono/'data_process'}:{env.get('PYTHONPATH','')}"})
     check('HaMBA·MANO (hand_stage_worker check)', [py['hamba'], str(scripts / 'hand_stage_worker.py'), 'check', '--mono', str(mono)], cwd=mono, extra_env=hamba_env)
     # 모델을 인터넷 없이 찾는지: 이름 조회가 일어나면 실패로 봅니다(2026-11-28 GitHub 504로 3D 복원이 한꺼번에 실패).
     nonet = ("import sys\n"

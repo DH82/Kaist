@@ -12,7 +12,7 @@ import sys
 import time
 
 from prepare_pc import DEFAULT_WEIGHTS, cuda_arch
-from weights import resolve_weights
+from weights import fetch_missing, resolve_weights
 from verify_source import verify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +158,10 @@ def main():
     run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'])
     verify()
     saved_weights = {} if args.weights else values
+    if not args.check:
+        # 나중에 추가된 weight(HandQuery 등)가 이 PC에 없으면 NAS Weight 폴더에서 받습니다.
+        values.update(fetch_missing(weights, saved_weights, nas, default_state / 'weights'))
+        saved_weights = saved_weights if args.weights else values
     values.update(resolve_weights(weights, saved_weights, args.weight, interactive=sys.stdin.isatty() and not args.check))
     if args.nas or values.get('NAS_MOUNT'):
         if not (nas / 'rgbd_raw').is_dir() or not (nas / 'results').is_dir():
