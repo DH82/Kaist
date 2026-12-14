@@ -315,6 +315,7 @@ async function hcWandClick(cam,p,label,stroke=null){
  const point=[p.x/e.width,p.y/e.height,label];
  if(stroke){stroke.point=point;stroke.entry=e}
  e.wand.points.push(point);hcEditRender(cam);hcEditControls();hcWandRun(cam);
+ if(label===1)hcBatchAutoRun(e);
 }
 // 점 하나를 빼고 남은 점으로 다시 분할합니다. 포함 점이 남지 않으면 그 카메라의 마법봉 작업을 지웁니다.
 function hcWandDropPoint(e,point){
@@ -341,7 +342,7 @@ function hcWandRun(cam){
  w.done=(async()=>{
   do{
    w.again=false;const sent=w.points.length;
-   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 10~20초 걸립니다.');
+   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 10~20초 걸립니다. (GPU 메모리가 모자라면 새 작업을 멈추고, 돌던 작업이 끝나는 대로 마법봉이 먼저 올라갑니다)');
    try{
     const r=await hcRequest(hcPath+'/wand',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(hcWandRequestBody(e))});
     hcEdit.wandLoaded=true;
@@ -676,7 +677,7 @@ function hcBatchRange(){
  if(!Number.isFinite(a)||a<1)a=1;if(!Number.isFinite(b)||b>n)b=n;if(a>n)a=n;if(b<1)b=1;if(a>b)[a,b]=[b,a];
  return [a-1,b-1];
 }
-async function hcBatchRun(){
+async function hcBatchRun(auto=false){
  if(hcBatch.running||hcEdit.saving||hcBusy)return;
  const blocked=hcEditBlocked();if(blocked){hcWandMessage(blocked,true);return}
  const e=hcWandEntry();
@@ -691,7 +692,7 @@ async function hcBatchRun(){
  // 이름은 대상별 이름(손 = hand, 물체 = 이 에피소드의 SAM3 프롬프트)을 씁니다.
  const text=String(hcEdit.names[obj]||(obj===1?'hand':'')).trim();
  if(!text){hcWandMessage(objName+' 이름을 물체 이름 칸에 입력한 뒤 일괄 적용하세요. 일괄 적용은 이름으로 대상을 찾은 결과만 저장합니다.',true);return}
- if(!await hcAsk('빈 '+objName+' 마스크 프레임 채우기','카메라 '+(cam+1)+' · '+objName+' 마스크\n프레임 '+(from+1)+'~'+(to+1)+' 중 마스크가 비어 있는(없거나 '+minPx+'px 미만) 프레임에, 현재 마법봉 점 '+points.length+'개'+(text?' + 이름 "'+text+'"':'')+'로 SAM3 분할을 일괄 적용하고 바로 저장합니다.\n\n· "'+text+'"(으)로 찾은 결과만 저장합니다. 이름으로 못 찾아 클릭만으로 분할된 프레임, 결과가 '+otherName+' 마스크와 대부분 겹치는 프레임은 건너뜁니다.\n· '+minPx+'px 미만으로 남은 잡음은 새 결과로 바꿉니다. 그 이상 마스크가 있는 프레임은 바꾸지 않습니다.\n· 프레임 '+(ref+1)+'(점을 찍은 프레임)에서 시작해 앞뒤로 이어 갑니다. '+objName+'이 움직여도 따라가도록 '+HC_CHAIN_GAP+'프레임 안의 이웃 마스크(원래 있거나 방금 채운 것) 안쪽으로 점을 옮겨 찍고, 그 마스크와 겹치지 않는 결과(다른 '+objName+'일 수 있음)는 건너뜁니다.\n· 이웃 마스크가 없는 프레임은 지금 찍은 점을 같은 화면 위치로 씁니다. 결과를 꼭 넘겨 보며 확인하세요.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
+ if(!auto&&!await hcAsk('빈 '+objName+' 마스크 프레임 채우기','카메라 '+(cam+1)+' · '+objName+' 마스크\n프레임 '+(from+1)+'~'+(to+1)+' 중 마스크가 비어 있는(없거나 '+minPx+'px 미만) 프레임에, 현재 마법봉 점 '+points.length+'개'+(text?' + 이름 "'+text+'"':'')+'로 SAM3 분할을 일괄 적용하고 바로 저장합니다.\n\n· "'+text+'"(으)로 찾은 결과만 저장합니다. 이름으로 못 찾아 클릭만으로 분할된 프레임, 결과가 '+otherName+' 마스크와 대부분 겹치는 프레임은 건너뜁니다.\n· '+minPx+'px 미만으로 남은 잡음은 새 결과로 바꿉니다. 그 이상 마스크가 있는 프레임은 바꾸지 않습니다.\n· 프레임 '+(ref+1)+'(점을 찍은 프레임)에서 시작해 앞뒤로 이어 갑니다. '+objName+'이 움직여도 따라가도록 '+HC_CHAIN_GAP+'프레임 안의 이웃 마스크(원래 있거나 방금 채운 것) 안쪽으로 점을 옮겨 찍고, 그 마스크와 겹치지 않는 결과(다른 '+objName+'일 수 있음)는 건너뜁니다.\n· 이웃 마스크가 없는 프레임은 지금 찍은 점을 같은 화면 위치로 씁니다. 결과를 꼭 넘겨 보며 확인하세요.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
  if(!await hcEditResolve('일괄 적용'))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.stop=false;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
@@ -1080,7 +1081,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&hcShadowPv.open&&!d
 // 일괄 프레임 구간(비우면 전체)의 이 카메라 손/물체 마스크를 기존 마스크가 있어도 모두 새 결과로 교체합니다
 // (추적 결과가 빈 프레임은 빈 마스크로). 이전 마스크는 워커 edit_history에 보관됩니다.
 // forward=true: 클릭한 프레임부터 구간 끝까지만(정방향) 교체합니다. 이전 프레임은 그대로 둡니다.
-async function hcTrackRun(forward){
+async function hcTrackRun(forward,auto=false){
  if(hcBatch.running||hcEdit.saving||hcBusy)return;
  const blocked=hcEditBlocked();if(blocked){hcWandMessage(blocked,true);return}
  const e=hcWandEntry();
@@ -1091,7 +1092,7 @@ async function hcTrackRun(forward){
  if(String(obj)!==$('hcEditObj').value){hcWandMessage('마스크 수정 대상이 바뀌었습니다. 지금 대상으로 마법봉을 다시 클릭하세요.',true);return}
  const range=hcBatchRange(),to=range[1],from=forward?body.frame:range[0],label=forward?'현재 프레임 이후 일괄 교체':'전체 프레임 일괄 교체';
  if(body.frame<range[0]&&!forward||body.frame>to){hcWandMessage('클릭한 프레임('+(body.frame+1)+')이 일괄 프레임 구간('+(range[0]+1)+'~'+(to+1)+') 안에 있어야 합니다.',true);return}
- if(!await hcAsk(label,'카메라 '+(body.cam+1)+' · '+objName+' 마스크 '+label+'\n(마스크 수정 대상: '+objName+' — 다른 대상의 마스크는 바뀌지 않습니다)\n\n프레임 '+(body.frame+1)+'의 마법봉 결과(노란 영역)를 시작점으로 SAM3가 '+(forward?'다음 프레임들을':'앞뒤 프레임을')+' 따라가며, 프레임 '+(from+1)+'~'+(to+1)+'('+(to-from+1)+'개)의 '+objName+' 마스크를 모두 새 결과로 바꿉니다.'+(forward&&from>0?' 프레임 1~'+from+'은 바꾸지 않습니다.':'')+'\n\n· 기존 마스크가 있어도 교체합니다. 추적에서 '+objName+'이 안 보인 프레임은 빈 마스크가 됩니다.\n· 이전 마스크는 수정 이력에 보관됩니다.\n· 프레임 수에 따라 수십 초~몇 분 걸립니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
+ if(!auto&&!await hcAsk(label,'카메라 '+(body.cam+1)+' · '+objName+' 마스크 '+label+'\n(마스크 수정 대상: '+objName+' — 다른 대상의 마스크는 바뀌지 않습니다)\n\n프레임 '+(body.frame+1)+'의 마법봉 결과(노란 영역)를 시작점으로 SAM3가 '+(forward?'다음 프레임들을':'앞뒤 프레임을')+' 따라가며, 프레임 '+(from+1)+'~'+(to+1)+'('+(to-from+1)+'개)의 '+objName+' 마스크를 모두 새 결과로 바꿉니다.'+(forward&&from>0?' 프레임 1~'+from+'은 바꾸지 않습니다.':'')+'\n\n· 기존 마스크가 있어도 교체합니다. 추적에서 '+objName+'이 안 보인 프레임은 빈 마스크가 됩니다.\n· 이전 마스크는 수정 이력에 보관됩니다.\n· 프레임 수에 따라 수십 초~몇 분 걸립니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':'')))return;
  if(!await hcEditResolve(label))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.track=true;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
@@ -1120,4 +1121,36 @@ async function hcTrackRun(forward){
   hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();
  }
  hcEditControls();hcWandMessage(summary,error);
+}
+// ---- 클릭 후 바로 실행 ----
+// '클릭 후 바로 실행'을 고르면 마법봉으로 포함할 곳을 클릭했을 때 노란 결과 확인·버튼·확인창 없이,
+// 분할이 끝나는 대로 고른 일괄 작업(빈 마스크 채우기 / 전체 프레임 교체 / 현재 프레임 이후만 교체)을 시작합니다.
+// '기본값으로'를 켜 두면 고른 값을 이 브라우저에 저장해 다음에 검수 화면을 열 때도 그대로 씁니다.
+const HC_BATCH_AUTO_KEY='kaistHcBatchAuto',HC_BATCH_AUTO_NAMES={empty:'빈 마스크 프레임만 채우기',all:'전체 프레임 교체',forward:'현재 프레임 이후만 교체'};
+function hcBatchAutoMode(){const v=$('hcBatchAuto').value;return HC_BATCH_AUTO_NAMES[v]?v:'off'}
+function hcBatchAutoSave(){
+ try{if($('hcBatchAutoDefault').checked)localStorage.setItem(HC_BATCH_AUTO_KEY,$('hcBatchAuto').value);else localStorage.removeItem(HC_BATCH_AUTO_KEY)}catch(_){}
+}
+function hcBatchAutoShow(){
+ const mode=hcBatchAutoMode();$('hcBatchAuto').classList.toggle('hcBatchAutoOn',mode!=='off');
+ if(mode!=='off')hcWandMessage('클릭 후 바로 실행: '+HC_BATCH_AUTO_NAMES[mode]+' · 마법봉으로 대상을 클릭하면 결과 확인 없이 바로 시작합니다.');
+}
+(()=>{let saved=null;try{saved=localStorage.getItem(HC_BATCH_AUTO_KEY)}catch(_){}
+ if(saved&&HC_BATCH_AUTO_NAMES[saved]){$('hcBatchAuto').value=saved;$('hcBatchAutoDefault').checked=true}
+ else if(saved==='off')$('hcBatchAutoDefault').checked=true;
+ $('hcBatchAuto').classList.toggle('hcBatchAutoOn',hcBatchAutoMode()!=='off');
+})();
+$('hcBatchAuto').onchange=()=>{hcBatchAutoSave();hcBatchAutoShow()};
+$('hcBatchAutoDefault').onchange=hcBatchAutoSave;
+async function hcBatchAutoRun(e){
+ const mode=hcBatchAutoMode();if(mode==='off'||!e?.wand||e.wand.autoQueued)return;
+ if(hcBatch.running||hcEdit.saving||hcBusy)return;
+ const w=e.wand;w.autoQueued=true;
+ hcWandMessage('클릭 후 바로 실행 · '+HC_BATCH_AUTO_NAMES[mode]+' · 분할이 끝나는 대로 시작합니다…');
+ // 분할 중에 점을 더 찍으면 마지막 결과까지 기다립니다.
+ try{while(w.busy)await w.done}catch(_){}
+ if(hcEdit.cams[e.cam]!==e||e.wand!==w||hcBatchAutoMode()!==mode)return;
+ if(!w.mask)return;  // 분할 실패: 이유는 이미 표시했습니다.
+ if(mode==='empty')await hcBatchRun(true);
+ else await hcTrackRun(mode==='forward',true);
 }

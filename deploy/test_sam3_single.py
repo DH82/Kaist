@@ -193,3 +193,35 @@ class YieldLastSlotToSam3(unittest.TestCase):
         q.close()
         self.assertIsNotNone(self.take())                  # 표시가 꺼지면 바로 잡음
         t1.close()
+
+class WandFirst(unittest.TestCase):
+    """마법봉 우선: 마법봉이 GPU 메모리를 기다리는 동안 새 GPU 단계·SAM3는 시작하지 않고, 표시가 꺼지면 바로 시작합니다."""
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / 'worker/app/worker'))
+        import gpu_slots
+        self.g = gpu_slots
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lock = self.tmp / 'gpu.lock'
+        os.environ['KAIST_GPU_SLOTS'] = '2'
+        os.environ['KAIST_SAM3_SLOTS'] = '1'
+        self.addCleanup(os.environ.pop, 'KAIST_SAM3_SLOTS', None)
+
+    def test_new_gpu_work_waits_for_wand(self):
+        hold = self.g.wait_wand(self.lock)
+        self.assertTrue(hold and self.g.wand_waiting(self.lock))
+        self.assertEqual(self.g.acquire(self.lock, block=False), (None, None))   # 빈 자리가 있어도 시작하지 않음
+        got = []
+        import threading
+        th = threading.Thread(target=lambda: got.append(self.g.acquire_sam(self.lock, poll=0.2)), daemon=True)
+        th.start()
+        time.sleep(0.8)
+        self.assertFalse(got)                                                   # SAM3도 기다림
+        hold.close()
+        self.assertFalse(self.g.wand_waiting(self.lock))
+        th.join(3)
+        self.assertTrue(got and got[0])                                         # 표시가 꺼지면 바로 시작
+        got[0].close()
+        f, _ = self.g.acquire(self.lock, block=False)
+        self.assertIsNotNone(f)
+        f.close()

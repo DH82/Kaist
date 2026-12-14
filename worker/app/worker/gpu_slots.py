@@ -13,6 +13,10 @@ SAM3 전용 제한: RTX 4090(24GB)에서는 SAM3 두 개가 함께 돌면 메모
 RTX 5090(32GB)은 SAM3 2개까지 함께 실행하되, 검수 화면의 마법봉(SAM3.1, 약 7GB)이 그 두 자리 중 마지막 자리를 함께 씁니다.
 SAM3 2개(약 25GB)가 돌면 마법봉이 들어갈 메모리가 없기 때문입니다. 마법봉이 떠 있는 동안은 SAM3가 1개만 실행되고,
 SAM3 2개가 도는 중에 마법봉을 누르면 '마법봉 대기' 표시(WANT_BYTE 잠금)가 켜져 다음 SAM3가 마지막 자리를 비워 둡니다.
+
+마법봉 우선(GPU 메모리): 검수 화면의 마법봉이 GPU 메모리(또는 SAM 자리)를 기다리는 동안에는 'GPU 마법봉 우선' 표시
+(WAND_WAIT_BYTE 잠금)가 켜지고, 그동안 새 GPU 단계(SAM3·추적·3D 복원·MANO 등)는 시작하지 않고 기다립니다.
+이미 돌고 있는 작업은 끝까지 실행하며, 그 작업이 끝나 메모리가 비면 마법봉이 가장 먼저 올라갑니다.
 """
 import errno,fcntl,os,struct,subprocess,time
 from pathlib import Path
@@ -22,12 +26,13 @@ def slot_count():
     except ValueError:return 2
 SAM_BYTE=1024   # GPU 슬롯이 쓰는 바이트(0..)와 겹치지 않는 자리
 WANT_BYTE=2048  # 마법봉이 SAM 자리를 기다리는 중이라는 표시
+WAND_WAIT_BYTE=2049  # 마법봉이 GPU 메모리를 기다리는 중: 새 GPU 단계는 시작하지 않습니다(마법봉 우선)
 CPU_BYTE=3072   # GPU를 쓰지 않는 무거운 단계(RAW 전처리) 자리. GPU 슬롯과 따로 셉니다.
 def _byte_lock(f,byte):fcntl.fcntl(f,F_OFD_SETLK,struct.pack('hhqqi4x',fcntl.F_WRLCK,os.SEEK_SET,byte,1,0))
 def _try(path,slot,sam=False):
     f=Path(path).open('a')
     try:
-        if sam:_byte_lock(f,slot if slot==WANT_BYTE else SAM_BYTE+slot)
+        if sam:_byte_lock(f,slot if slot in (WANT_BYTE,WAND_WAIT_BYTE) else SAM_BYTE+slot)
         elif slot==0:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         else:_byte_lock(f,slot-1)
         return f
@@ -84,6 +89,9 @@ def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0):
         for slot in range(slot_count()):
             f=_try(path,slot)
             if not f:continue
+            # 마법봉이 GPU 메모리를 기다리는 중이면 새 GPU 단계는 시작하지 않습니다(마법봉 우선).
+            if wand_waiting(path):
+                f.close();yielded=True;break
             if yield_to_sam and not _other_slot_free(path,slot) and sam_needs_slot(path):
                 now=time.monotonic()
                 if last_since is None:last_since=now
@@ -129,9 +137,12 @@ def acquire_sam(path,uuid=None,poll=3.0,waiting=None):
     if not limit:return None
     while True:
         # 마법봉이 자리를 기다리는 중이면 마법봉과 함께 쓰는 마지막 자리는 비워 둡니다.
-        for i in range(limit-1 if limit>1 and wand_wanted(path) else limit):
+        # 마법봉이 GPU 메모리를 기다리는 중이면 새 SAM3는 시작하지 않습니다(마법봉 우선).
+        for i in range(0 if wand_waiting(path) else limit-1 if limit>1 and wand_wanted(path) else limit):
             f=_try(path,i,sam=True)
-            if f:return f
+            if f:
+                if wand_waiting(path):f.close();break  # 잡는 사이 마법봉이 기다리기 시작함
+                return f
         if waiting:waiting();waiting=None
         time.sleep(poll)
 def acquire_wand(path,uuid=None):
@@ -144,5 +155,12 @@ def want_wand(path):
     return _try(path,WANT_BYTE,sam=True)
 def wand_wanted(path):
     f=_try(path,WANT_BYTE,sam=True)
+    if f:f.close()
+    return f is None
+def wait_wand(path):
+    """'GPU 마법봉 우선' 표시를 켭니다. 켜져 있는 동안 새 GPU 단계·SAM3는 시작하지 않습니다. 돌려준 파일을 닫으면 꺼집니다."""
+    return _try(path,WAND_WAIT_BYTE,sam=True)
+def wand_waiting(path):
+    f=_try(path,WAND_WAIT_BYTE,sam=True)
     if f:f.close()
     return f is None

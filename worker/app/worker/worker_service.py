@@ -198,6 +198,9 @@ WAND_IDLE=int(os.environ.get('KAIST_WAND_IDLE','180'))
 # 마법봉(SAM3.1)을 띄우기 위해 남아 있어야 하는 GPU 메모리(MiB). KAIST_WAND_MIN_FREE_MB로 조정합니다.
 WAND_MIN_FREE_MB=int(os.environ.get('KAIST_WAND_MIN_FREE_MB','8192'))
 WAND_WANT_SECONDS=600
+# 마법봉 우선: GPU 메모리(또는 SAM 자리)가 모자라면 바로 거절하지 않고, 새 GPU 작업 시작을 멈춘 채 이 시간(초)까지
+# 돌던 작업이 끝나 메모리가 비기를 기다렸다가 마법봉을 띄웁니다. KAIST_WAND_WAIT로 조정합니다(0=예전처럼 바로 거절).
+WAND_WAIT=int(os.environ.get('KAIST_WAND_WAIT','240'))
 def gpu_free_mb(uuid=None):
     try:
         out=subprocess.check_output(['nvidia-smi','--query-gpu=uuid,memory.free','--format=csv,noheader,nounits'],text=True,timeout=10)
@@ -226,33 +229,47 @@ class Wand:
         self.proc=None
         if self.gpu:
             self.gpu.close();self.gpu=None
-    def _sam_unit(self,cfg):
+    def _sam_unit(self,cfg,path):
         # RTX 5090처럼 SAM3를 2개까지 함께 돌리는 GPU: 마법봉이 그중 한 자리를 씁니다(gpu_slots 설명 참고).
         # SAM3 2개가 이미 돌고 있으면 '마법봉 대기' 표시를 켜 두어, 하나가 끝난 뒤 다음 SAM3가 그 자리를 채우지 않게 합니다.
+        # 돌려주는 값: 자리를 잡았거나 자리가 필요 없는 GPU면 True.
         from gpu_slots import acquire_wand,want_wand
-        path=WORKER_ROOT/'gpu_4090_a.lock'
+        if self.gpu:return True
         shared,unit=acquire_wand(path,cfg.get('gpu_uuid'))
         if shared and not unit:
             self.want=self.want or want_wand(path);self.want_at=time.monotonic()
-            raise HTTPException(409,'SAM3 작업 2개가 함께 실행 중이라 지금은 마법봉을 쓸 수 없습니다. 하나가 끝나면 그 자리를 마법봉용으로 10분 동안 비워 두니, 잠시 뒤 다시 눌러 주세요.')
-        self.gpu=unit;self._unwant()
+            return False
+        self.gpu=unit;self._unwant();return True
     def _unwant(self):
         if self.want:self.want.close();self.want=None
     def _start(self,cfg):
-        self._sam_unit(cfg)
-        # 다른 GPU 작업이 돌고 있는지가 아니라, 남은 GPU 메모리로 판단합니다.
-        # (MANO 등은 메모리를 적게 써서, 작업 중에도 마법봉을 함께 쓸 수 있습니다.)
-        free=gpu_free_mb(cfg.get('gpu_uuid'))
-        if free is not None and free<WAND_MIN_FREE_MB:
-            self._stop()
-            raise HTTPException(409,f'GPU 메모리가 부족해 마법봉을 쓸 수 없습니다. (남은 메모리 {free/1024:.1f}GB, 필요 {WAND_MIN_FREE_MB/1024:.0f}GB 이상) 브러시를 쓰거나 작업이 끝난 뒤 다시 시도하세요.')
-        env,cwd=self._env(cfg)
-        log=(WORKER_ROOT/'sam_wand.log').open('ab')
-        self.proc=subprocess.Popen([env['KP_PY_SAM3'],str(WORKER_ROOT/'sam_wand_server.py')],cwd=cwd,env=env,
-                                   stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
-        ready=self.proc.stdout.readline()
-        if not ready.strip().startswith('{"ready"'):
-            self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
+        # 마법봉 우선: 마법봉이 뜰 때까지 'GPU 마법봉 우선' 표시를 켜 새 GPU 작업(SAM3·추적·3D 복원·MANO)이 시작하지 않게
+        # 막고, 돌던 작업이 끝나 자리·메모리가 비는 대로 마법봉을 띄웁니다. 돌던 작업은 끊지 않습니다.
+        # 다른 GPU 작업이 돌고 있는지가 아니라, 남은 GPU 메모리로 판단합니다(MANO 등은 메모리를 적게 써서 함께 쓸 수 있습니다).
+        from gpu_slots import wait_wand
+        path=WORKER_ROOT/'gpu_4090_a.lock'
+        deadline=time.monotonic()+WAND_WAIT;hold=wait_wand(path)
+        try:
+            while True:
+                slot=self._sam_unit(cfg,path)
+                free=gpu_free_mb(cfg.get('gpu_uuid')) if slot else None
+                if slot and (free is None or free>=WAND_MIN_FREE_MB):break
+                if time.monotonic()>=deadline:
+                    self._stop()
+                    if not slot:raise HTTPException(409,'SAM3 작업 2개가 함께 실행 중이라 지금은 마법봉을 쓸 수 없습니다. 하나가 끝나면 그 자리를 마법봉용으로 10분 동안 비워 두니, 잠시 뒤 다시 눌러 주세요.')
+                    raise HTTPException(409,f'GPU 메모리가 부족해 마법봉을 쓸 수 없습니다. (남은 메모리 {free/1024:.1f}GB, 필요 {WAND_MIN_FREE_MB/1024:.0f}GB 이상)'+
+                                        (f' {WAND_WAIT}초 동안 새 GPU 작업을 멈추고 기다렸지만 돌던 작업이 끝나지 않았습니다.' if WAND_WAIT else '')+' 브러시를 쓰거나 잠시 뒤 다시 시도하세요.')
+                time.sleep(2)
+            # 모델이 GPU에 다 올라갈 때까지(10~20초) 표시를 유지해, 그 사이 새 작업이 메모리를 먼저 잡지 않게 합니다.
+            env,cwd=self._env(cfg)
+            log=(WORKER_ROOT/'sam_wand.log').open('ab')
+            self.proc=subprocess.Popen([env['KP_PY_SAM3'],str(WORKER_ROOT/'sam_wand_server.py')],cwd=cwd,env=env,
+                                       stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
+            ready=self.proc.stdout.readline()
+            if not ready.strip().startswith('{"ready"'):
+                self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
+        finally:
+            if hold:hold.close()
     def segment(self,cfg,request):
         return self.call(cfg,request)
     def call(self,cfg,request,fresh=False,stop_after=False):
