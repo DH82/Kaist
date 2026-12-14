@@ -1022,7 +1022,7 @@ def launch(data:Launch,req:Request):
  try:return _launch(data,req)
  except RunLimitFull as e:
   if data.mode!='pipeline' or data.prep:raise
-  return run_queue_add(data,req,e.detail)
+  return run_queue_added(run_queue_add(data,req,e.detail),e)
 
 def _launch(data,req,bypass_limit=False,from_queue=None):
  """bypass_limit: SAM3 연속 모드 대기열(cont_tick)에서만 True. PC당 동시 실행 한도를 적용하지 않습니다.
@@ -1070,6 +1070,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
   # RAW 전처리 일괄 실행(prep)은 한도와 무관하게 시작합니다. 실제 GPU 동시 계산은 GPU PC의 GPU 슬롯이 2개로 제한합니다.
   # 한도 초과는 나머지 검사(입력·RAW·NAS 확인)를 모두 마친 뒤 알립니다. /api/run은 이 경우 실행 대기열에 넣습니다.
   limit_full=running_here>=MAX_PARALLEL_RUNS and not data.prep and not bypass_limit
+  # 새치기 막기: 이 PC의 실행 대기열에 기다리는 작업이 있으면 자리가 비어 있어도 그 뒤에 줄을 섭니다(누른 순서대로 시작).
+  ahead=data.mode=='pipeline' and not data.prep and not bypass_limit and from_queue is None and run_queue_waiting_on(data.worker_id)
   if data.mode=='pipeline':
    for other_wid,_,other_dag in active_dags():
     if other_wid==data.worker_id:continue
@@ -1125,6 +1127,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
     elif sc['dark']!=SHADOW_DARK_DEFAULT:conf['sam_shadow_dark']=sc['dark']
   hand_choice=hand_profile_choice(data.episode_id,data.hand_profile) if data.mode=='pipeline' else None
   if limit_full:raise RunLimitFull(409,f'선택한 PC에서 이미 {running_here}개 작업이 실행 중입니다. (최대 {MAX_PARALLEL_RUNS}개 동시 실행)')
+  if ahead:
+   e=RunLimitFull(409,f'선택한 PC의 실행 대기열에 먼저 기다리는 작업이 {ahead}개 있습니다.');e.ahead=True;raise e
   if hand_choice is not None:
    # 손 형상 선택을 RAW 지정(NAS control/hand_profiles/assign)에 남깁니다. Worker가 손 단계에서 읽습니다.
    try:hand_shape.apply_choice(data.episode_id,hand_choice,access.user(req)['name'])
@@ -2277,7 +2281,7 @@ def retry_job(data:RetryJob,req:Request):
  q=run_queue_view()['retries'].get(data.run_id)
  if q:return {'queued':True,'already':True,'id':q['id'],'position':q['position'],'raw_episode':q['episode'],'kind':'retry'}
  try:return _retry_job(data,req)
- except RunLimitFull as e:return run_queue_add(data,req,e.detail,kind='retry',episode=e.episode,worker_id=dag_worker(data.dag_id))
+ except RunLimitFull as e:return run_queue_added(run_queue_add(data,req,e.detail,kind='retry',episode=e.episode,worker_id=dag_worker(data.dag_id)),e)
 
 def _retry_job(data,req,from_queue=None):
  guard(req)
@@ -2309,6 +2313,9 @@ def _retry_job(data,req,from_queue=None):
   if not failed or failed[0]['task_id']!=data.stage:raise HTTPException(409,'현재 실패 단계가 변경됐습니다. 새로고침하세요.')
   if limit_full:
    e=RunLimitFull(409,f'이 PC에서 이미 {MAX_PARALLEL_RUNS}개 작업이 실행 중입니다.');e.episode=ep;raise e
+  # 새치기 막기: 이 PC의 실행 대기열에 기다리는 작업이 있으면 그 뒤에 줄을 섭니다(_launch와 같음).
+  if from_queue is None and (n_ahead:=run_queue_waiting_on(wid)):
+   e=RunLimitFull(409,f'이 PC의 실행 대기열에 먼저 기다리는 작업이 {n_ahead}개 있습니다.');e.episode=ep;e.ahead=True;raise e
   start=data.stage
   # 추적 뒤 단계(3D 복원 등)가 실패했는데 추적 입력이 예전 마스크 기준이면, 실패 단계만 다시 해도 같은 오류가 반복됩니다.
   # 마스크 승인 확인 단계부터 다시 돌려 새 마스크로 추적·추적 검수·3D 복원을 이어서 진행합니다.
@@ -4078,6 +4085,15 @@ def run_queue_db():
 def run_queue_waiting_eps(exclude=None):
  with run_queue_db() as c:return {r[0] for r in c.execute("SELECT raw_episode FROM run_queue WHERE state='waiting' AND id IS NOT ?",(exclude,))}
 
+def run_queue_waiting_on(wid):
+ """그 PC의 실행 대기열에서 기다리는 항목 수. 0이 아니면 새로 누른 실행·다시 실행도 대기열 뒤에 넣습니다(새치기 막기)."""
+ with run_queue_db() as c:return c.execute("SELECT COUNT(*) FROM run_queue WHERE state='waiting' AND worker_id=?",(wid,)).fetchone()[0]
+
+def run_queue_added(res,e):
+ """대기열에 넣은 뒤: 먼저 기다리는 작업 때문에 넣은 것이면(ahead) 표시하고, 자리가 있으면 바로 시작하도록 확인을 돌립니다."""
+ if getattr(e,'ahead',False):res['ahead']=True
+ run_queue_kick();return res
+
 def run_queue_view():
  """화면 표시용: 대기 중인 항목을 PC별 순서와 함께. launches={RAW: 정보}, retries={run_id: 정보}, items=[정보...]"""
  with run_queue_db() as c:rows=c.execute("SELECT id,raw_episode,operator,worker_id,payload,created,kind FROM run_queue WHERE state='waiting' ORDER BY id").fetchall()
@@ -4131,22 +4147,28 @@ def run_queue_running(wid,ignore_sam=False):
  return n
 
 def run_queue_tick():
+ """기다리는 항목을 PC별로 넣은 순서대로 확인해, 시작할 수 있는 것을 시작합니다. 새로 누른 실행도 기다리는 항목이 있으면
+ 대기열 뒤에 들어오므로(run_queue_waiting_on) 대기열 작업과 일반 실행은 누른 순서대로 시작합니다.
+ 앞 항목이 SAM3 단계 실행 때문에 못 시작해도, 그 실행을 세지 않는 SAM3 뒤 단계 다시 실행은 기다리지 않고 시작합니다(run_holds_slot)."""
  if not _runq_lock.acquire(blocking=False):return
  try:
   with run_queue_db() as c:
-   heads=c.execute("SELECT * FROM run_queue WHERE state='waiting' AND id IN (SELECT MIN(id) FROM run_queue WHERE state='waiting' GROUP BY worker_id)").fetchall()
-  for row in heads:
+   rows=c.execute("SELECT * FROM run_queue WHERE state='waiting' ORDER BY id").fetchall()
+  counts={}   # (PC, SAM3 단계 실행을 세지 않는지) → 동시 실행 수. 하나 시작하면 그 PC는 다시 셉니다.
+  for row in rows:
+   # SAM3 뒤 단계 다시 실행(추적 등)은 SAM3 단계 실행을 세지 않습니다(run_holds_slot).
+   ign=row['kind']=='retry' and after_sam(json.loads(row['payload']).get('stage'))
+   key=(row['worker_id'],ign)
    try:
-    # SAM3 뒤 단계 다시 실행(추적 등)은 SAM3 단계 실행을 세지 않습니다(run_holds_slot).
-    ign=row['kind']=='retry' and after_sam(json.loads(row['payload']).get('stage'))
-    if run_queue_running(row['worker_id'],ignore_sam=ign)>=MAX_PARALLEL_RUNS:continue
+    if key not in counts:counts[key]=run_queue_running(row['worker_id'],ignore_sam=ign)
    except Exception as e:
-    print('실행 대기열: 실행 수 확인 실패(다음에 다시):',e,flush=True);continue
+    print('실행 대기열: 실행 수 확인 실패(다음에 다시):',e,flush=True);counts[key]=MAX_PARALLEL_RUNS
+   if counts[key]>=MAX_PARALLEL_RUNS:continue
    tok=access.login(row['operator'],row['role'])
    try:
     if row['kind']=='retry':res=_retry_job(RetryJob(**json.loads(row['payload'])),internal_request(tok),from_queue=row['id']);res['run_id']=json.loads(row['payload'])['run_id']
     else:res=_launch(Launch(**json.loads(row['payload'])),internal_request(tok),from_queue=row['id'])
-   except RunLimitFull:continue               # 그 사이 자리가 다시 찼음
+   except RunLimitFull:counts[key]=MAX_PARALLEL_RUNS;continue   # 그 사이 자리가 다시 찼음
    except HTTPException as e:
     if e.status_code==503:continue           # 업데이트 대기 중: 끝나면 이어서
     with run_queue_db() as c:c.execute("UPDATE run_queue SET state='failed',error=? WHERE id=?",(str(e.detail)[:500],row['id']))
@@ -4158,6 +4180,7 @@ def run_queue_tick():
    with run_queue_db() as c:
     c.execute("UPDATE run_queue SET state='started',run_id=?,error=NULL WHERE id=?",(res['run_id'],row['id']))
     c.execute('INSERT INTO ui_audit VALUES(?,?,?)',(time.time(),row['operator'],f"run queue start {row['kind']} {row['raw_episode']} {res['run_id']}"))
+   for k in [k for k in counts if k[0]==row['worker_id']]:del counts[k]
  finally:_runq_lock.release()
 
 @contextmanager
