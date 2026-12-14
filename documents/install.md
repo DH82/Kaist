@@ -6,7 +6,7 @@ GPU PC 한 대에 UI·Airflow·PostgreSQL·GPU Worker 네 서비스를 Docker로
 
 | 항목 | 조건 |
 |---|---|
-| OS | Linux x86_64 (Ubuntu 기준) |
+| OS | Linux x86_64 (Ubuntu 기준). Windows 11은 WSL2로: [Windows 설치](install-windows.md) |
 | GPU | `nvidia-smi`가 동작하는 NVIDIA GPU, CUDA 12.8 지원 드라이버. 기준: RTX 4090 (RTX 5090도 지원) |
 | Docker | Docker Engine, Compose v2(`up --wait` 지원), NVIDIA Container Toolkit. 없으면 아래 2절 |
 | 저장소(NAS) | `/mnt/kaist-data`에 NFS로 마운트되어 있으면 자동 사용. 없으면 로컬 `data/rgbd_raw`, `data/results`를 만듦. 다른 위치는 `--nas` |

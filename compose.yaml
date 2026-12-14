@@ -145,6 +145,8 @@ services:
         HOST_UID: ${HOST_UID:?run ./start.sh first}
         # GPU 세대(compute capability). prepare_pc.py가 nvidia-smi로 채웁니다. 예: 4090=8.9
         TORCH_CUDA_ARCH_LIST: ${TORCH_CUDA_ARCH_LIST:-8.9}
+        # Windows(WSL2) PC면 start.sh가 1로 둡니다(Mesa EGL 추가). Linux PC는 0.
+        KAIST_WSL: ${KAIST_WSL:-0}
     image: kaist-gpu:${KAIST_GPU_IMAGE_TAG:-latest}
     restart: unless-stopped
     network_mode: host

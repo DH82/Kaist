@@ -17,6 +17,8 @@ PC마다 이 스택을 따로 실행하고, NAS(`/mnt/kaist-data`)는 RAW·결�
 ./start.sh                           # 이후 재실행·갱신
 ```
 
+Windows PC는 WSL2 안에 같은 스택을 띄웁니다: 관리자 PowerShell에서 `windows/install.ps1` → 바탕화면 `kaist.cmd --weights D:\path\to\weights` ([Windows 설치](documents/install-windows.md)).
+
 UI는 `http://<PC-IP>:18083/`(사이트 인증 `operator` / `secrets/ui_password`), Airflow는 `http://<PC-IP>:18082/`입니다. 자세한 내용은 [설치와 실행](documents/install.md)에 있습니다.
 
 ## 문서
@@ -25,6 +27,7 @@ UI는 `http://<PC-IP>:18083/`(사이트 인증 `operator` / `secrets/ui_password
 |---|---|
 | [작업자 가이드](code/platform/worker-guide/README.md) | 작업자가 하루 동안 하는 일 (UI 사이드바 **📖 작업 가이드**와 같은 문서) |
 | [설치와 실행](documents/install.md) | 준비물, `./start.sh`, weight 경로, 접속 정보, 한 PC에 스택 둘 |
+| [Windows 설치](documents/install-windows.md) | WSL2·Docker·NVIDIA 준비(`windows/install.ps1`), `kaist.cmd`, 리눅스와 다른 점 |
 | [운영](documents/operations.md) | GitHub 업데이트, PC별 설정, 점검·로그, 회귀 테스트 |
 | [SAM3 · MANO 변경 이력](documents/sam3-mano-changes.md) | 파이프라인이 바뀐 내용과 근거 |
 | [MANO 피팅 버전별 결과 비교](documents/mano-fit-verification.md) | 버전마다 MANO 결과가 어떻게 달라지는지 |
@@ -33,6 +36,7 @@ UI는 `http://<PC-IP>:18083/`(사이트 인증 `operator` / `secrets/ui_password
 
 | 경로 | 역할 |
 |---|---|
+| `windows/install.ps1` | Windows(WSL2) PC 준비: WSL·Ubuntu·Docker·방화벽·바탕화면 `kaist.cmd` |
 | `start.sh`, `repro/start_stack.py` | 한 번의 명령으로 설정·빌드·검증·실행 (`--install-docker`는 `repro/install_docker.sh`) |
 | `repro/update_stack.py`, `repro/install_updater.sh` | GitHub 업데이트 타이머 |
 | `Dockerfile`, `compose.yaml` | UI·Airflow 및 GPU 이미지 빌드, 네 서비스(PostgreSQL·Airflow·GPU Worker·UI) |

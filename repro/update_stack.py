@@ -50,7 +50,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from start_stack import read_env  # noqa: E402
 
-BRANCH = 'main'
+# window 브랜치(Windows·WSL2 지원판)를 받은 PC는 window를 따라갑니다. main으로 맞추면 Windows 지원이 사라집니다.
+# 다른 브랜치를 따라가려면 kaist-update.service에 KAIST_UPDATE_BRANCH를 줍니다.
+BRANCH = os.environ.get('KAIST_UPDATE_BRANCH') or 'window'
 PINNED = ('pipeline/',)          # 실행이 해시를 고정하는 파이프라인 코드(아래 두 범위로 나눠 판단)
 # 실행 시작(prepare_raw) 때 고정되는 코드: 검수·설정 입력 대기를 제외한 실행을 기다립니다.
 RUN_PINNED = ('pipeline/current/project/', 'pipeline/current/workspace/kaist-full/PhysTwin/Mono/data_process/',

@@ -127,6 +127,12 @@ COPY --chown=${HOST_UID} gpu/entrypoint.sh gpu/kaist_run.py gpu/selfcheck.py /op
 RUN chmod +x /opt/kaist/entrypoint.sh /opt/kaist/kaist_run.py \
  && ln -s /opt/kaist/kaist_run.py /usr/local/bin/kaist-run
 
+# Windows(WSL2)에는 NVIDIA EGL(libEGL_nvidia)이 없어 pyrender 오프스크린 렌더가 실패합니다.
+# WSL PC에서만(KAIST_WSL=1, start.sh가 자동 설정) Mesa EGL을 넣어 그쪽으로 렌더합니다. Linux PC는 빈 층입니다.
+ARG KAIST_WSL=0
+RUN if [ "$KAIST_WSL" = 1 ]; then apt-get update && apt-get install -y --no-install-recommends \
+      libegl-mesa0 libgl1-mesa-dri libgbm1 && rm -rf /var/lib/apt/lists/*; fi
+
 ENV KAIST_DEP_ROOT="${DEP_ROOT}" KAIST_REV_ROOT="${REV_ROOT}" KAIST_WORKER_ROOT="${WORKER_ROOT}" \
     KAIST_AIRFLOW_CONFIG_DIR=${WORKER_ROOT}/config \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 HOME=/home/kaist

@@ -37,6 +37,32 @@ def read_env(path):
     return result
 
 
+def is_wsl():
+    """Windows의 WSL2 안에서 실행 중인지. (Windows 설치: documents/install-windows.md)"""
+    try:
+        return 'microsoft' in Path('/proc/sys/kernel/osrelease').read_text().lower()
+    except OSError:
+        return False
+
+
+def detect_host_ip():
+    """다른 PC가 접속할 이 PC의 주소. WSL mirrored 네트워크에서는 hostname -I에 Windows의 모든 어댑터(가상 포함)가
+    나오므로, 기본 경로(외부로 나가는 인터페이스)의 주소를 씁니다."""
+    if is_wsl():
+        r = subprocess.run(['ip', '-4', 'route', 'get', '1.1.1.1'], capture_output=True, text=True)
+        m = re.search(r'\bsrc (\d+\.\d+\.\d+\.\d+)', r.stdout)
+        if m:
+            return m.group(1)
+    return subprocess.check_output(['hostname', '-I'], text=True).split()[0]
+
+
+def linux_path(value):
+    """WSL에서 Windows 경로(D:\\weights, D:/weights)를 받으면 /mnt/d/weights로 바꿉니다. 그 밖에는 그대로."""
+    if value is None or not is_wsl() or not re.match(r'^[A-Za-z]:[\\/]', str(value)):
+        return value
+    return type(value)(subprocess.check_output(['wslpath', '-u', str(value)], text=True).strip())
+
+
 def phase(name):
     """진행 단계 표시. repro/update_stack.py가 이 줄을 읽어 관리자 대시보드에 단계를 보여줍니다."""
     print(f'==> [phase] {name}', flush=True)
@@ -119,6 +145,9 @@ def main():
     # 업데이터가 바뀐 파일에 맞춰 범위를 줄일 때 씁니다. 예: UI 코드만 바뀌면 --services ui (UI 이미지만 빌드, UI 컨테이너만 재시작)
     parser.add_argument('--services', nargs='+', metavar='SERVICE', help='Build/restart only these Compose services (restart uses --no-deps)')
     args = parser.parse_args()
+    for key in ('nas', 'project', 'weights', 'state_dir'):
+        setattr(args, key, linux_path(getattr(args, key)))
+    args.weight = [w.partition('=')[0] + '=' + linux_path(w.partition('=')[2]) if '=' in w else w for w in args.weight]
     os.chdir(ROOT)
     env_file = args.env_file.resolve()
     values = read_env(env_file)
@@ -166,7 +195,7 @@ def main():
     if args.nas or values.get('NAS_MOUNT'):
         if not (nas / 'rgbd_raw').is_dir() or not (nas / 'results').is_dir():
             raise ValueError(f'Storage must contain rgbd_raw and results: {nas}')
-    ip = setting('HOST_IP', subprocess.check_output(['hostname', '-I'], text=True).split()[0])
+    ip = values.get('HOST_IP') or detect_host_ip()
     uid = setting('HOST_UID', os.getuid())
     if int(uid) == 0:
         raise ValueError('Run as your ordinary Docker-enabled user (HOST_UID must not be root)')
@@ -177,7 +206,7 @@ def main():
     worker_url = f'http://127.0.0.1:{ports["worker"]}'
     worker_secret = worker_state / 'worker/secret'
     # All clients must use the worker started by this stack, including existing configurations.
-    values.update(COMPOSE_PROJECT_NAME=stack_name, HOST_UID=uid, HOST_IP=ip, PC_ID=pc, PC_LABEL=setting('PC_LABEL', pc),
+    values.update(KAIST_WSL='1' if is_wsl() else '0', COMPOSE_PROJECT_NAME=stack_name, HOST_UID=uid, HOST_IP=ip, PC_ID=pc, PC_LABEL=setting('PC_LABEL', pc),
                   STACK_STATE_DIR=str(state), NAS_MOUNT=str(nas),
                   # 저장한 RAW 폴더(예: 시험 스택의 TEST/Set)는 유지하고, --nas로 저장소를 바꿀 때만 <저장소>/rgbd_raw로 다시 정합니다.
                   NAS_RAW_HOST_PATH=str(nas / 'rgbd_raw') if args.nas else setting('NAS_RAW_HOST_PATH', nas / 'rgbd_raw'),
