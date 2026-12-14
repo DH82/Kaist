@@ -126,14 +126,27 @@ function seedFpsChanged(){if(runSeed.st.on)loadBboxPicker();if(typeof contSeed!=
 
 // 선택 옵션: 첫 프레임 bbox 또는 포인트 + 텍스트 → 단일 물체 추적. RAW cam_1~4 첫 프레임에 그린 bbox(x,y,w,h)나
 // 클릭한 포인트([x,y,label], label 1=포함 0=제외)를 0~1로 정규화해 보냅니다.
-let objectBoxes={},objectPoints={},handPoints={},pickTarget='object',bboxLoaded=new Set(),bboxEpisode='',bboxGeneration=0;
+let objectBoxes={},objectPoints={},handPoints={},handPointsL={},pickTarget='object',bboxLoaded=new Set(),bboxEpisode='',bboxGeneration=0;
 // 분할 방식(선택 상자 값): text / bbox_track / point_track(물체 포인트 + 손 텍스트) / point_track_hand(물체 포인트 + 손 포인트).
 // 서버에는 물체 방식(sam_object_mode)과 손 방식(sam_hand_mode)으로 나눠 보냅니다.
 function samMode(){return $('objectMode').value}
 function handMode(){return samMode()==='point_track_hand'}
 function objectMode(){return handMode()?'point_track':samMode()}
 function camPointsReady(c){return (objectPoints[c]||[]).some(p=>p[2]===1)}
-function camHandReady(c){return (handPoints[c]||[]).some(p=>p[2]===1)}
+// 양손: 손 포인트를 오른손·왼손으로 나눠 찍습니다(연속 모드도 같은 함수). 손별 저장소는 {카메라: [[x,y,label],...]}.
+// 왼손을 하나도 안 찍으면 지금까지 형식(카메라별 리스트 = 오른손 한 손)으로 보내 기존 실행과 같게 둡니다.
+// 찍은 손(오른손/왼손)은 카메라 4대 모두에 포함 포인트가 있어야 합니다. MANO가 손마다 카메라 4대를 함께 씁니다.
+const PICK_NAMES={object:'물체',hand:'오른손',lhand:'왼손'},PICK_NEXT={object:'hand',hand:'lhand',lhand:'object'};
+function handInc(a){return (a||[]).some(p=>p[2]===1)}
+function handSides(right,left){return {r:[1,2,3,4].some(c=>(right[c]||[]).length),l:[1,2,3,4].some(c=>(left[c]||[]).length)}}
+function handCamReady(right,left,c){const s=handSides(right,left);return (s.r||s.l)&&(!s.r||handInc(right[c]))&&(!s.l||handInc(left[c]))}
+function handPayload(right,left){
+ const round=a=>(a||[]).map(([x,y,l])=>[Math.round(x*10000)/10000,Math.round(y*10000)/10000,l]),s=handSides(right,left),out={};
+ for(const c of [1,2,3,4]){const k=String(c-1);if(!s.l){out[k]=round(right[c]);continue}out[k]={};if(s.r)out[k].right=round(right[c]);out[k].left=round(left[c])}
+ return out;
+}
+function handCountLabel(right,left,c,count){const s=handSides(right,left),r=right[c]||[],l=left[c]||[];return ' · 오른손 '+(r.length?'<b>'+count(r)+'</b>':'없음')+(s.l?' · 왼손 '+(l.length?'<b>'+count(l)+'</b>':'없음'):'')}
+function camHandReady(c){return handCamReady(handPoints,handPointsL,c)}
 function objectModeReady(){
  const m=objectMode();if(m==='text')return true;if(bboxEpisode!==$('episode').value)return false;
  return [1,2,3,4].every(c=>(m==='bbox_track'?objectBoxes[c]:camPointsReady(c))&&(!handMode()||camHandReady(c)));
@@ -145,9 +158,9 @@ function objectBboxPayload(){
 }
 function pointPayload(store){const result={};for(const c of [1,2,3,4])result[String(c-1)]=store[c].map(([x,y,l])=>[Math.round(x*10000)/10000,Math.round(y*10000)/10000,l]);return result}
 function objectPointPayload(){return objectMode()==='point_track'?pointPayload(objectPoints):null}
-function handPointPayload(){return handMode()?pointPayload(handPoints):null}
-// 물체 포인트: 초록(포함)/빨강(제외) 원. 손 포인트: 파랑(포함)/주황(제외) 네모.
-function paintBox(canvas,box,points,hands){
+function handPointPayload(){return handMode()?handPayload(handPoints,handPointsL):null}
+// 물체 포인트: 초록(포함)/빨강(제외) 원. 오른손 포인트: 파랑(포함)/주황(제외) 네모. 왼손 포인트: 보라(포함)/주황(제외) 네모.
+function paintBox(canvas,box,points,hands,lhands){
  const r=canvas.getBoundingClientRect(),dpr=window.devicePixelRatio||1;canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr);
  const ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);
  if(box){
@@ -155,45 +168,47 @@ function paintBox(canvas,box,points,hands){
   ctx.fillRect(x*canvas.width,y*canvas.height,w*canvas.width,h*canvas.height);ctx.strokeRect(x*canvas.width,y*canvas.height,w*canvas.width,h*canvas.height);
  }
  const rad=6*dpr;
- const mark=(x,y,l,hand)=>{
+ const mark=(x,y,l,hand,left)=>{
   const cx=x*canvas.width,cy=y*canvas.height;
   ctx.beginPath();if(hand)ctx.rect(cx-rad,cy-rad,rad*2,rad*2);else ctx.arc(cx,cy,rad,0,Math.PI*2);
-  ctx.fillStyle=hand?(l?'#3b82f6':'#f97316'):(l?'#22c55e':'#ef4444');ctx.fill();ctx.lineWidth=2*dpr;ctx.strokeStyle='white';ctx.stroke();
+  ctx.fillStyle=hand?(l?(left?'#a855f7':'#3b82f6'):'#f97316'):(l?'#22c55e':'#ef4444');ctx.fill();ctx.lineWidth=2*dpr;ctx.strokeStyle='white';ctx.stroke();
   ctx.beginPath();ctx.moveTo(cx-rad*.55,cy);ctx.lineTo(cx+rad*.55,cy);if(l){ctx.moveTo(cx,cy-rad*.55);ctx.lineTo(cx,cy+rad*.55)}ctx.stroke();
+  if(hand&&(left||(lhands||[]).length)){ctx.font='bold '+(11*dpr)+'px sans-serif';ctx.fillStyle='white';ctx.strokeStyle='#0008';ctx.lineWidth=3*dpr;ctx.strokeText(left?'L':'R',cx+rad+2*dpr,cy+4*dpr);ctx.fillText(left?'L':'R',cx+rad+2*dpr,cy+4*dpr)}
  };
- for(const [x,y,l] of points||[])mark(x,y,l,false);
- for(const [x,y,l] of hands||[])mark(x,y,l,true);
+ for(const [x,y,l] of points||[])mark(x,y,l,false,false);
+ for(const [x,y,l] of hands||[])mark(x,y,l,true,false);
+ for(const [x,y,l] of lhands||[])mark(x,y,l,true,true);
 }
-function paintCam(canvas){const c=+canvas.dataset.cam;paintBox(canvas,objectMode()==='bbox_track'?objectBoxes[c]:null,objectMode()==='point_track'?objectPoints[c]:null,handMode()?handPoints[c]:null)}
+function paintCam(canvas){const c=+canvas.dataset.cam;paintBox(canvas,objectMode()==='bbox_track'?objectBoxes[c]:null,objectMode()==='point_track'?objectPoints[c]:null,handMode()?handPoints[c]:null,handMode()?handPointsL[c]:null)}
 function bboxStatus(){
  const point=objectMode()==='point_track',hand=handMode(),done=[1,2,3,4].filter(c=>point?camPointsReady(c):objectBoxes[c]).length,handDone=[1,2,3,4].filter(camHandReady).length,word=point?'포인트':'bbox';
  $('bboxStatus').textContent=bboxLoaded.size<4?runSeed.word()+' 사진을 불러오는 중…'
-  :hand&&(done<4||handDone<4)?'물체 '+done+'/4 · 손 '+handDone+'/4 · 카메라마다 물체와 손을 각각 클릭해야 실행할 수 있습니다. 지금 찍는 대상: '+(pickTarget==='hand'?'손':'물체')+' (H 키로 전환)'
+  :hand&&(done<4||handDone<4)?'물체 '+done+'/4 · 손 '+handDone+'/4 · 카메라마다 물체와 손(오른손·왼손 각각)을 클릭해야 실행할 수 있습니다. 찍은 손은 카메라 4대 모두에 찍습니다. 지금 찍는 대상: '+PICK_NAMES[pickTarget]+' (H 키로 전환)'
   :done<4?word+' '+done+'/4 · 남은 카메라에도 '+(point?'물체를 클릭해야':'그려야')+' 실행할 수 있습니다.'
-  :hand?'물체 4/4 · 손 4/4 완료. 손은 텍스트 분할 없이 클릭한 손을 추적합니다. 결과는 마스크 검수에서 확인합니다.'
+  :hand?'물체 4/4 · 손 4/4 완료 ('+(()=>{const s=handSides(handPoints,handPointsL);return s.r&&s.l?'양손':s.l?'왼손':'오른손'})()+'). 손은 텍스트 분할 없이 클릭한 손을 추적합니다. 결과는 마스크 검수에서 확인합니다.'
   :word+' 4/4 완료. SAM3에서 카메라별 초기 마스크를 고른 뒤 그 물체만 추적합니다. 결과는 마스크 검수에서 확인합니다.';
  updateLaunch();
 }
 function pointCount(pts){const pos=pts.filter(p=>p[2]===1).length;return '포함 '+pos+' · 제외 '+(pts.length-pos)}
 function pointLabel(c){
- const pts=objectPoints[c]||[],hands=handPoints[c]||[];
+ const pts=objectPoints[c]||[],hands=(handPoints[c]||[]).concat(handPointsL[c]||[]);
  if(!handMode())return pts.length?'<b>'+pointCount(pts)+'</b> <button type="button" class="linkbtn" data-clear="'+c+'">지우기</button>':'포인트 없음';
- return '물체 '+(pts.length?'<b>'+pointCount(pts)+'</b>':'없음')+' · 손 '+(hands.length?'<b>'+pointCount(hands)+'</b>':'없음')+(pts.length||hands.length?' <button type="button" class="linkbtn" data-clear="'+c+'">지우기</button>':'');
+ return '물체 '+(pts.length?'<b>'+pointCount(pts)+'</b>':'없음')+handCountLabel(handPoints,handPointsL,c,pointCount)+(pts.length||hands.length?' <button type="button" class="linkbtn" data-clear="'+c+'">지우기</button>':'');
 }
 function setPickTarget(target){
- pickTarget=target==='hand'&&handMode()?'hand':'object';
+ pickTarget=(target==='hand'||target==='lhand')&&handMode()?target:'object';
  for(const b of $('pickTarget').querySelectorAll('[data-target]')){const on=b.dataset.target===pickTarget;b.classList.toggle('current',on);b.setAttribute('aria-pressed',on)}
  if(bboxLoaded.size===4)bboxStatus();
 }
 $('pickTarget').addEventListener('click',e=>{const b=e.target.closest('[data-target]');if(b)setPickTarget(b.dataset.target)});
-// H 키: 찍는 대상(물체 ↔ 손) 전환. 입력 칸에 글을 쓰는 중에는 무시합니다.
+// H 키: 찍는 대상(물체 → 오른손 → 왼손) 전환. 입력 칸에 글을 쓰는 중에는 무시합니다.
 document.addEventListener('keydown',e=>{
  if(e.key.toLowerCase()!=='h'||e.ctrlKey||e.metaKey||e.altKey||/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
- if(page==='run'&&handMode()&&!$('bboxPicker').classList.contains('hidden'))setPickTarget(pickTarget==='hand'?'object':'hand');
+ if(page==='run'&&handMode()&&!$('bboxPicker').classList.contains('hidden'))setPickTarget(PICK_NEXT[pickTarget]);
 });
 function loadBboxPicker(){
  const episode=$('episode').value,mode=objectMode(),on=mode!=='text',point=mode==='point_track',hand=handMode(),generation=++bboxGeneration;
- objectBoxes={};objectPoints={};handPoints={};bboxLoaded=new Set();bboxEpisode='';$('bboxPicker').classList.toggle('hidden',!on);
+ objectBoxes={};objectPoints={};handPoints={};handPointsL={};bboxLoaded=new Set();bboxEpisode='';$('bboxPicker').classList.toggle('hidden',!on);
  $('bboxHelpBox').hidden=point;$('bboxHelpPoint').hidden=!point;$('seedBox').hidden=!point||!episode;$('bboxHelpHand').hidden=!hand;$('pickTarget').hidden=!hand;setPickTarget('object');
  if(!on){updateLaunch();return}
  if(!episode){$('bboxImages').textContent='에피소드를 선택하세요.';$('bboxStatus').textContent='';updateLaunch();return}
@@ -206,11 +221,11 @@ function loadBboxPicker(){
   const at=e=>{const r=canvas.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
   if(point){
    // 왼쪽 클릭 = 포함, Shift+클릭 또는 오른쪽 클릭 = 제외. 대상(물체/손)마다 카메라당 최대 20개.
-   const refresh=()=>{label.innerHTML=pointLabel(cam);const b=label.querySelector('[data-clear]');if(b)b.onclick=()=>{objectPoints[cam]=[];handPoints[cam]=[];refresh()};paintCam(canvas);bboxStatus()};
+   const refresh=()=>{label.innerHTML=pointLabel(cam);const b=label.querySelector('[data-clear]');if(b)b.onclick=()=>{objectPoints[cam]=[];handPoints[cam]=[];handPointsL[cam]=[];refresh()};paintCam(canvas);bboxStatus()};
    canvas.oncontextmenu=e=>e.preventDefault();
    canvas.onpointerdown=e=>{
     if(!bboxLoaded.has(cam)||(e.button!==0&&e.button!==2))return;e.preventDefault();
-    const onHand=hand&&pickTarget==='hand',store=onHand?handPoints:objectPoints,what=onHand?'손':'물체';
+    const target=hand?pickTarget:'object',store=target==='hand'?handPoints:target==='lhand'?handPointsL:objectPoints,what=PICK_NAMES[target];
     const pts=store[cam]||(store[cam]=[]),neg=e.button===2||e.shiftKey;
     if(neg&&!pts.some(p=>p[2]===1)){$('bboxStatus').textContent='카메라 '+cam+': 먼저 '+what+' 위를 왼쪽 클릭해 포함 포인트를 찍으세요.';return}
     if(pts.length>=20){$('bboxStatus').textContent='카메라 '+cam+': '+what+' 포인트는 20개까지입니다. 지우기 후 다시 찍으세요.';return}

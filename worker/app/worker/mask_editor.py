@@ -46,7 +46,106 @@ def frame_data(review,project,ep,cam,obj,frame):
    file_sha=MISSING;Image.new('L',tuple(meta['WH']),0).save(out,format='PNG')
   return {'missing':file_sha==MISSING,'episode':ep,'cam':cam,'obj':obj,'frame':frame,'width':meta['WH'][0],'height':meta['WH'][1],
           'basis':fingerprint(review,draft),'file_sha256':file_sha,'mask_png':base64.b64encode(out.getvalue()).decode(),
-          'approval':review.approval_summary(project,ep),'sam_prompt':sam_prompt(review,d)}
+          'approval':review.approval_summary(project,ep),'sam_prompt':sam_prompt(review,d),**side_data(review,project,ep,cam,obj,frame,meta)}
+
+# ---- 양손 손별 라벨 (mask_review.hand_sides) ----
+# 손 마스크(1)를 불러올 때 오른손/왼손 라벨도 함께 주고(sides), 저장할 때 바뀐 라벨을 같이 받습니다.
+# sides_sha256: 불러올 때의 라벨 파일 값. 저장할 때 지금 파일과 다르면 거부합니다(다른 곳에서 바뀜).
+def side_paths(review,project,ep,cam,obj,frame):
+ if obj!=1 or not hasattr(review,'side_images'):return None
+ return review.side_images(project,ep,cam,frame)
+def sides_sha(paths):
+ return sha(b''.join(s.encode()+b':'+(paths[s].read_bytes() if paths[s].is_file() else b'-')+b'|' for s in sorted(paths)))
+def side_data(review,project,ep,cam,obj,frame,meta):
+ paths=side_paths(review,project,ep,cam,obj,frame)
+ if paths is None:return {}
+ sides={}
+ for s,path in paths.items():
+  out=io.BytesIO()
+  if path.is_file():
+   with Image.open(path) as im:
+    im=im.convert('L').point(lambda v:255 if v else 0)
+    (im if im.size==tuple(meta['WH']) else im.resize(tuple(meta['WH']),Image.NEAREST)).save(out,format='PNG')
+  else:Image.new('L',tuple(meta['WH']),0).save(out,format='PNG')
+  sides[s]=base64.b64encode(out.getvalue()).decode()
+ return {'sides':sides,'sides_sha256':sides_sha(paths)}
+def decode_sides(data,expected_size,paths):
+ """저장 요청의 sides {side: png}. 라벨이 없는 에피소드·물체 마스크에 보내면 거부합니다."""
+ value=data.get('sides')
+ if value is None:return None
+ if paths is None or not isinstance(value,dict) or not value or set(value)-set(paths):raise ValueError('Invalid mask request')
+ if data.get('sides_sha256')!=sides_sha(paths):raise ValueError('손별 라벨이 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.')
+ return {s:decode_mask({'mask_png':v},expected_size) for s,v in value.items()}
+
+def _binary_of(raw,size):
+ if raw is None:return Image.new('L',size,0)
+ with Image.open(io.BytesIO(raw)) as im:m=im.convert('L').point(lambda v:255 if v else 0)
+ return m if m.size==size else m.resize(size,Image.NEAREST)
+def side_labels(paths,side,new,size,old_union=None,replace=False):
+ """양손 한 손 칠하기의 라벨(과 교체 때 손 마스크) 계산. new = 그 손에 칠할 이진 마스크.
+ replace=True(추적 일괄 교체): 손 마스크 = (기존 손 마스크 − 그 손 라벨) ∪ new, 그 손 라벨 = new — 다른 손은 그대로 둡니다.
+ replace=False(빈 마스크 채우기 등 더하기): 그 손 라벨 ∪= new. 두 경우 모두 다른 손 라벨에서 new를 뺍니다.
+ 반환: (손 마스크 또는 None, {side: 라벨})"""
+ from PIL import ImageChops
+ other=[x for x in paths if x!=side][0]
+ mine=_binary_of(paths[side].read_bytes() if paths[side].is_file() else None,size)
+ theirs=_binary_of(paths[other].read_bytes() if paths[other].is_file() else None,size)
+ union=None
+ if replace:
+  union=ImageChops.lighter(ImageChops.subtract(_binary_of(old_union,size),mine),new);mine=new
+ else:mine=ImageChops.lighter(mine,new)
+ return union,{side:mine,other:ImageChops.subtract(theirs,new)}
+def req_side(review,project,ep,data):
+ """정리 도구·빈 마스크 조회 요청의 손(side). 양손 에피소드에서만 의미가 있고, 없거나 한 손 에피소드면 None(두 손 모두 = 예전 동작)."""
+ side=data.get('side')
+ if side is None:return None
+ if side not in (side_paths(review,project,ep,0,1,0) or {}):raise ValueError('Invalid mask request')
+ return side
+def side_only(draft,cam,f,side,size):
+ """손 마스크 ∩ 그 손 라벨(이진 Image). 손 마스크 파일이 없으면 None."""
+ from PIL import ImageChops
+ hand=draft/f'mask/{cam}/1/{f}.png'
+ if not hand.is_file():return None
+ return ImageChops.darker(_binary_of(hand.read_bytes(),size),_binary_of((draft/f'hand_sides/{cam}/{side}/{f}.png').read_bytes() if (draft/f'hand_sides/{cam}/{side}/{f}.png').is_file() else None,size))
+def side_dir(draft,cam,side,frames,size,out):
+ """정리 스크립트 입력용: out/<f>.png = 이 손만의 손 마스크(손 마스크가 없는 프레임은 만들지 않음)."""
+ out.mkdir(parents=True,exist_ok=True)
+ for f in frames:
+  m=side_only(draft,cam,f,side,size)
+  if m is not None:m.save(out/f'{f}.png')
+ return out
+def merge_side(old_union_raw,old_side,new_side,size):
+ """손 마스크 = (기존 손 마스크 − 이 손의 예전 모습) ∪ 이 손의 새 모습. 다른 손은 그대로입니다."""
+ from PIL import ImageChops
+ return ImageChops.lighter(ImageChops.subtract(_binary_of(old_union_raw,size),old_side),new_side)
+
+def set_track_side(review,project,ep,data):
+ """추적 일괄 교체 직전에 화면이 고른 손을 남깁니다(워커 서비스가 교체 요청에 손을 싣지 않아 apply_track이 여기서 읽음)."""
+ cam,obj,side=data.get('cam'),data.get('obj'),data.get('side')
+ with episode_lock(project,ep):
+  d,draft,p,meta=target(review,project,ep,cam,obj,0)
+  if side not in (side_paths(review,project,ep,cam,obj,0) or {}):raise ValueError('Invalid mask request')
+  (d/'review/track_side.json').write_text(json.dumps({'cam':cam,'obj':obj,'side':side,'time':time.time()}))
+ return {'side':side}
+def track_side(review,project,ep,d,data,src,size):
+ """추적 일괄 교체할 손. 요청의 side → 화면이 남긴 track_side.json(같은 카메라·대상, 2시간 이내) → 시작 프레임에서 추적 결과와 더 많이 겹치는 손.
+ 양손 라벨이 없으면 None(예전처럼 손 마스크 전체 교체)."""
+ cam,obj,start=data.get('cam'),data.get('obj'),data.get('start')
+ paths=side_paths(review,project,ep,cam,obj,start if type(start) is int else data.get('from'))
+ if paths is None:return None
+ if data.get('side') in paths:return data['side']
+ note=d/'review/track_side.json'
+ try:
+  n=json.loads(note.read_text());note.unlink()
+  if n.get('cam')==cam and n.get('obj')==obj and n.get('side') in paths and time.time()-float(n.get('time',0))<7200:return n['side']
+ except (OSError,ValueError,TypeError):pass
+ if type(start) is int and (src/f'{start}.png').is_file():
+  from PIL import ImageChops
+  with Image.open(src/f'{start}.png') as im:seed=im.convert('L').point(lambda v:255 if v else 0)
+  over={x:ImageChops.darker(seed,_binary_of(q.read_bytes() if q.is_file() else None,size)).histogram()[255] for x,q in paths.items()}
+  best=max(over,key=over.get)
+  if over[best]>0:return best
+ raise ValueError('양손 에피소드입니다. 어느 손을 교체할지 알 수 없어 저장하지 않았습니다. 화면을 새로고침(F5)한 뒤 오른손/왼손을 고르고 다시 실행하세요.')
 
 def sam_prompt(review,d):
  # 이 에피소드 SAM3 실행에 쓴 물체 이름(마법봉 기본값)
@@ -84,6 +183,8 @@ def apply_track(review,project,ep,data,operator):
   target(review,project,ep,cam,obj,b)
   if a>b:raise ValueError('구간이 잘못되었습니다.')
   W,H=meta['WH'];event=uuid.uuid4().hex;history=None;changed=[];same=0;emptied=[]
+  # 양손: 고른 손만 교체합니다(다른 손의 마스크·라벨은 그대로). 라벨도 이전 파일을 before/<프레임>_<side>.png로 보관합니다.
+  side=track_side(review,project,ep,d,data,src,(W,H))
   for f in range(a,b+1):
    d=review.root(project,ep);path=d/f'review/draft/mask/{cam}/{obj}/{f}.png'
    if path.is_symlink() or (path.exists() and not path.is_file()):raise ValueError('편집할 독립 마스크 파일이 없습니다: 프레임 '+str(f+1))
@@ -95,22 +196,31 @@ def apply_track(review,project,ep,data,operator):
    else:
     mask=Image.new('L',(W,H),0)
    before=path.read_bytes() if path.exists() else None
-   if before is None:
-    unchanged=not mask.getbbox()
-   else:
-    with Image.open(io.BytesIO(before)) as old:unchanged=old.convert('L').point(lambda v:255 if v else 0).tobytes()==mask.tobytes()
-   if unchanged:same+=1;continue
+   labels={};label_before={};all_labels={}
+   if side:
+    if not mask.getbbox():emptied.append(f)
+    paths=side_paths(review,project,ep,cam,obj,f)
+    label_before={x:(q.read_bytes() if q.is_file() else None) for x,q in paths.items()}
+    mask,all_labels=side_labels(paths,side,mask,(W,H),before,replace=True)
+    labels={x:im for x,im in all_labels.items() if not same_mask(label_before[x],im)}
+   if same_mask(before,mask) and not labels:same+=1;continue
    if history is None:history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True)
    if before is not None:(history/'before'/f'{f}.png').write_bytes(before)
-   review.write_mask(project,ep,cam,obj,f,mask);changed.append(f)
-   if not mask.getbbox():emptied.append(f)
+   for x in labels:
+    if label_before[x] is not None:(history/'before'/f'{f}_{x}.png').write_bytes(label_before[x])
+   if not same_mask(before,mask):
+    review.write_mask(project,ep,cam,obj,f,mask)
+    labels=all_labels  # 손 마스크를 쓰면 라벨을 다시 나누므로 계산한 라벨을 모두 다시 씁니다
+   if labels:review.write_sides(project,ep,cam,f,labels)
+   changed.append(f)
+   if not side and not mask.getbbox():emptied.append(f)
   if history is not None:
    d=review.root(project,ep);history=d/'review/edit_history'/event
    audit={'event':event,'kind':'track_replace','episode':ep,'camera':cam,'object':obj,'frames':[a,b],'start_frame':data.get('start'),
-          'points':data.get('points'),'text':data.get('text'),'changed_frames':changed,'emptied_frames':emptied,'unchanged':same,
+          'points':data.get('points'),'text':data.get('text'),**({'hand_side':side} if side else {}),'changed_frames':changed,'emptied_frames':emptied,'unchanged':same,
           'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
    (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
-  return {'changed':len(changed),'unchanged':same,'emptied':len(emptied),'approval':review.approval_summary(project,ep)}
+  return {'changed':len(changed),'unchanged':same,'emptied':len(emptied),**({'hand_side':side} if side else {}),'approval':review.approval_summary(project,ep)}
 
 def decode_mask(data,expected_size):
  value=data.get('mask_png','')
@@ -125,8 +235,12 @@ def decode_mask(data,expected_size):
   if colors is None or any(v not in (0,255) for count,v in colors):raise ValueError('마스크는 배경 0과 영역 255로 저장해야 합니다.')
   return mask.copy()
 
-def write_one(review,project,ep,cam,obj,frame,file_sha,mask,operator):
+def same_mask(raw,mask):
+ if raw is None:return not mask.getbbox()  # 없던 마스크에 아무것도 칠하지 않음
+ with Image.open(io.BytesIO(raw)) as old:return old.convert('L').point(lambda v:255 if v else 0).tobytes()==mask.tobytes()
+def write_one(review,project,ep,cam,obj,frame,file_sha,mask,operator,sides=None):
  # 호출하는 쪽에서 episode_lock과 idle()을 잡은 상태여야 합니다. 저장할 때마다 승인 해제로 폴더가 바뀔 수 있어 대상을 매번 다시 찾습니다.
+ # sides: 양손 손별 라벨 {side: Image} (decode_sides로 확인한 값). 손 마스크가 같아도 라벨만 바뀌면 저장합니다(손 바꿔 칠하기).
  d,draft,p,meta=target(review,project,ep,cam,obj,frame)
  before=p.read_bytes() if p.exists() else None
  if file_sha!=(sha(before) if before is not None else MISSING):raise ValueError('마스크 파일이 변경됐습니다. 다시 불러오세요.')
@@ -135,17 +249,25 @@ def write_one(review,project,ep,cam,obj,frame,file_sha,mask,operator):
   unchanged=not mask.getbbox()  # 없던 마스크에 아무것도 칠하지 않음
  else:
   with Image.open(io.BytesIO(before)) as old:unchanged=old.convert('L').tobytes()==mask.tobytes()
- if unchanged:
+ paths=side_paths(review,project,ep,cam,obj,frame) if sides else None
+ side_before={s:(paths[s].read_bytes() if paths[s].is_file() else None) for s in sides} if paths else {}
+ side_changed={s:im for s,im in (sides or {}).items() if paths and not same_mask(side_before[s],im)}
+ if unchanged and not side_changed:
   return {'changed':False,'cam':cam,'obj':obj,'frame':frame,'message':'변경된 픽셀이 없어 기존 승인 상태를 유지했습니다.'}
  event=uuid.uuid4().hex;history=d/'review/edit_history'/event;history.mkdir(parents=True)
  if before is not None:(history/'before.png').write_bytes(before)
+ for s in side_changed:
+  if side_before[s] is not None:(history/f'before_{s}.png').write_bytes(side_before[s])
  audit={'event':event,'episode':ep,'camera':cam,'object':obj,'frame':frame,'operator':str(operator).strip(),
-        'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'before_sha256':sha(before) if before is not None else MISSING,'status':'prepared'}
+        'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'before_sha256':sha(before) if before is not None else MISSING,'status':'prepared',
+        **({'hand_sides':sorted(side_changed)} if side_changed else {})}
  (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
- review.write_mask(project,ep,cam,obj,frame,mask)
+ if not unchanged:review.write_mask(project,ep,cam,obj,frame,mask)
+ # 손 마스크를 쓰면 서버가 라벨을 다시 나누므로(mask_review.partition_sides), 고른 라벨은 그 뒤에 모두 다시 씁니다.
+ if side_changed or (sides and paths and not unchanged):review.write_sides(project,ep,cam,frame,side_changed if unchanged else dict(sides))
  d=review.root(project,ep);saved=d/f'review/draft/mask/{cam}/{obj}/{frame}.png'
  history=d/'review/edit_history'/event
- audit.update(status='saved',after_sha256=sha(saved.read_bytes()))
+ audit.update(status='saved',after_sha256=sha(saved.read_bytes()) if saved.exists() else MISSING)
  (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
  return {'changed':True,'episode':ep,'cam':cam,'obj':obj,'frame':frame,
          'message':'수정 초안을 저장했습니다. 기존 승인은 해제됐으며 다시 검수·승인해야 합니다. 후속 추적·복원 결과도 새 승인본 기준으로 다시 실행해야 합니다.'}
@@ -157,7 +279,12 @@ def save_frame(review,project,ep,data,operator):
   cam,obj,frame=data.get('cam'),data.get('obj'),data.get('frame')
   d,draft,p,meta=target(review,project,ep,cam,obj,frame)
   if not data.get('basis') or data['basis']!=fingerprint(review,draft):raise ValueError('편집 중 다른 수정이 저장됐습니다. 다시 불러온 뒤 수정하세요.')
-  result=write_one(review,project,ep,cam,obj,frame,data.get('file_sha256'),decode_mask(data,meta['WH']),operator)
+  mask=decode_mask(data,meta['WH']);paths=side_paths(review,project,ep,cam,obj,frame)
+  sides=decode_sides(data,meta['WH'],paths)
+  # 빈 손 일괄 채우기: 손(side)만 주면 mask = 그 손의 새 모습. 그 손 자리만 바꾸고 다른 손은 그대로 둡니다(양손 에피소드).
+  if sides is None and paths and data.get('side') in paths:
+   mask,sides=side_labels(paths,data['side'],mask,tuple(meta['WH']),p.read_bytes() if p.is_file() else None,replace=True)
+  result=write_one(review,project,ep,cam,obj,frame,data.get('file_sha256'),mask,operator,sides)
   result['approval']=review.approval_summary(project,ep)
   return result
 
@@ -176,8 +303,8 @@ def save_many(review,project,ep,data,operator):
    seen.add((cam,obj,frame))
    before=p.read_bytes() if p.exists() else None
    if x.get('file_sha256')!=(sha(before) if before is not None else MISSING):raise ValueError(f'카메라 {cam+1} 마스크가 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.')
-   ready.append((cam,obj,frame,x.get('file_sha256'),decode_mask(x,meta['WH'])))
-  results=[write_one(review,project,ep,*item,operator) for item in ready]
+   ready.append((cam,obj,frame,x.get('file_sha256'),decode_mask(x,meta['WH']),decode_sides(x,meta['WH'],side_paths(review,project,ep,cam,obj,frame))))
+  results=[write_one(review,project,ep,*item[:5],operator,item[5]) for item in ready]
   d=review.root(project,ep)
   return {'results':results,'changed':any(r['changed'] for r in results),'basis':fingerprint(review,d/'review/draft'),'approval':review.approval_summary(project,ep)}
 
@@ -188,10 +315,15 @@ def mask_areas(review,project,ep,data):
  with episode_lock(project,ep):
   d,draft,p,meta=target(review,project,ep,cams[0],obj,a)
   if b not in range(meta['frame_num']) or any(cam not in range(4) for cam in cams):raise ValueError('Invalid mask coordinates')
+  side=req_side(review,project,ep,data) if obj==1 else None
  def area(path):
   if not path.is_file():return -1
   with Image.open(path) as im:return sum(im.convert('L').histogram()[1:])
- return {'obj':obj,'from':a,'to':b,'areas':{str(cam):[area(draft/f'mask/{cam}/{obj}/{f}.png') for f in range(a,b+1)] for cam in cams}}
+ def side_area(cam,f):  # 양손: 고른 손만의 픽셀 수(손 마스크 파일이 없으면 -1)
+  m=side_only(draft,cam,f,side,tuple(meta['WH']))
+  return -1 if m is None else m.histogram()[255]
+ return {'obj':obj,'from':a,'to':b,**({'side':side} if side else {}),
+         'areas':{str(cam):[side_area(cam,f) if side else area(draft/f'mask/{cam}/{obj}/{f}.png') for f in range(a,b+1)] for cam in cams}}
 
 # ---- 손·물체 겹침 정리 ----
 # 같은 카메라·프레임에서 손(1)과 물체(0) 마스크가 함께 칠한 픽셀을 한쪽(drop)에서 지웁니다.
@@ -200,9 +332,10 @@ OBJ_NAME={0:'물체',1:'손'}
 def _binary(path):
  if not path.is_file():return None
  with Image.open(path) as im:return im.convert('L').point(lambda v:255 if v else 0)
-def _overlap(draft,cam,f):
+def _overlap(draft,cam,f,side=None):
  from PIL import ImageChops
  obj,hand=_binary(draft/f'mask/{cam}/0/{f}.png'),_binary(draft/f'mask/{cam}/1/{f}.png')
+ if side and hand is not None:hand=side_only(draft,cam,f,side,hand.size)  # 양손: 고른 손과의 겹침만
  if obj is None or hand is None:return None,0
  both=ImageChops.darker(obj,hand);px=both.histogram()[255]
  return (both if px else None),px
@@ -215,9 +348,9 @@ def _overlap_range(review,project,ep,data):
 def overlap_scan(review,project,ep,data):
  # 구간의 카메라·프레임별 겹침 픽셀 수(겹친 곳만). 저장하지 않습니다.
  with episode_lock(project,ep):
-  d,draft,meta,a,b=_overlap_range(review,project,ep,data);frames=[];total=0
+  d,draft,meta,a,b=_overlap_range(review,project,ep,data);frames=[];total=0;side=req_side(review,project,ep,data)
   for f in range(a,b+1):
-   cams=[{'cam':cam,'px':px} for cam in range(4) for _,px in [_overlap(draft,cam,f)] if px]
+   cams=[{'cam':cam,'px':px} for cam in range(4) for _,px in [_overlap(draft,cam,f,side)] if px]
    if cams:frames.append({'frame':f,'cams':cams});total+=sum(c['px'] for c in cams)
   return {'from':a,'to':b,'frames':frames,'total_px':total}
 def overlap_clean(review,project,ep,data,operator,auto=False):
@@ -229,12 +362,12 @@ def overlap_clean(review,project,ep,data,operator,auto=False):
  from PIL import ImageChops
  with episode_lock(project,ep):
   if not auto:idle(ep)
-  d,draft,meta,a,b=_overlap_range(review,project,ep,data)
+  d,draft,meta,a,b=_overlap_range(review,project,ep,data);side=req_side(review,project,ep,data)
   event=uuid.uuid4().hex;history=None;changed=[];total=0
   for f in range(a,b+1):
    for cam in range(4):
     d=review.root(project,ep);draft=d/'review/draft'
-    both,px=_overlap(draft,cam,f)
+    both,px=_overlap(draft,cam,f,side)
     if not px:continue
     path=draft/f'mask/{cam}/{drop}/{f}.png'
     if path.is_symlink() or not path.is_file():raise ValueError('편집할 독립 마스크 파일이 없습니다: 카메라 '+str(cam+1)+' 프레임 '+str(f+1))
@@ -245,7 +378,7 @@ def overlap_clean(review,project,ep,data,operator,auto=False):
     review.write_mask(project,ep,cam,drop,f,mask);changed.append([cam,f,px]);total+=px
   if history is not None:
    d=review.root(project,ep);history=d/'review/edit_history'/event
-   audit={'event':event,'kind':'overlap_clean','episode':ep,'object':drop,'frames':[a,b],'changed':changed,'removed_px':total,'auto':auto,
+   audit={'event':event,'kind':'overlap_clean','episode':ep,'object':drop,**({'hand_side':side} if side else {}),'frames':[a,b],'changed':changed,'removed_px':total,'auto':auto,
           'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
    (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
   return {'drop':drop,'changed':len(changed),'frames':len({f for _,f,_ in changed}),'removed_px':total,'approval':review.approval_summary(project,ep)}
@@ -279,6 +412,8 @@ def _refine_note(ep,data):
   tmp=path.with_name(path.name+'.'+uuid.uuid4().hex[:6]+'.tmp');tmp.write_text(json.dumps({**data,'updated':time.time()},ensure_ascii=False));tmp.replace(path)
  except OSError:pass   # 진행 표시는 부가 기능: 실패해도 작업은 계속
 def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_of,extra=None):
+ # 양손(data.side): 손 마스크 대신 '고른 손만의 손 마스크' 사본을 스크립트에 주고, 손 결과는 그 손 자리에만 반영합니다(다른 손 그대로).
+ # job_of(cam,draft,src,hand_dir): hand_dir = 손 마스크 폴더(또는 고른 손 사본).
  """CPU 마스크 다듬기 공통: script(wrist_cut.py/gap_fill.py/shadow_cut.py)를 sam-env python으로 돌려 out/<cam>_<frame>.png를 받고,
  obj 마스크로 저장합니다(edit_history kind). job_of(cam,draft,src)는 카메라별 입력 폴더를 돌려줍니다.
  extra: 스크립트 요청에 더할 설정(예: 그림자 기준 dark). 수정 이력 edit.json의 params에도 남깁니다."""
@@ -287,10 +422,12 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
  with episode_lock(project,ep):
   if not auto:idle(ep)
   d,draft,meta,a,b=_overlap_range(review,project,ep,data)
-  src=review.source(d)
-  jobs=[{'cam':cam,'from':a,'to':b,**job_of(cam,draft,src)} for cam in range(4)]
+  src=review.source(d);side=None if auto else req_side(review,project,ep,data);size=tuple(meta['WH'])
   out=ROOT/kind/(ep+'_'+uuid.uuid4().hex[:8])
   out.parent.mkdir(exist_ok=True)
+  view=out.with_name(out.name+'_side')
+  hand_of=lambda cam:side_dir(draft,cam,side,range(meta['frame_num']),size,view/str(cam)) if side else draft/f'mask/{cam}/1'
+  jobs=[{'cam':cam,'from':a,'to':b,**job_of(cam,draft,src,hand_of(cam))} for cam in range(4)]
   changed=[];started=time.time()
   def note(phase,percent,text):_refine_note(ep,{'kind':kind,'phase':phase,'percent':round(percent,1),'text':text,'started':started,'from':a,'to':b})
   note('compute',0,'계산 준비 중')
@@ -328,16 +465,18 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
     _,_,path,_=target(review,project,ep,cam,obj,f,checked=True)  # 첫 저장에서 승인 해제로 폴더가 옮겨질 수 있어 매번 계산
     before=path.read_bytes()
     with Image.open(new) as im:mask=im.convert('L').point(lambda v:255 if v else 0)
+    if side and obj==1:  # 고른 손의 새 모습만 손 마스크에 반영
+     d=review.root(project,ep);mask=merge_side(before,side_only(d/'review/draft',cam,f,side,size),mask,size)
     d=review.root(project,ep);history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True,exist_ok=True)
     (history/'before'/f'{cam}_{f}.png').write_bytes(before)
     review.write_mask(project,ep,cam,obj,f,mask);changed.append([cam,f])
    if history is not None:
     d=review.root(project,ep);history=d/'review/edit_history'/event
-    audit={'event':event,'kind':kind,'episode':ep,'object':obj,'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],'params':extra or {},
+    audit={'event':event,'kind':kind,'episode':ep,'object':obj,**({'hand_side':side} if side else {}),'frames':[a,b],'changed':changed,'auto':auto,'stats':res['jobs'],'params':extra or {},
            'operator':str(operator).strip(),'time':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'status':'saved'}
     (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
   finally:
-   shutil.rmtree(out,ignore_errors=True)
+   shutil.rmtree(out,ignore_errors=True);shutil.rmtree(view,ignore_errors=True)
    _refine_note(ep,None)
   per=[0,0,0,0]
   for cam,_ in changed:per[cam]+=1
@@ -345,13 +484,13 @@ def _cpu_refine(review,project,ep,data,operator,config,auto,kind,script,obj,job_
           'approval':review.approval_summary(project,ep)}
 def wrist_clean(review,project,ep,data,operator,config,auto=False):
  return _cpu_refine(review,project,ep,data,operator,config,auto,'wrist_clean','wrist_cut.py',1,
-                    lambda cam,draft,src:{'mask_dir':str(draft/f'mask/{cam}/1'),'color_dir':str(src/f'color/{cam}')})
+                    lambda cam,draft,src,hand:{'mask_dir':str(hand),'color_dir':str(src/f'color/{cam}')})
 # ---- 손가락 사이 빈틈 채우기 ----
 # 손·물체 사이에 끼어 둘 다 비어 있는 픽셀(손 윤곽의 틈·손가락 사이) 가운데 색이 주변 물체에 가장 가까운 곳만 물체(0)로 칠합니다(gap_fill.py).
 # 손 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind gap_fill).
 def gap_fill(review,project,ep,data,operator,config,auto=False):
  return _cpu_refine(review,project,ep,data,operator,config,auto,'gap_fill','gap_fill.py',0,
-                    lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')})
+                    lambda cam,draft,src,hand:{'hand_dir':str(hand),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')})
 # ---- 바닥 그림자 지우기 ----
 # 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크(1)에서 뺍니다(shadow_cut.py).
 # 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
@@ -367,7 +506,7 @@ def shadow_dark(v):
 def shadow_cut(review,project,ep,data,operator,config,auto=False):
  darks=shadow_dark(data.get('dark'))
  return {**_cpu_refine(review,project,ep,data,operator,config,auto,'shadow_cut','shadow_cut.py',1,
-                    lambda cam,draft,src:{'hand_dir':str(draft/f'mask/{cam}/1'),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')},
+                    lambda cam,draft,src,hand:{'hand_dir':str(hand),'object_dir':str(draft/f'mask/{cam}/0'),'color_dir':str(src/f'color/{cam}')},
                     extra={'darks':darks}),'darks':darks}
 def _auto_range(review,project,ep):
  # SAM3 직후 자동 정리(전체 프레임). 마스크 검수 대기 상태가 아니면(예: 이미 승인됨) None.
@@ -389,9 +528,17 @@ def shadow_preview(review,project,ep,data,config):
  if type(frame) is not int:raise ValueError('Invalid mask coordinates')
  with episode_lock(project,ep):
   d,draft,_,meta=target(review,project,ep,0,1,frame)
-  src=review.source(d)
-  items=[{'cam':cam,'hand':str(draft/f'mask/{cam}/1/{frame}.png'),'object':str(draft/f'mask/{cam}/0/{frame}.png'),'color':str(src/f'color/{cam}/{frame}.png')} for cam in range(4)]
- r=subprocess.run([_sam_python(config),str(ROOT/'shadow_cut.py')],input=json.dumps({'preview':items}),capture_output=True,text=True,timeout=120)
+  src=review.source(d);side=req_side(review,project,ep,data);tmp=None
+  hands={cam:draft/f'mask/{cam}/1/{frame}.png' for cam in range(4)}
+  if side:  # 양손: 고른 손만으로 미리보기
+   import tempfile;tmp=Path(tempfile.mkdtemp(prefix='shadow-pv-',dir=ROOT))
+   for cam in range(4):
+    m=side_only(draft,cam,frame,side,tuple(meta['WH']))
+    if m is not None:m.save(tmp/f'{cam}.png');hands[cam]=tmp/f'{cam}.png'
+  items=[{'cam':cam,'hand':str(hands[cam]),'object':str(draft/f'mask/{cam}/0/{frame}.png'),'color':str(src/f'color/{cam}/{frame}.png')} for cam in range(4)]
+ try:r=subprocess.run([_sam_python(config),str(ROOT/'shadow_cut.py')],input=json.dumps({'preview':items}),capture_output=True,text=True,timeout=120)
+ finally:
+  if tmp:__import__('shutil').rmtree(tmp,ignore_errors=True)
  if r.returncode:raise ValueError('그림자 미리보기 계산 실패: '+r.stderr.strip()[-600:])
  v=json.loads(r.stdout.strip().splitlines()[-1])
  return {'frame':frame,'maps':v['maps'],'min':v['min'],'max':v['max']}
@@ -480,6 +627,7 @@ if __name__=='__main__':
    payload=json.load(sys.stdin);op=payload.get('op') if isinstance(payload,dict) else None
    if op=='areas':value=mask_areas(review,project,ep,payload)
    elif op=='save_many':value=save_many(review,project,ep,payload,payload.get('operator',''))
+   elif op=='track_side':value=set_track_side(review,project,ep,payload)
    elif op=='overlap_scan':value=overlap_scan(review,project,ep,payload)
    elif op=='overlap_clean':value=overlap_clean(review,project,ep,payload,payload.get('operator',''))
    elif op=='wrist_clean':value=wrist_clean(review,project,ep,payload,payload.get('operator',''),args.config)

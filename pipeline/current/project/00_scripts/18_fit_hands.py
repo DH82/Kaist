@@ -5,7 +5,10 @@ No inference starts with --check. Existing source data is never modified.
 2026-12-11: 오른손 한 손 피팅은 HandQuery(arXiv 2611.36369) 방식입니다. 카메라 4대 영상에서 MANO 정점 778개의 2D 위치를 추정하고
 (18), 시간 평활을 넣어 MANO를 맞춘 뒤 예전(v7)과 같은 파일 형식으로 저장합니다(19). HaMBA·MediaPipe는 쓰지 않습니다.
 결과 파일(hand_v1/hand_reg*.pkl, integrity.json, review/…) 이름·형식은 그대로이고, 중간 결과는 hands/handquery/에 둡니다.
-양손(--hand-side both)은 HandQuery로 검증하지 않아 예전 v7(HaMBA → MANO) 경로를 그대로 씁니다.
+2026-12-14: 왼손·양손(--hand-side left|both)도 HandQuery입니다. 작업자가 SAM 손 포인트를 손마다(오른손/왼손) 찍은 에피소드는
+SAM이 손별 추적 마스크(04_masks/<ep>/hand_track/<cam>/sides/<side>/)를 남기고, 마스크 검수가 그것을 손별 라벨(hand_sides)로
+옮겨 오른손/왼손 브러시로 고칩니다. 여기서 승인된 손 마스크(두 손 합집합)를 승인본의 손별 라벨 기준으로 손별로 나눠 손마다 추정·피팅합니다. 왼손은 운영 형식(오른손 MANO + x 반전, hand_reg_cidx 키 0)으로 바꿔 저장합니다.
+오른손 한 손 실행의 설정·계약·결과는 바뀌지 않습니다. 예전 v7 경로(run_v7)는 이미 만든 결과의 검증에만 남아 있습니다.
 """
 import argparse,importlib,json,os,shutil,subprocess,sys,time
 from pathlib import Path
@@ -25,7 +28,7 @@ def resolve_side(root,episode,requested,previous=None):
  record=json.loads(config.read_text()).get(episode,{}) if config.exists() else {}
  if record.get('num_hands')==1 and record.get('hand_side')=='right' and record.get('hand_identity_source'):
   return 'right',record['hand_identity_source']
- raise ValueError('손 설정이 필요합니다: --hand-side right 또는 --hand-side both. 기존 코드의 단일 왼손 피팅은 아직 지원하지 않습니다.')
+ raise ValueError('손 설정이 필요합니다: --hand-side right, left 또는 both.')
 
 def resolve_profile(root,episode,requested,previous=None):
  """사람별 형상 프로필 (경로, {'id','sha256'}) 또는 (None, None). 우선순위: 명령 인자 → 이전 실행 설정 → episodes.all.json의 hand_profile."""
@@ -78,7 +81,7 @@ def make_hand_contract(case,prepared,mono,settings):
 def verify_hand_contract(out,prepared,mono,root=None):
  settings=json.loads((out/'settings.json').read_text())
  if settings.get('algorithm')==HQ_ALGORITHM:
-  if settings!=hq_settings(settings['side_source']):raise ValueError('손 복원 설정/알고리즘 변경: 새 시도로 재실행하세요.')
+  if settings!=hq_settings(settings['side_source'],settings['side']):raise ValueError('손 복원 설정/알고리즘 변경: 새 시도로 재실행하세요.')
   current=make_hq_contract(out.parent,prepared,mono,root,settings)
   if json.loads((out/'_resume/contract.json').read_text())!=current:raise ValueError('손 복원 입력/코드/모델/설정 변경: 기존 결과를 보존하고 --new-attempt로 재실행하세요.')
   return current
@@ -245,7 +248,8 @@ def run_v7(case,side=None,check=False,new=False,open_view=True,profile_ref=None)
   finally:display.clear()
  if open_view and os.environ.get('DISPLAY'):subprocess.Popen([sys.executable,str(HERE/'19_review_hands.py'),str(out)],start_new_session=True)
 
-# ---- HandQuery (오른손 한 손) -------------------------------------------------------------------
+# ---- HandQuery (오른손 · 왼손 · 양손) ------------------------------------------------------------
+HQ_SIDES={'right':['right'],'left':['left'],'both':['right','left']}
 HQ_ALGORITHM='handquery-multiview-mano-v1'
 HQ_CKPT='handquery/checkpoints/handquery_vitb.pt'  # weight 폴더 기준 상대경로 (repro/weights.py의 handquery, compose.yaml에서 마운트)
 
@@ -256,56 +260,93 @@ def hq_ckpt(root):
   if (base/HQ_CKPT).is_file():return base/HQ_CKPT
  raise ValueError('Model missing: '+str((Path(dep) if dep else root)/HQ_CKPT))
 
-def hq_settings(side_source):
+def hq_settings(side_source,side='right'):
  # 값은 hq_stage_worker.py의 상수(TEMPORAL_W, FIT_ITERS, LR)와 같아야 합니다. 2026-12-07~09 평가(시간 평활 1e6)에서 고른 설정입니다.
- return {'algorithm':HQ_ALGORITHM,'rotation_representation':'axis_angle_PCA45_to_SO3','side':'right','side_source':side_source,
+ settings={'algorithm':HQ_ALGORITHM,'rotation_representation':'axis_angle_PCA45_to_SO3','side':side,'side_source':side_source,
   'network':'HandQuery ViT-B (arXiv 2611.36369)','checkpoint':Path(HQ_CKPT).name,'num_cams':4,
   'landmarks':'778 MANO vertices, 2D + sigma + visibility per camera','fit_iters':[150,300,200],'lr':0.01,'temporal_weight':1e6,'beta_weight':0.0,
   'shared_shape':'sequence-estimated by HandQuery fit','shape_profile':None,'mediapipe':False,'hamba':False,
   'converted_to':'production hand_reg_params format (SO3 matrices, camera-0 frame)'}
+ if side!='right':
+  # 왼손·양손에만 더하는 키(오른손 실행의 설정은 그대로). 값은 hq_stage_worker.py의 상수와 같아야 합니다.
+  settings.update(sides=HQ_SIDES[side],shape_per_hand=True,
+   hand_split={'source':'approved per-hand labels (review/approved/<ver>/hand_sides/<cam>/<side>: SAM per-hand tracks edited in mask review); approvals without labels: SAM per-hand tracks (04_masks/<ep>/hand_track/<cam>/sides/<side>)',
+               'rule':'approved hand pixel -> its hand label; unlabeled pixel -> nearest labeled hand','max_px':'4% of max(W,H)'},
+   left_hand={'fit_model':'MANO_LEFT with shapedirs x-sign fix','stored_as':'right MANO + x mirror (production convention), hand_reg_cidx key 0'})
+ return settings
 
 def hq_codepaths(mono):
  return [HERE/'18_fit_hands.py',HERE/'hq_stage_worker.py',HERE/'mano_integrity.py',mono/'data_process/models/mano_wrapper.py']+sorted(p for p in (HERE/'handquery').rglob('*.py') if '__pycache__' not in p.parts)
 
+def hand_tracks(case):
+ """양손 나누기 기준 폴더.
+ 승인본의 손별 라벨(review/approved/<ver>/hand_sides/<cam>/<side>/): SAM 손별 추적으로 시작해 마스크 검수에서 오른손/왼손으로 고친 것.
+ 승인본에 라벨이 없으면(이 기능 이전 승인) SAM 손별 추적(04_masks/<ep>/hand_track/<cam>/sides/<side>/). 승인 시 폴더째 이동하므로 링크로 찾습니다."""
+ labels=(case/'mask').resolve().parent/'hand_sides'
+ if labels.is_dir():return labels
+ from mask_paths import episode_root
+ return episode_root(case.parent.parent,case.name)/'hand_track'
+
+def hand_side_dir(tracks,c,side):
+ # hq_stage_worker.side_track_path와 같은 규칙입니다.
+ return tracks/str(c)/side if tracks.name=='hand_sides' else tracks/str(c)/'sides'/side
+
+def hand_track_contract(case,sides):
+ tracks=hand_tracks(case);files=[];labels=tracks.name=='hand_sides'
+ for c in range(4):
+  for side in sides:
+   if not hand_side_dir(tracks,c,side).is_dir():
+    raise ValueError(f'손별 라벨이 없습니다: camera {c+1} {side}. 마스크 검수를 다시 승인하세요.' if labels else f'손별 SAM 추적 마스크가 없습니다: camera {c+1} {side}. 손 포인트를 손마다 찍어 SAM3를 다시 실행하세요.')
+   files.append(hand_side_dir(tracks,c,side))
+  if not labels:files.append(tracks/str(c)/'record.json')
+ return {'source':'approved_labels' if labels else 'sam_tracks','files':snapshot(files,tracks)}
+
 def make_hq_contract(case,prepared,mono,root,settings):
  models=snapshot([mono/'data/mano_faces.pkl',mono/'data_process/Hamba/_DATA/data/mano'],mono);models[HQ_CKPT]=digest(hq_ckpt(root))
- return {'settings':settings,'hand_masks':hand_mask_contract(case),'inputs':snapshot([prepared/'color',prepared/'metadata.json',prepared/'calibrate.pkl',prepared/'source_frames.json'],prepared),'code':{str(p):digest(p) for p in hq_codepaths(mono)},'models':models,'tracking_approval':json.loads((case/'tracking_approval.json').read_text())['decision_id']}
+ extra={'hand_tracks':hand_track_contract(case,settings['sides'])} if settings['side']!='right' else {}
+ return {**extra,'settings':settings,'hand_masks':hand_mask_contract(case),'inputs':snapshot([prepared/'color',prepared/'metadata.json',prepared/'calibrate.pkl',prepared/'source_frames.json'],prepared),'code':{str(p):digest(p) for p in hq_codepaths(mono)},'models':models,'tracking_approval':json.loads((case/'tracking_approval.json').read_text())['decision_id']}
 
 def hand_mask_ids(case):
  """카메라별 손 마스크 ID 목록(승인된 마스크의 mask_info 라벨에 'hand'가 든 것)."""
  _,infos=hand_mask_inputs(case)
  return {str(c):[str(k) for k,v in json.loads(p.read_text()).items() if isinstance(v,str) and 'hand' in v.lower()] for c,p in infos.items()}
 
-def run_handquery(case,project,prepared,root,mono,python,env,out,side_source,check,new,profile_ref):
+def run_handquery(case,project,prepared,root,mono,python,env,out,side_source,check,new,profile_ref,side='right'):
  env['PYTHONPATH']=str(HERE)+os.pathsep+str(mono/'data_process')+os.pathsep+env.get('PYTHONPATH','');env.pop('DISPLAY',None);env.pop('XAUTHORITY',None);env['PYOPENGL_PLATFORM']='egl';env['HF_HUB_OFFLINE']='1'
  worker=[python,'-u',str(HERE/'hq_stage_worker.py')];common=['--mono',str(mono),'--ckpt',str(hq_ckpt(root))]
  subprocess.run(worker+['check']+common,cwd=mono,env=env,check=True)
- print('선택한 손: right · 근거:',side_source,flush=True)
+ sides=HQ_SIDES[side]
+ print('선택한 손:',side,'· 근거:',side_source,flush=True)
  print('손 피팅: HandQuery 다시점 피팅 · 손 형상(β)은 에피소드 영상에서 추정'+(' (지정한 형상 프로필 '+str(profile_ref)+'은(는) 쓰지 않습니다)' if profile_ref else ''),flush=True)
  ids=hand_mask_ids(case)
+ if side!='right':
+  # 손별 라벨/추적 마스크가 없으면 추론 전에 멈춥니다
+  source=hand_track_contract(case,sides)['source']
+  print('양손 나누기 기준:',{'approved_labels':'마스크 검수에서 승인한 손별 라벨','sam_tracks':'SAM 손별 추적 (승인본에 손별 라벨 없음)'}[source],'·',hand_tracks(case),flush=True)
  if check:print('HandQuery/MANO 실행 전 검사 완료 (추론은 실행하지 않음)');return
  if new and out.exists():
   target=project/'99_history/hands'/case.name/pipeline.stamp();target.parent.mkdir(parents=True,exist_ok=True);__import__('stage_refs').move(out,target)
  out.mkdir(exist_ok=True)
- settings=hq_settings(side_source);contract=make_hq_contract(case,prepared,mono,root,settings)
+ settings=hq_settings(side_source,side);contract=make_hq_contract(case,prepared,mono,root,settings)
  cp=out/'_resume/contract.json';cp.parent.mkdir(exist_ok=True)
  if cp.exists() and json.loads(cp.read_text())!=contract:raise ValueError('손 복원 입력/코드/설정 변경: --new-attempt로 기존 결과를 보관하고 재실행하세요.')
  save(cp,contract);save(out/'settings.json',settings)
  display=Display();started=time.monotonic();args=common+['--out',str(out),'--case',str(case),'--prepared',str(prepared)]
+ if side!='right':args+=['--sides',json.dumps(sides),'--tracks',str(hand_tracks(case))]
  try:
-  save(out/'state.json',{'status':'running','side':'right'})
+  save(out/'state.json',{'status':'running','side':side})
   def net():
    for dependent in ('19','preview'):preserve(out/'_resume'/f'{dependent}.json',out)
    recon.logged(worker+['net']+args+['--hand-ids',json.dumps(ids)],mono,env,out/'logs/18_handquery.log','18 · HandQuery 다시점 2D 추정',display)
-  step(out,'18',net,['handquery/right_pred2d.npz','handquery/scene_inputs.npz','handquery/net.json'])
+  step(out,'18',net,[f'handquery/{s}_pred2d.npz' for s in sides]+['handquery/scene_inputs.npz','handquery/net.json'])
   fitted=[]
   def fit():
    preserve(out/'_resume/preview.json',out)
    recon.logged(worker+['fit']+args,mono,env,out/'logs/19_mano.log','19 · MANO 피팅 (HandQuery, 시간 평활)',display);fitted.append(1)
-  step(out,'19',fit,['handquery/right_mano_fit.npz','handquery/fit.json','hand_v1/hand_reg.pkl','hand_v1/hand_reg_params.pkl','hand_v1/hand_reg_cidx.pkl','hand_v1/integrity.json','hand_v1/shape_profile_used.json'])
+  step(out,'19',fit,[f'handquery/{s}_mano_fit.npz' for s in sides]+['handquery/fit.json','hand_v1/hand_reg.pkl','hand_v1/hand_reg_params.pkl','hand_v1/hand_reg_cidx.pkl','hand_v1/integrity.json','hand_v1/shape_profile_used.json'])
   if not fitted:subprocess.run(worker+['validate']+args,cwd=mono,env=env,check=True)  # 재개로 19를 건너뛴 경우에만 다시 검사
   step(out,'preview',lambda:subprocess.run(worker+['preview']+args,cwd=mono,env=env,check=True),['review/mano_review.mp4','review/frames','review/validation.json'])
-  recon.verify_outputs(case);save(out/'state.json',{'status':'review_pending','seconds':round(time.monotonic()-started,2),'side':'right'})
+  recon.verify_outputs(case);save(out/'state.json',{'status':'review_pending','seconds':round(time.monotonic()-started,2),'side':side})
   print(f'손 복원 완료 · 이번 실행 {time.monotonic()-started:.1f}초\n결과: {out}\n검수: python3 {HERE/"19_review_hands.py"} {out}')
  except BaseException as ex:save(out/'state.json',{'status':'interrupted','error':str(ex)});raise
  finally:display.clear()
@@ -316,10 +357,10 @@ def run(case,side=None,check=False,new=False,open_view=True,profile_ref=None):
  project=case.parent.parent;root,pt,env=pipeline.runtime();out=case/'hands'
  previous=json.loads((out/'settings.json').read_text()) if (out/'settings.json').exists() else None
  side,side_source=resolve_side(root,case.name,side,previous)
- if side!='right':return run_v7(case,side,check,new,open_view,profile_ref)  # 양손: 예전 v7 경로
+ if side not in HQ_SIDES:raise ValueError('Unsupported hand side')
  with lock(project):
   recon.verify_outputs(case);prepared=source(case)
-  run_handquery(case,project,prepared,root,pt/'Mono',str(root/'hamba-env/bin/python'),env,out,side_source,check,new,profile_ref)
+  run_handquery(case,project,prepared,root,pt/'Mono',str(root/'hamba-env/bin/python'),env,out,side_source,check,new,profile_ref,side)
  if not check and open_view and os.environ.get('DISPLAY'):subprocess.Popen([sys.executable,str(HERE/'19_review_hands.py'),str(out)],start_new_session=True)
 
 def verify(out):
@@ -334,7 +375,7 @@ def verify(out):
  return json.loads((out/'review/validation.json').read_text())
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('input',type=Path);p.add_argument('--hand-side',choices=['right','both']);p.add_argument('--hand-profile',help='사람별 손 형상 프로필 ID 또는 JSON 경로 (hand_profile.py)');p.add_argument('--check',action='store_true');p.add_argument('--new-attempt',action='store_true');p.add_argument('--no-view',action='store_true');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('input',type=Path);p.add_argument('--hand-side',choices=['right','left','both']);p.add_argument('--hand-profile',help='사람별 손 형상 프로필 ID 또는 JSON 경로 (hand_profile.py)');p.add_argument('--check',action='store_true');p.add_argument('--new-attempt',action='store_true');p.add_argument('--no-view',action='store_true');a=p.parse_args()
  if a.check and a.new_attempt:p.error('--check와 --new-attempt 동시 사용 불가')
  try:run(a.input,a.hand_side,a.check,a.new_attempt,not a.no_view,a.hand_profile)
  except KeyboardInterrupt:p.exit(130,'중단됨. 같은 명령으로 재개하세요.\n')

@@ -96,6 +96,14 @@ def merge(kind, out, parts, n, k, started):
                 continue
             shutil.move(str(mask), str(out / sub / f'{f}.png'))
             taken.add(f)
+        # 양손(sam_hand_rotate.run_sides): 손별 마스크 sides/<side>/도 같은 규칙(앞 구간 우선)으로 원래 프레임 번호에 둡니다.
+        for side_dir in sorted((part_out / 'sides').glob('*')) if (part_out / 'sides').is_dir() else []:
+            target = out / 'sides' / side_dir.name
+            target.mkdir(parents=True, exist_ok=True)
+            for i, f in enumerate(order):
+                mask = side_dir / f'{i}.png'
+                if mask.is_file() and not (target / f'{f}.png').exists():
+                    shutil.move(str(mask), str(target / f'{f}.png'))
         seg_rows.append({'direction': name, 'frames': len(order), 'first_frame': order[0], 'last_frame': order[-1],
                          'nonempty_frames': rec.get('nonempty_frames'), 'wall_s': rec.get('wall_s'),
                          'record': {key: rec[key] for key in ('seed_attempt_used', 'selected_candidate', 'seed_area',

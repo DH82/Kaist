@@ -378,23 +378,78 @@ def parse_object_points(value):
     data = json.loads(value) if isinstance(value, str) else value
     if not isinstance(data, dict) or sorted(data) != ['0', '1', '2', '3']:
         raise ValueError('포인트 물체 추적은 카메라 4대 모두의 첫 프레임 포인트가 필요합니다.')
-    result = {}
-    for cam, pts in data.items():
-        if not isinstance(pts, list) or not 1 <= len(pts) <= 20:
+    return {cam: clean_camera_points(cam, pts) for cam, pts in data.items()}
+
+
+def clean_camera_points(cam, pts):
+    """카메라 한 대의 [[x, y, label], ...] 검사·정리(parse_object_points와 parse_hand_points가 같이 씁니다)."""
+    if not isinstance(pts, list) or not 1 <= len(pts) <= 20:
+        raise ValueError('포인트 형식이 잘못되었습니다: camera ' + cam)
+    clean = []
+    for pt in pts:
+        if (not isinstance(pt, list) or len(pt) != 3
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pt)):
             raise ValueError('포인트 형식이 잘못되었습니다: camera ' + cam)
-        clean = []
-        for pt in pts:
-            if (not isinstance(pt, list) or len(pt) != 3
-                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pt)):
-                raise ValueError('포인트 형식이 잘못되었습니다: camera ' + cam)
-            x, y, label = float(pt[0]), float(pt[1]), int(pt[2])
-            if not (0 <= x <= 1 and 0 <= y <= 1) or label not in (0, 1):
-                raise ValueError('포인트가 화면 밖이거나 표시가 잘못되었습니다: camera ' + cam)
-            clean.append([x, y, label])
-        if not any(l == 1 for _, _, l in clean):
-            raise ValueError('카메라마다 포함(왼쪽 클릭) 포인트가 하나 이상 필요합니다: camera ' + cam)
-        result[cam] = clean
+        x, y, label = float(pt[0]), float(pt[1]), int(pt[2])
+        if not (0 <= x <= 1 and 0 <= y <= 1) or label not in (0, 1):
+            raise ValueError('포인트가 화면 밖이거나 표시가 잘못되었습니다: camera ' + cam)
+        clean.append([x, y, label])
+    if not any(l == 1 for _, _, l in clean):
+        raise ValueError('카메라마다 포함(왼쪽 클릭) 포인트가 하나 이상 필요합니다: camera ' + cam)
+    return clean
+
+
+HAND_SIDES = ('right', 'left')
+
+
+def parse_hand_points(value):
+    """손 포인트. 두 형식:
+      - {"0".."3": [[x, y, label], ...]}                      지금까지의 형식(오른손 한 손, 결과·고정 내용 그대로)
+      - {"0".."3": {"right": [[x, y, label], ...], "left": [...]}}  작업자가 손마다 찍은 양손(또는 왼손만) 형식
+    양손 형식은 카메라 4대가 같은 손 구성이어야 합니다(손 단계가 손마다 카메라 4대를 함께 씁니다)."""
+    data = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(data, dict) or not any(isinstance(v, dict) for v in data.values()):
+        return parse_object_points(data)
+    if sorted(data) != ['0', '1', '2', '3'] or not all(isinstance(v, dict) for v in data.values()):
+        raise ValueError('양손 포인트는 카메라 4대 모두 {"right": [...], "left": [...]} 형식이어야 합니다.')
+    result, layout = {}, None
+    for cam, by_side in data.items():
+        if not by_side or set(by_side) - set(HAND_SIDES):
+            raise ValueError('손 포인트는 right/left로만 나눕니다: camera ' + cam)
+        sides = tuple(s for s in HAND_SIDES if by_side.get(s))
+        if layout is None:
+            layout = sides
+        elif sides != layout:
+            raise ValueError('카메라마다 같은 손(오른손/왼손)에 포인트를 찍어야 합니다: camera ' + cam)
+        result[cam] = {}
+        for side in sides:
+            try:
+                result[cam][side] = clean_camera_points(cam, by_side[side])
+            except ValueError as e:
+                raise ValueError(('오른손 ' if side == 'right' else '왼손 ') + str(e)) from e
+    if not layout:
+        raise ValueError('손 포인트가 없습니다.')
     return result
+
+
+def hand_sides_of(points):
+    """손 포인트가 가리키는 손 목록. 지금까지의 형식(리스트)은 오른손 한 손입니다."""
+    first = (points or {}).get('0')
+    return [s for s in HAND_SIDES if first.get(s)] if isinstance(first, dict) else ['right']
+
+
+def tracked_hand_sides(project, scripts, episode):
+    """SAM 손 추적 기록(04_masks/<ep>/hand_track/<cam>/record.json)의 손 구성. 기록이 없거나 한 손 형식이면 ['right'].
+    양손 형식 기록이 카메라마다 다르면 멈춥니다(손 단계가 손마다 카메라 4대를 함께 씁니다)."""
+    root = module(scripts / 'mask_paths.py').episode_root(project, episode)
+    found = set()
+    for cam in range(4):
+        rec = root / 'hand_track' / str(cam) / 'record.json'
+        sides = read(rec).get('hand_sides') if rec.is_file() else None
+        found.add(tuple(sides) if sides else ('right',))
+    if len(found) != 1:
+        raise ValueError(f'카메라마다 손 추적 구성이 다릅니다: {sorted(found)}. 손 포인트를 다시 찍어 SAM3를 새로 실행하세요.')
+    return list(found.pop())
 
 
 def parse_object_bboxes(value):
@@ -629,6 +684,34 @@ EQUIVALENT_CODE = {
         '574e48b95a219afc182bbaafd815310182a36dce424e38f828f380337fa14f3f':
             'b13787a064a6b933dc1f147cbcebfc41782065a1a28047d7d7d199d53c644117',
     },
+    '00_scripts/18_fit_hands.py': {
+        # 2026-12-14 양손·왼손 추가: 오른손 한 손(기존 실행)은 설정·계약·결과 동일(convert pickle 바이트 동일, 기준 프레임은 sides 없으면 그대로).
+        '3e22cef524808e48a3c77c110ec2f9bee0d8dbdc583a2f0e34dcc2983a9b7125':
+            '508683dee3e85108354e154a77ebf3a00d4bc4eb7144ebe185a65b15ca18c1ac',
+        # 2026-12-14 양손 손별 라벨(마스크 검수에서 오른손/왼손 수정): 한 손 에피소드는 라벨을 만들지 않아 동작·결과 동일.
+        'b82048007a76fee0a8756ce13567cd62eeb4a852e7b275aaa05a6821de136f75':
+            '508683dee3e85108354e154a77ebf3a00d4bc4eb7144ebe185a65b15ca18c1ac',
+    },
+    '00_scripts/hq_stage_worker.py': {
+        # 2026-12-14 양손·왼손 추가: 오른손 한 손(기존 실행)은 설정·계약·결과 동일(convert pickle 바이트 동일, 기준 프레임은 sides 없으면 그대로).
+        '4a9fe04b127792e46c1c24fd7f2f6287dd9c1bd90b6c34a61355614106a2b4f6':
+            '769086a4d53e46f4700a822d8c1e3d3e6b65f8daff6f454ae8c1b1e5f1eb0212',
+        # 2026-12-14 양손 손별 라벨(마스크 검수에서 오른손/왼손 수정): 한 손 에피소드는 라벨을 만들지 않아 동작·결과 동일.
+        '2d921842739e3c98674221207889af6fd469e5a38268d02381e0c4e750a551b7':
+            '769086a4d53e46f4700a822d8c1e3d3e6b65f8daff6f454ae8c1b1e5f1eb0212',
+    },
+    '00_scripts/mask_review.py': {
+        # 2026-12-14 양손 손별 라벨(마스크 검수에서 오른손/왼손 수정): 한 손 에피소드는 라벨을 만들지 않아 동작·결과 동일.
+        '37a307366e7811fad8d76d9d3a4a78e877d9a297dd57b1f7277f98ca735e1824':
+            '6c57b0bf3eefd2baa0ea39fd19898357b084fb72a5701b70daebeed212f07490',
+        '641ef86f319417a6f9f5ffd516f63bca2535a35f40bbda479d47ddbb8b8f1b01':
+            '6c57b0bf3eefd2baa0ea39fd19898357b084fb72a5701b70daebeed212f07490',
+    },
+    'sam_seed_frame.py': {
+        # 2026-12-14 양손·왼손 추가: 오른손 한 손(기존 실행)은 설정·계약·결과 동일(convert pickle 바이트 동일, 기준 프레임은 sides 없으면 그대로).
+        '423543ce345321cd847238520776c8a5df91d61e421acbadf805f59ff007d725':
+            '8ad2b8a5c759463ea2c875895eb4731d9edf750cdb7d98a966e0cf3ceae21112',
+    },
 }
 
 
@@ -666,8 +749,14 @@ def repin_equivalent(pinned, identity):
     if previous == identity:
         return
     code, changed = upgrade_equivalent_code(previous.get('code'), identity['code'])
+    # 기준 프레임 추적기(sam_seed_frame.py)는 sam_request에 따로 고정됩니다. 결과 동일 변경이면 같이 갱신합니다.
+    request = dict(previous.get('sam_request') or {})
+    old, new = request.get('seed_tracker_sha256'), (identity.get('sam_request') or {}).get('seed_tracker_sha256')
+    if old and new and old != new and equivalent_code(SEED_TRACKER, old, new):
+        request['seed_tracker_sha256'] = new
+        changed.append(SEED_TRACKER.name)
     if changed:
-        _rewrite_with_backup(pinned, dict(previous, code=code), 'identity: ' + ', '.join(changed))
+        _rewrite_with_backup(pinned, dict(previous, code=code, sam_request=request), 'identity: ' + ', '.join(changed))
 
 
 def repin_equivalent_hands(recon):
@@ -759,7 +848,7 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
     if hand_points and object_mode == 'text':
         raise ValueError('hand points need object mode bbox_track or point_track')
     try:
-        hands = parse_object_points(hand_points) if hand_points else None
+        hands = parse_hand_points(hand_points) if hand_points else None
     except ValueError as e:
         raise ValueError('손 ' + str(e).replace('포인트 물체 추적은', '포인트 추적은')) from e
     seed_raw = json.loads(seed_raw) if isinstance(seed_raw, str) else seed_raw
@@ -986,7 +1075,12 @@ def execute(stage, episode, run_id, config_path, sam_prompt='', sam_scene='2d', 
             profile = assigned_hand_profile(cfg, raw_episode or episode)
         if profile:
             print('손 형상 프로필 지정:', profile, flush=True)
-        cli('18_fit_hands.py', recon, '--hand-side', 'right', *(['--hand-profile', str(profile)] if profile else []), '--no-view')
+        # 손 구성: SAM 손 추적 기록(작업자가 손마다 찍은 포인트)에서 읽습니다. 기록이 없거나 한 손 형식이면 지금까지처럼 오른손.
+        sides = tracked_hand_sides(project, scripts, episode)
+        side = sides[0] if len(sides) == 1 else 'both'
+        if side != 'right':
+            print('손 구성:', ', '.join('오른손' if s == 'right' else '왼손' for s in sides), flush=True)
+        cli('18_fit_hands.py', recon, '--hand-side', side, *(['--hand-profile', str(profile)] if profile else []), '--no-view')
     elif stage == 'validate':
         module(scripts / '18_fit_hands.py').verify(recon / 'hands')
     elif stage == 'publish':

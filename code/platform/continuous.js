@@ -2,13 +2,13 @@
 // 작업자: 분배·배정받은 RAW를 하나씩 띄워 카메라 1~4 첫 프레임에 포인트(카메라당 최대 20개)와 분할 대상을 넣고 '완료'하면
 // 대기열에 쌓이고 바로 다음 RAW가 나옵니다. 대기열은 서버가 완료한 순서대로 실행합니다(SAM3는 하나씩, 다음 RAW 전처리는 앞 SAM3 중에 미리).
 // 관리자: PC 현황 화면에서 남은 RAW를 고른 PC(작업자)들에 균등 분배·회수합니다.
-// 손 포인트: '찍는 대상: 물체 / 손' 버튼은 항상 보입니다(H 키로 전환). 손을 카메라 4대 모두에 찍으면 손 포인트 방식,
+// 손 포인트: '찍는 대상: 물체 / 오른손 / 왼손' 버튼은 항상 보입니다(H 키로 전환). 찍은 손을 카메라 4대 모두에 찍으면 손 포인트 방식,
 // 하나도 안 찍으면 손 텍스트 방식으로 실행합니다. 이 PC 기본 분할 방식이 '물체 포인트 + 손 포인트'이면 손 포인트가 필수입니다(contHandMust).
-let contHand={},contTarget='object';
+let contHand={},contHandL={},contTarget='object';  // contHand = 오른손, contHandL = 왼손 (outputs.js handPayload)
 function contHandOn(){return true}
 function contHandMust(){return typeof samDefault!=='undefined'&&!!samDefault&&samDefault.mode==='point_track_hand'}
-function contHandReady(c){return (contHand[c]||[]).some(p=>p[2]===1)}
-function contHandUsed(){return [1,2,3,4].some(c=>(contHand[c]||[]).length)}
+function contHandReady(c){return handCamReady(contHand,contHandL,c)}
+function contHandUsed(){const s=handSides(contHand,contHandL);return s.r||s.l}
 // 손 포인트는 4대 모두 찍거나(손 포인트 방식), 기본값이 손 포인트가 아니면 하나도 안 찍어도(손 텍스트 방식) 됩니다.
 function contHandOk(){return [1,2,3,4].every(contHandReady)||(!contHandMust()&&!contHandUsed())}
 let contDeferInit=false,contData=null,contEp='',contPoints={},contHistory=[],contLoaded=new Set(),contGen=0,contBusy=false,contSubmitting=false;
@@ -26,24 +26,24 @@ function contButtons(){
  const done=[1,2,3,4].filter(c=>(contPoints[c]||[]).some(p=>p[2]===1)).length;
  if(!contEp)return;
  const must=contHandMust(),used=contHandUsed(),handDone=[1,2,3,4].filter(contHandReady).length;
- const how=must?'카메라마다 물체와 손을 각각 클릭하세요.':used?'손 포인트는 카메라 4대 모두에 찍거나 모두 지우세요(지우면 손은 텍스트로 분할).':'카메라마다 물체를 클릭하세요. 손도 포인트로 지정하려면 "손"을 눌러 4대 모두 찍으세요(안 찍으면 손은 텍스트로 분할).';
- contStatus(contLoaded.size<4?contSeed.word()+' 사진을 불러오는 중…':done<4||!contHandOk()?'물체 '+done+'/4 · 손 '+handDone+'/4 · '+how+' 지금 찍는 대상: '+(contTarget==='hand'?'손':'물체')+' (H 키로 전환)':!$('contPrompt').value.trim()?'분할 대상(텍스트)을 입력하세요.':'준비 완료 · 손은 '+(handDone===4?'포인트':'텍스트')+'로 분할 · "완료 · 다음"을 누르면 대기열에 넣고 다음 RAW로 넘어갑니다.');
+ const how=must?'카메라마다 물체와 손(오른손·왼손 각각)을 클릭하세요.':used?'찍은 손(오른손·왼손)은 카메라 4대 모두에 찍거나 모두 지우세요(지우면 손은 텍스트로 분할).':'카메라마다 물체를 클릭하세요. 손도 포인트로 지정하려면 "오른손"/"왼손"을 눌러 4대 모두 찍으세요(안 찍으면 손은 텍스트로 분할).';
+ contStatus(contLoaded.size<4?contSeed.word()+' 사진을 불러오는 중…':done<4||!contHandOk()?'물체 '+done+'/4 · 손 '+handDone+'/4 · '+how+' 지금 찍는 대상: '+PICK_NAMES[contTarget]+' (H 키로 전환)':!$('contPrompt').value.trim()?'분할 대상(텍스트)을 입력하세요.':'준비 완료 · 손은 '+(handDone===4?'포인트('+(()=>{const s=handSides(contHand,contHandL);return s.r&&s.l?'양손':s.l?'왼손':'오른손'})()+')':'텍스트')+'로 분할 · "완료 · 다음"을 누르면 대기열에 넣고 다음 RAW로 넘어갑니다.');
 }
 function contLabel(c){
- const pts=contPoints[c]||[],hands=contHand[c]||[],count=a=>{const pos=a.filter(p=>p[2]===1).length;return '포함 '+pos+' · 제외 '+(a.length-pos)},clear=' <button type="button" class="linkbtn" data-cont-clear="'+c+'">지우기</button>';
+ const pts=contPoints[c]||[],hands=(contHand[c]||[]).concat(contHandL[c]||[]),count=a=>{const pos=a.filter(p=>p[2]===1).length;return '포함 '+pos+' · 제외 '+(a.length-pos)},clear=' <button type="button" class="linkbtn" data-cont-clear="'+c+'">지우기</button>';
  if(!contHandOn())return pts.length?'<b>'+count(pts)+'</b>'+clear:'포인트 없음';
- return '물체 '+(pts.length?'<b>'+count(pts)+'</b>':'없음')+' · 손 '+(hands.length?'<b>'+count(hands)+'</b>':'없음')+(pts.length||hands.length?clear:'');
+ return '물체 '+(pts.length?'<b>'+count(pts)+'</b>':'없음')+handCountLabel(contHand,contHandL,c,count)+(pts.length||hands.length?clear:'');
 }
 function contSetTarget(target){
- contTarget=target==='hand'&&contHandOn()?'hand':'object';
+ contTarget=(target==='hand'||target==='lhand')&&contHandOn()?target:'object';
  for(const b of $('contTarget').querySelectorAll('[data-cont-target]')){const on=b.dataset.contTarget===contTarget;b.classList.toggle('current',on);b.setAttribute('aria-pressed',on)}
  contButtons();
 }
 // 기본 분할 방식이 바뀌면(실행 화면의 '기본값으로 저장') 손 포인트가 필수인지 여부가 바뀝니다.
-function contHandView(){$('contTarget').hidden=!contHandOn();if(!contHandOn())contHand={};contSetTarget(contTarget);[1,2,3,4].forEach(contPaint)}
+function contHandView(){$('contTarget').hidden=!contHandOn();if(!contHandOn()){contHand={};contHandL={}}contSetTarget(contTarget);[1,2,3,4].forEach(contPaint)}
 function contPaint(c){
  const canvas=$('contImages').querySelector('canvas[data-cam="'+c+'"]');if(!canvas)return;
- paintBox(canvas,null,contPoints[c]||[],contHandOn()?contHand[c]||[]:null);
+ paintBox(canvas,null,contPoints[c]||[],contHandOn()?contHand[c]||[]:null,contHandOn()?contHandL[c]||[]:null);
  const label=$('contImages').querySelector('[data-cont-label="'+c+'"]');if(label)label.innerHTML=contLabel(c);
 }
 function contPrefetch(ep){if(!ep)return;for(const cam of [1,2,3,4]){const i=new Image();i.src=outputUrl('preview',{episode:ep,cam,position:0})}}
@@ -62,7 +62,7 @@ $('contHandProfile').onchange=()=>contHandProfileView();
 // 기준 프레임(테스트 옵션, outputs.js makeSeedPicker): 켜기/끄기와 마지막으로 고른 위치(비율)는 브라우저에 저장되어 RAW마다 이어서 씁니다. 프레임을 바꾸면 사진·포인트만 다시 불러옵니다.
 const contSeed=makeSeedPicker($('contSeedBox'),()=>{if(contEp)contShow(contEp,true)});
 async function contShow(ep,onlyImages=false){
- contEp=ep||'';contPoints={};contHand={};contHistory=[];contLoaded=new Set();const gen=++contGen;contSetTarget('object');
+ contEp=ep||'';contPoints={};contHand={};contHandL={};contHistory=[];contLoaded=new Set();const gen=++contGen;contSetTarget('object');
  const todo=contTodo();
  if(onlyImages&&contEp)return contShowImages(gen,todo);
  $('contPicker').hidden=!contEp;$('contEmpty').hidden=!!contEp;
@@ -86,26 +86,27 @@ function contShowImages(gen,todo){
   canvas.oncontextmenu=e=>e.preventDefault();canvas.style.cursor='copy';
   canvas.onpointerdown=e=>{
    if(!contLoaded.has(cam)||(e.button!==0&&e.button!==2))return;e.preventDefault();
-   const onHand=contHandOn()&&contTarget==='hand',store=onHand?contHand:contPoints,what=onHand?'손':'물체';
+   const target=contHandOn()?contTarget:'object',store=contStore(target),what=PICK_NAMES[target];
    const pts=store[cam]||(store[cam]=[]),neg=e.button===2||e.shiftKey;
    if(neg&&!pts.some(p=>p[2]===1)){contStatus('카메라 '+cam+': 먼저 '+what+' 위를 왼쪽 클릭해 포함 포인트를 찍으세요.');return}
    if(pts.length>=CONT_MAX_POINTS){contStatus('카메라 '+cam+': '+what+' 포인트는 '+CONT_MAX_POINTS+'개까지입니다.');return}
    const r=canvas.getBoundingClientRect();
    pts.push([Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height)),neg?0:1]);
-   contHistory.push([cam,onHand]);contPaint(cam);contButtons();
+   contHistory.push([cam,target]);contPaint(cam);contButtons();
   };
   seedWait.then(()=>{if(gen!==contGen)return;img.src=contSeed.url(contEp,cam);for(const w of $('contImages').querySelectorAll('.seedWord'))w.textContent=contSeed.word()});
  }
  if(!contSeed.st.on)contPrefetch(todo[idx+1]);contButtons();
 }
-$('contImages').addEventListener('click',e=>{const b=e.target.closest('[data-cont-clear]');if(!b)return;const c=+b.dataset.contClear;contPoints[c]=[];contHand[c]=[];contHistory=contHistory.filter(x=>x[0]!==c);contPaint(c);contButtons()});
+$('contImages').addEventListener('click',e=>{const b=e.target.closest('[data-cont-clear]');if(!b)return;const c=+b.dataset.contClear;contPoints[c]=[];contHand[c]=[];contHandL[c]=[];contHistory=contHistory.filter(x=>x[0]!==c);contPaint(c);contButtons()});
 $('contTarget').addEventListener('click',e=>{const b=e.target.closest('[data-cont-target]');if(b)contSetTarget(b.dataset.contTarget)});
 document.addEventListener('keydown',e=>{
  if(e.key.toLowerCase()!=='h'||e.ctrlKey||e.metaKey||e.altKey||/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))return;
- if(page==='run'&&contHandOn()&&contEp&&!$('contPicker').hidden)contSetTarget(contTarget==='hand'?'object':'hand');
+ if(page==='run'&&contHandOn()&&contEp&&!$('contPicker').hidden)contSetTarget(PICK_NEXT[contTarget]);
 });
-$('contUndo').onclick=()=>{const last=contHistory.pop();if(!last)return;const [c,onHand]=last;((onHand?contHand:contPoints)[c]||[]).pop();contPaint(c);contButtons()};
-$('contClearAll').onclick=()=>{contPoints={};contHand={};contHistory=[];[1,2,3,4].forEach(contPaint);contButtons()};
+function contStore(target){return target==='hand'||target===true?contHand:target==='lhand'?contHandL:contPoints}
+$('contUndo').onclick=()=>{const last=contHistory.pop();if(!last)return;const [c,target]=last;(contStore(target)[c]||[]).pop();contPaint(c);contButtons()};
+$('contClearAll').onclick=()=>{contPoints={};contHand={};contHandL={};contHistory=[];[1,2,3,4].forEach(contPaint);contButtons()};
 $('contPrompt').oninput=contButtons;
 $('contSkip').onclick=()=>{
  if(!contEp)return;const i=contSkipped.indexOf(contEp);if(i>=0)contSkipped.splice(i,1);contSkipped.push(contEp);
@@ -114,7 +115,7 @@ $('contSkip').onclick=()=>{
 $('contDone').onclick=async()=>{
  if(!contReady()||contSubmitting)return;contSubmitting=true;contButtons();
  const round=a=>a.map(([x,y,l])=>[Math.round(x*10000)/10000,Math.round(y*10000)/10000,l]);
- const ep=contEp,points={},hands=[1,2,3,4].every(contHandReady)?{}:null;for(const c of [1,2,3,4]){points[String(c-1)]=round(contPoints[c]);if(hands)hands[String(c-1)]=round(contHand[c])}
+ const ep=contEp,points={},hands=[1,2,3,4].every(contHandReady)?handPayload(contHand,contHandL):null;for(const c of [1,2,3,4])points[String(c-1)]=round(contPoints[c]);
  try{
   await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,seed_raw:contSeed.payload(),defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps(),hand_profile:$('contHandBox').hidden?null:$('contHandProfile').value})});
   const i=contSkipped.indexOf(ep);if(i>=0)contSkipped.splice(i,1);

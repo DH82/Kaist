@@ -225,11 +225,31 @@ MANO 코드가 같아도 다음 변경은 입력을 바꿔 결과에 영향을 �
 - `gt_valid (4,21,1)`: v7은 카메라별 MediaPipe 관절 신뢰도, HandQuery는 카메라별 관절 가시성입니다.
 - 코드: `00_scripts/18_fit_hands.py`(실행·재개·계약), `00_scripts/hq_stage_worker.py`(추론·피팅·변환·검수 영상), `00_scripts/handquery/`(HandQuery 추론 코드, Apache-2.0, github.com/ReconWorldLab/handquery `e078118` 그대로). Python 환경은 기존 hamba-env를 그대로 씁니다(새 패키지 없음).
 - weight: `handquery/checkpoints/handquery_vitb.pt`(632 MB). 없으면 업데이터가 NAS `Weight/handquery/checkpoints/`에서 받습니다.
-- 양손(`--hand-side both`)은 HandQuery로 검증하지 않아 v7 경로가 그대로 남아 있습니다(운영 Worker는 항상 오른손).
+- 양손(`--hand-side both`)은 HandQuery로 검증하지 않아 v7 경로가 그대로 남아 있습니다(운영 Worker는 항상 오른손). → 4.10에서 HandQuery 양손으로 바뀜.
 - 업데이트 전에 3D 복원까지 끝나고 MANO를 기다리던 실행은 다른 `00_scripts` 변경 때와 같이 3D 복원부터 다시 합니다.
 - 알려진 한계(12-09 100개 비교): v7 실루엣 IoU가 낮던(약 0.74) 에피소드 약 30개에서 HandQuery의 꺾임 이상 비율이 오히려 높았습니다(70~98%). 원인은 아직 확인하지 못했습니다.
 - Docker를 쓰지 않는 PC(native GPU Worker)는 `00_scripts`를 수동으로 옮기고 체크포인트를 `<dependency_root 또는 pipeline_root>/handquery/checkpoints/`에 둡니다.
 - 되돌리기: 이 커밋을 `git revert` 하고 업데이트합니다.
+
+### 4.10 2026-12-14 — 양손·왼손 (작업자가 손마다 포인트)
+
+양손 영상이 들어오기 시작했는데, 지금까지는 두 손을 "손" 포인트로 같이 찍어 SAM 손 마스크 하나(`mask/<cam>/1`)로 합치고 손 단계가 그 합집합의 bbox 하나로 **오른손 하나**를 피팅했습니다(두 손을 덮는 크롭 → 한쪽 손에 붙거나 사이로 끌려감). 검증(`mano_integrity`)은 구조만 보므로 그대로 저장됐습니다. 왼손만 나온 영상도 오른손으로 피팅됐습니다.
+
+| 단계 | 바뀐 것 |
+|---|---|
+| UI (실행 설정·연속 모드) | 찍는 대상 `물체 / 오른손 / 왼손` (H 키 순환). 오른손 파랑 네모, 왼손 보라 네모. 왼손을 하나도 안 찍으면 지금까지 형식(카메라별 리스트 = 오른손 한 손)으로 보냅니다 |
+| 손 포인트 형식 | 양손: `{"0".."3": {"right": [[x,y,l],...], "left": [...]}}`. 카메라 4대가 같은 손 구성이어야 합니다(UI `hand_points_by_side`, Worker `parse_hand_points`) |
+| SAM 손 추적 | `sam_hand_rotate.run_sides`: 손마다 지금까지의 한 손 추적(카메라 2 회전 포함)을 따로 돌려 `1/`(합집합, 검수·추적·3D 복원은 그대로), `sides/<side>/`(손별), `record.json`의 `hand_sides`를 씁니다. 한 번 로드(`sam_combo`)·기준 프레임(`sam_seed_frame.merge`)도 같은 경로 |
+| 손 단계 | Worker가 `04_masks/<ep>/hand_track/<cam>/record.json`의 `hand_sides`로 `--hand-side right\|left\|both`를 넘깁니다(기록이 없으면 `right`). `left`/`both`도 HandQuery입니다 |
+| 손 나누기 | 승인된 손 마스크(합집합, 작업자 수정 반영)의 픽셀을 가장 가까운 손별 SAM 추적 마스크의 손으로 보냅니다. 두 추적에서 `0.04·max(W,H)`(848×480에서 34 px)보다 먼 픽셀은 버립니다. 손마다 그 bbox로 HandQuery 추론(`side=left`는 HandQuery가 원래 지원) |
+| 왼손 피팅·저장 | `MANO_LEFT.pkl`의 shapedirs x 성분이 오른손과 부호가 같아(알려진 버그) β≠0이면 왼손이 오른손의 거울이 되지 않습니다(β 크기 1에서 14 mm). 피팅 레이어에 HandQuery의 `fix_left_shapedirs`와 같은 보정을 넣고, 운영 형식(v7·`mano_integrity`와 같음: 오른손 MANO + x 반전, 회전은 `M·R·M`, `hand_reg_cidx` 키 0)으로 바꿔 저장합니다. 합성 시험에서 변환 오차 2e-6 m, `mano_integrity` 통과 |
+| 검수 영상 | 두 손을 함께 렌더(오른손 보라, 왼손 초록) |
+
+- 오른손 한 손 실행은 settings·계약·결과가 그대로입니다(`hq_settings`가 같은 dict, `convert` 결과 pickle 바이트 동일 확인). 왼손·양손 실행만 settings에 `sides`·`hand_split`·`left_hand`, 계약에 `hand_tracks`(손별 추적 마스크 스냅샷)가 더해집니다.
+- 결과 파일: `hand_reg.pkl` 등의 프레임별 dict에 `'left'` 키가 더해집니다(하류 `export_hand_mano_trajectory.py`, `viz_prepare.py`는 이미 `{side: ...}`를 읽음). 중간 결과 `hands/handquery/<side>_pred2d.npz`, `<side>_mano_fit.npz`, `net.json`·`fit.json`은 양손이면 손별 항목.
+- 손별 추적 마스크가 없는 양손 실행(예: 업데이트 전에 SAM을 돌린 에피소드)은 손 단계가 추론 전에 멈춥니다 → 손 포인트를 손마다 찍어 SAM3부터 다시.
+- 예전 v7 양손 경로(`run_v7`)는 이미 만든 결과의 검증에만 남습니다.
+- 시험: `deploy/test_two_hands.py`(UI 이미지 + GPU 이미지 `python3`), `deploy/test_two_hands_sam.py`(sam-env).
 
 ## 5. 관련 파일
 

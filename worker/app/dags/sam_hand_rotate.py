@@ -64,7 +64,67 @@ def unrotate(out, points, meta):
     (out / 'record.json').write_text(json.dumps(record, indent=2, ensure_ascii=False))
 
 
+SIDES = ('right', 'left')
+
+
+def run_sides(p, case, job, thresh):
+    """양손 job: points가 {"right": [...], "left": [...]}(작업자가 손마다 찍은 포인트, 하나만 있어도 됨).
+
+    손마다 지금까지와 같은 한 손 추적(회전 포함)을 따로 돌리고 합칩니다.
+      <out>/1/<f>.png             두 손 합집합 — 검수·추적·3D 복원은 지금까지와 같은 손 마스크 하나를 씁니다
+      <out>/sides/<side>/<f>.png  손별 추적 마스크 — 손 단계(18_fit_hands)가 승인된 손 마스크를 손별로 나누는 기준
+      <out>/seed/<side>_*.jpg     손별 첫 프레임 그림, seed/selected.jpg 등은 오른손(없으면 왼손) 것
+      <out>/record.json           손별 기록(sides)과 합친 요약
+    """
+    import numpy as np
+    out = job['out']
+    out.mkdir(parents=True)   # must be new (한 손 추적과 같음)
+    work = out / '.sides'
+    sides = [s for s in SIDES if job['points'].get(s)]
+    records = {}
+    for side in sides:
+        print(f'SAM: 손 추적 cam {job["cam"]} — {"오른손" if side == "right" else "왼손"}', flush=True)
+        part = work / side
+        run_job(p, case, {**job, 'points': job['points'][side], 'out': part}, thresh)
+        records[side] = json.loads((part / 'record.json').read_text())
+    (out / '1').mkdir()
+    (out / 'seed').mkdir()
+    frames = int(json.loads((case / 'metadata.json').read_text())['frame_num'])
+    nonempty = []
+    for f in range(frames):
+        union = None
+        for side in sides:
+            path = work / side / '1' / f'{f}.png'
+            if path.is_file():
+                with Image.open(path) as img:
+                    m = np.asarray(img.convert('L')) > 127
+                union = m if union is None else union | m
+        if union is not None and union.any():
+            Image.fromarray(union.astype(np.uint8) * 255).save(out / '1' / f'{f}.png')
+            nonempty.append(f)
+    (out / 'sides').mkdir()
+    for side in sides:
+        shutil.move(str(work / side / '1'), str(out / 'sides' / side))
+        for img in (work / side / 'seed').glob('*.jpg'):
+            shutil.copy(img, out / 'seed' / f'{side}_{img.name}')
+    main = sides[0]
+    for img in (work / main / 'seed').glob('*.jpg'):
+        shutil.copy(img, out / 'seed' / img.name)
+    shutil.rmtree(work)
+    done = set(nonempty)
+    record = dict(records[main])
+    record.update(frames=frames, nonempty_frames=len(nonempty), empty_frames=[f for f in range(frames) if f not in done],
+                  points_by_side=job['points'], hand_sides=sides,
+                  sides={s: {k: v for k, v in records[s].items() if k != 'empty_frames'} for s in sides},
+                  note='Two-hand mode: each operator-labelled hand tracked separately with the single-hand tracker; '
+                       '1/ is their union (review/tracking/3D unchanged), sides/<side>/ keeps each hand for MANO.')
+    (out / 'record.json').write_text(json.dumps(record, indent=2, ensure_ascii=False))
+    return record
+
+
 def run_job(p, case, job, thresh):
+    if isinstance(job['points'], dict):
+        return run_sides(p, case, job, thresh)
     if job['rotate'] != 180:
         return hand.run_camera(p, case, job['cam'], job['points'], job['out'], thresh)
     out = job['out']
@@ -85,7 +145,17 @@ def parse_jobs(text):
         rotate = int(j.get('rotate', 0))
         if rotate not in (0, 180):
             raise ValueError('rotate는 0 또는 180만 됩니다.')
-        jobs.append({'cam': int(j['cam']), 'points': parse_points(j['points']), 'out': Path(j['out']).resolve(), 'rotate': rotate})
+        points = j['points']
+        if isinstance(points, dict):
+            # 양손: {"right": [...], "left": [...]} — 손마다 따로 추적합니다(run_sides).
+            if not points or set(points) - set(SIDES):
+                raise ValueError('손 포인트는 right/left로만 나눕니다.')
+            points = {s: parse_points(points[s]) for s in SIDES if points.get(s)}
+            if not points:
+                raise ValueError('손 포인트가 없습니다.')
+        else:
+            points = parse_points(points)
+        jobs.append({'cam': int(j['cam']), 'points': points, 'out': Path(j['out']).resolve(), 'rotate': rotate})
     return jobs
 
 

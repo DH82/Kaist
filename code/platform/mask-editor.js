@@ -24,6 +24,39 @@ const hcBatch={running:false,stop:false,track:false,leaveOk:false};  // track: �
 const hcEmptyNav={running:false,stop:false,lists:{},saves:[]};
 
 function hcTool(){return $('hcBrushMode').value}
+// ---- 양손 손별 라벨 ----
+// 양손 에피소드(hcMeta.hand_sides)는 손 마스크(두 손 합집합)와 함께 오른손/왼손 라벨 층을 편집합니다(entry.sides).
+// 브러시·마법봉으로 손을 칠하면 고른 손(hcHandSide, R로 전환)의 라벨로 표시되고 다른 손 라벨에서는 빠집니다.
+// 지우개·마법봉 빼기는 고른 손 자리만 지웁니다(다른 손은 그대로). 정리 도구·빈 마스크 찾기/채우기도 고른 손에만 적용됩니다.
+// 이미 칠해진 손 위를 다른 손으로 다시 칠하면 손 라벨만 바뀝니다. MANO 손 단계가 이 라벨로 두 손을 나눕니다.
+// 색: 오른손 = 손 색, 왼손 = 파랑. 손 픽셀은 항상 둘 중 하나입니다(저장할 때 서버가 라벨 없는 손 픽셀을 가장 가까운 손으로 붙임).
+const HC_SIDE_COLORS={left:'#3c96ff'};
+function hcSide(){return $('hcHandSide').value==='left'?'left':'right'}
+function hcSideName(){return hcSide()==='left'?'왼손':'오른손'}
+// 양손 에피소드면 요청에 붙일 {side}, 아니면 {}.
+function hcSideReq(){return hcMeta?.hand_sides?{side:hcSide()}:{}}
+// 양손: 고른 손 라벨 안쪽만 손 마스크와 그 손 라벨에서 지웁니다(shape = 지울 모양을 그리는 함수).
+function hcSideErase(e,shape){
+ const own=e.sides[hcSide()],t=e.eraseTmp||(e.eraseTmp=document.createElement('canvas'));
+ if(t.width!==e.width||t.height!==e.height){t.width=e.width;t.height=e.height}
+ const c=t.getContext('2d');c.globalCompositeOperation='source-over';c.clearRect(0,0,t.width,t.height);shape(c);
+ c.globalCompositeOperation='destination-in';c.drawImage(own,0,0);c.globalCompositeOperation='source-over';
+ const m=e.mask.getContext('2d');m.globalCompositeOperation='destination-out';m.drawImage(t,0,0);m.globalCompositeOperation='source-over';
+ const o=own.getContext('2d');o.globalCompositeOperation='destination-out';shape(o);o.globalCompositeOperation='source-over';
+}
+function hcAlphaCanvas(img,w,h){
+ const c=document.createElement('canvas');c.width=w;c.height=h;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
+ const px=ctx.getImageData(0,0,w,h);
+ for(let i=0;i<px.data.length;i+=4){const inside=px.data[i]>0;px.data[i]=px.data[i+1]=px.data[i+2]=255;px.data[i+3]=inside?255:0}
+ ctx.putImageData(px,0,0);return c;
+}
+// 고른 손 라벨에 shape(ctx를 받아 그리는 함수)를 더하고 다른 손 라벨에서는 뺍니다. erase=true면 두 손 라벨 모두에서 뺍니다.
+function hcSidesPaint(e,shape,erase){
+ if(!e.sides)return;
+ for(const [s,c] of Object.entries(e.sides)){
+  const ctx=c.getContext('2d');ctx.globalCompositeOperation=!erase&&s===hcSide()?'source-over':'destination-out';shape(ctx);ctx.globalCompositeOperation='source-over';
+ }
+}
 function hcEditKey(){return $('hcEditObj').value+':'+hcFrame}
 function hcEditDirtyCams(){return [0,1,2,3].filter(cam=>hcEdit.cams[cam]?.ready&&hcEdit.cams[cam].dirty)}
 function hcEditDirty(){return hcEditDirtyCams().length>0}
@@ -49,6 +82,10 @@ function hcEditControls(){
  $('hcSaveEdits').disabled=busy||!dirty.length;$('hcDiscardEdits').disabled=busy||!dirty.length;
  $('hcEditUndo').disabled=busy||!hcEdit.history.length;$('hcEditRedo').disabled=busy||!hcEdit.future.length;
  $('hcSaveEdits').textContent='수정 저장';
+ const twoHands=Boolean(hcMeta?.hand_sides);
+ $('hcHandSideBox').hidden=!twoHands;$('hcLegendSides').hidden=!twoHands;
+ if(twoHands&&!$('hcHandSide').style.outline)hcSetSide(hcSide());
+ if(twoHands!==$('hcEditHelp').textContent.includes('R 오른손'))hcSetTool(hcTool());  // 도움말에 R 단축키 넣기/빼기
  const ready=hcWandReadyCams(),pending=hcWandPendingCams();
  // 분할 중에도 Enter(적용)를 받을 수 있습니다. 끝나는 대로 적용·저장합니다.
  $('hcWandApply').disabled=busy||!(ready.length||hcWandBusyCams().length);$('hcWandClear').disabled=busy||!we?.wand.points.length;$('hcWandClearAll').disabled=busy||!pending.length;
@@ -93,10 +130,20 @@ function hcEditRender(cam){
   const region=e.scratch.getContext('2d');region.globalCompositeOperation='source-over';region.clearRect(0,0,e.width,e.height);
   region.putImageData(e.original,0,0);region.drawImage(e.mask,0,0);
   ctx.drawImage(e.rgb,0,0);ctx.globalCompositeOperation='destination-in';ctx.drawImage(e.scratch,0,0);ctx.globalCompositeOperation='source-over';
-  tint.globalCompositeOperation='source-over';tint.clearRect(0,0,e.width,e.height);
-  tint.fillStyle=e.obj===0?hcMaskColors.object:hcMaskColors.hand;tint.fillRect(0,0,e.width,e.height);
-  tint.globalCompositeOperation='destination-in';tint.drawImage(e.mask,0,0);
-  ctx.globalAlpha=.48;ctx.drawImage(e.tint,0,0);ctx.globalAlpha=1;
+  const layer=(color,inside,outside=[])=>{
+   tint.globalCompositeOperation='source-over';tint.clearRect(0,0,e.width,e.height);
+   tint.fillStyle=color;tint.fillRect(0,0,e.width,e.height);
+   tint.globalCompositeOperation='destination-in';for(const c of inside)tint.drawImage(c,0,0);
+   tint.globalCompositeOperation='destination-out';for(const c of outside)tint.drawImage(c,0,0);
+   tint.globalCompositeOperation='source-over';ctx.globalAlpha=.48;ctx.drawImage(e.tint,0,0);ctx.globalAlpha=1;
+  };
+  if(e.sides){
+   // 양손: 왼손 라벨 = 파랑, 나머지 손 = 손 색(오른손) (서버 이미지와 같은 색)
+   layer(HC_SIDE_COLORS.left,[e.mask,e.sides.left],[e.sides.right]);
+   const notLeft=e.scratch.getContext('2d');notLeft.globalCompositeOperation='source-over';notLeft.clearRect(0,0,e.width,e.height);
+   notLeft.drawImage(e.sides.left,0,0);notLeft.globalCompositeOperation='destination-out';notLeft.drawImage(e.sides.right,0,0);notLeft.globalCompositeOperation='source-over';
+   layer(hcMaskColors.hand,[e.mask],[e.scratch]);
+  }else layer(e.obj===0?hcMaskColors.object:hcMaskColors.hand,[e.mask]);
  }
  if(e.wand?.mask){
   // 마법봉 결과(적용 전)는 노란색으로 겹쳐 보여 줍니다.
@@ -133,7 +180,13 @@ function hcEditLoad(cam){
   const ctx=entry.mask.getContext('2d',{willReadFrequently:true});ctx.drawImage(maskImage,0,0);
   const px=ctx.getImageData(0,0,data.width,data.height);
   for(let i=0;i<px.data.length;i+=4){const inside=px.data[i]>0;px.data[i]=px.data[i+1]=px.data[i+2]=255;px.data[i+3]=inside?255:0}
-  ctx.putImageData(px,0,0);entry.original=ctx.getImageData(0,0,data.width,data.height);entry.ready=true;
+  ctx.putImageData(px,0,0);entry.original=ctx.getImageData(0,0,data.width,data.height);
+  if(data.sides){
+   const imgs=await Promise.all(['right','left'].map(s=>hcEditImage('data:image/png;base64,'+data.sides[s])));
+   if(hcEdit.cams[cam]!==entry)return null;
+   entry.sides={right:hcAlphaCanvas(imgs[0],data.width,data.height),left:hcAlphaCanvas(imgs[1],data.width,data.height)};
+  }
+  entry.ready=true;
   // 물체 이름 기본값: 이 에피소드 SAM3 실행에 쓴 프롬프트
   if(hcEdit.names[0]===null&&data.sam_prompt){hcEdit.names[0]=data.sam_prompt;hcWandSyncName()}
   hcEditControls();
@@ -156,7 +209,8 @@ function hcEditWarm(){
  clearTimeout(hcEdit.warmTimer);
  hcEdit.warmTimer=setTimeout(()=>{if(hcEdit.hover!==null&&!hcTimer&&!hcBatch.running&&!hcEditBlocked())hcEditLoad(hcEdit.hover)},150);
 }
-function hcEditSnap(cam,e){return {cam,entry:e,pixels:e.mask.getContext('2d').getImageData(0,0,e.width,e.height),dirty:e.dirty}}
+function hcEditSnap(cam,e){return {cam,entry:e,pixels:e.mask.getContext('2d').getImageData(0,0,e.width,e.height),dirty:e.dirty,
+ sides:e.sides?Object.fromEntries(Object.entries(e.sides).map(([s,c])=>[s,c.getContext('2d').getImageData(0,0,e.width,e.height)])):null}}
 // 되돌리기 한 단계 = 카메라 여러 개의 스냅숏. 마법봉을 여러 카메라에 한꺼번에 적용해도 한 번에 되돌립니다.
 function hcEditPushHistory(snaps){
  hcEdit.history.push(snaps);
@@ -166,11 +220,16 @@ function hcEditPushHistory(snaps){
 // ---- 브러시 ----
 function hcEditPoint(cam,ev){const r=$('hcEdit'+cam).getBoundingClientRect(),e=hcEdit.cams[cam],w=e?.width||$('hcImage'+cam).naturalWidth||r.width,h=e?.height||$('hcImage'+cam).naturalHeight||r.height;return {x:Math.max(0,Math.min(w-1,(ev.clientX-r.left)*w/r.width)),y:Math.max(0,Math.min(h-1,(ev.clientY-r.top)*h/r.height))}}
 function hcEditDraw(e,from,to){
- const ctx=e.mask.getContext('2d'),radius=Number($('hcRadius').value);
- ctx.globalCompositeOperation=hcTool()==='add'?'source-over':'destination-out';ctx.fillStyle=ctx.strokeStyle='white';
- if(from){ctx.lineWidth=2*radius;ctx.lineCap='round';ctx.lineJoin='round';ctx.beginPath();ctx.moveTo(from.x,from.y);ctx.lineTo(to.x,to.y);ctx.stroke()}
- else{ctx.beginPath();ctx.arc(to.x,to.y,radius,0,Math.PI*2);ctx.fill()}
- ctx.globalCompositeOperation='source-over';
+ const radius=Number($('hcRadius').value),erase=hcTool()!=='add';
+ const shape=ctx=>{
+  ctx.fillStyle=ctx.strokeStyle='white';
+  if(from){ctx.lineWidth=2*radius;ctx.lineCap='round';ctx.lineJoin='round';ctx.beginPath();ctx.moveTo(from.x,from.y);ctx.lineTo(to.x,to.y);ctx.stroke()}
+  else{ctx.beginPath();ctx.arc(to.x,to.y,radius,0,Math.PI*2);ctx.fill()}
+ };
+ if(erase&&e.sides){hcSideErase(e,shape);return}  // 양손: 고른 손만 지웁니다
+ const ctx=e.mask.getContext('2d');
+ ctx.globalCompositeOperation=erase?'destination-out':'source-over';shape(ctx);ctx.globalCompositeOperation='source-over';
+ hcSidesPaint(e,shape,erase);
 }
 async function hcEditFlush(stroke){
  const e=await hcEditLoad(stroke.cam);
@@ -320,9 +379,17 @@ async function hcWandApply(){
  const mode=$('hcWandMode').value;
  hcEditPushHistory(cams.map(cam=>hcEditSnap(cam,hcEdit.cams[cam])));
  for(const cam of cams){
-  const e=hcEdit.cams[cam],ctx=e.mask.getContext('2d');
-  if(mode==='replace')ctx.clearRect(0,0,e.width,e.height);
-  ctx.globalCompositeOperation=mode==='subtract'?'destination-out':'source-over';ctx.drawImage(e.wand.mask,0,0);ctx.globalCompositeOperation='source-over';
+  const e=hcEdit.cams[cam],ctx=e.mask.getContext('2d'),wm=e.wand.mask;
+  if(mode==='replace'){
+   // 양손: '교체'는 고른 손만 바꿉니다(그 손 라벨 자리를 손 마스크에서 지우고 새 결과로). 다른 손은 그대로 둡니다.
+   if(e.sides){const old=e.sides[hcSide()];ctx.globalCompositeOperation='destination-out';ctx.drawImage(old,0,0);old.getContext('2d').clearRect(0,0,e.width,e.height)}
+   else ctx.clearRect(0,0,e.width,e.height);
+  }
+  if(mode==='subtract'&&e.sides)hcSideErase(e,c=>c.drawImage(wm,0,0));  // 양손: 고른 손에서만 뺍니다
+  else{
+   ctx.globalCompositeOperation=mode==='subtract'?'destination-out':'source-over';ctx.drawImage(wm,0,0);ctx.globalCompositeOperation='source-over';
+   hcSidesPaint(e,c=>c.drawImage(wm,0,0),mode==='subtract');
+  }
   e.wand=null;e.dirty=true;hcEditRender(cam);
  }
  hcEdit.wandCam=hcWandNextCam();
@@ -361,7 +428,7 @@ function hcEditSwap(from,to){
  const live=step.filter(s=>hcEdit.cams[s.cam]===s.entry);
  if(!live.length){hcEditControls();return}
  to.push(live.map(s=>hcEditSnap(s.cam,s.entry)));
- for(const s of live){s.entry.mask.getContext('2d').putImageData(s.pixels,0,0);s.entry.dirty=s.dirty;hcEditSchedule(s.cam)}
+ for(const s of live){s.entry.mask.getContext('2d').putImageData(s.pixels,0,0);if(s.sides&&s.entry.sides)for(const k in s.sides)s.entry.sides[k].getContext('2d').putImageData(s.sides[k],0,0);s.entry.dirty=s.dirty;hcEditSchedule(s.cam)}
  hcEditControls();
 }
 function hcEditUndo(){if(!hcEdit.saving&&!hcEdit.stroke)hcEditSwap(hcEdit.history,hcEdit.future)}
@@ -373,22 +440,24 @@ async function hcEditDiscard(){
 }
 
 // ---- 저장 ----
-function hcEditPng(e){
+function hcEditPng(e,source=e.mask){
  const out=document.createElement('canvas');out.width=e.width;out.height=e.height;const ctx=out.getContext('2d');
- ctx.fillStyle='black';ctx.fillRect(0,0,e.width,e.height);ctx.drawImage(e.mask,0,0);
+ ctx.fillStyle='black';ctx.fillRect(0,0,e.width,e.height);ctx.drawImage(source,0,0);
  const px=ctx.getImageData(0,0,e.width,e.height);
  for(let i=0;i<px.data.length;i+=4){const v=px.data[i]>=128?255:0;px.data[i]=px.data[i+1]=px.data[i+2]=v;px.data[i+3]=255}
  ctx.putImageData(px,0,0);return out.toDataURL('image/png').split(',')[1];
 }
 // 저장할 내용을 지금 캔버스에서 떼어 냅니다(이후 화면을 비워도 저장 내용은 그대로).
-function hcEditItems(cams){return cams.map(cam=>{const e=hcEdit.cams[cam];return {cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,png:hcEditPng(e)}})}
+function hcEditItems(cams){return cams.map(cam=>{const e=hcEdit.cams[cam];return {cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,png:hcEditPng(e),
+ ...(e.sides?{sides:Object.fromEntries(Object.entries(e.sides).map(([s,c])=>[s,hcEditPng(e,c)])),sides_sha256:e.data.sides_sha256}:{})}})}
+function hcSideFields(it){return it.sides?{sides:it.sides,sides_sha256:it.sides_sha256}:{}}
 function hcPostTo(path,data){return hcRequest(path+'/edit',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(data)})}
 // items를 저장합니다. 저장된 항목은 done에 넣습니다(옛 워커의 카메라별 저장이 중간에 실패해도 어디까지 저장됐는지 알 수 있게).
 async function hcSaveItems(path,items,done=[]){
  // 수정한 카메라를 요청 한 번으로 저장합니다. 응답에 새 검수 기준값(basis)·승인 상태가 함께 옵니다.
  if(!hcEdit.legacySave){
   let many=null;
-  try{many=await hcPostTo(path,{op:'save_many',masks:items.map(it=>({cam:it.cam,obj:it.obj,frame:it.frame,file_sha256:it.file_sha256,mask_png:it.png}))})}
+  try{many=await hcPostTo(path,{op:'save_many',masks:items.map(it=>({cam:it.cam,obj:it.obj,frame:it.frame,file_sha256:it.file_sha256,mask_png:it.png,...hcSideFields(it)}))})}
   catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacySave=true}  // 옛 워커: 아래 카메라별 저장으로
   if(many){done.push(...items);if(hcMeta&&hcPath===path){hcMeta.basis=many.basis;hcMeta.approval=many.approval}return}
  }
@@ -397,7 +466,7 @@ async function hcSaveItems(path,items,done=[]){
    // 저장할 때마다 검수 기준값(basis)이 바뀌므로 카메라마다 최신 값을 다시 받아 저장합니다.
    const fresh=await hcRequest(path+'/edit?'+new URLSearchParams({cam:it.cam,obj:it.obj,frame:it.frame}));
    if(fresh.file_sha256!==it.file_sha256)throw Error('카메라 '+(it.cam+1)+' 마스크가 다른 곳에서 변경됐습니다. 수정을 버리고 다시 불러오세요.');
-   await hcPostTo(path,{cam:it.cam,obj:it.obj,frame:it.frame,basis:fresh.basis,file_sha256:it.file_sha256,mask_png:it.png});done.push(it);
+   await hcPostTo(path,{cam:it.cam,obj:it.obj,frame:it.frame,basis:fresh.basis,file_sha256:it.file_sha256,mask_png:it.png,...hcSideFields(it)});done.push(it);
   }
  }finally{try{const meta=await hcRequest(path);if(meta&&hcMeta&&hcPath===path&&meta.episode===hcMeta.episode)hcMeta=meta}catch(_){}}
 }
@@ -487,7 +556,7 @@ function hcSetTool(tool){
  $('hcEditHelp').textContent=tool==='wand'
   ?'마법봉 · 클릭 = 포함할 곳 · Shift+클릭/오른쪽 클릭 = 제외할 곳 · Backspace 마지막 점 취소 · Esc 이 카메라 점 지우기 · Enter 모든 카메라 결과 적용·저장(분할 중에 눌러도 됩니다) · 노란 테두리 = Enter·Esc·일괄 적용이 동작하는 카메라'
   :(tool==='erase'?'지우개':'브러시')+' · "원본 + 마스크" 표시에서 카메라 화면을 드래그 · [ ] 반경 · Enter 저장(프레임을 옮겨도 자동 저장) · Ctrl/Cmd+Z 취소';
- $('hcEditHelp').textContent+=' · B 브러시 · E 지우개 · W 마법봉 · Q 대상(손↔물체) 전환 · ←→ 프레임 이동 · 더블클릭 크게 보기';
+ $('hcEditHelp').textContent+=' · B 브러시 · E 지우개 · W 마법봉 · Q 대상(손↔물체) 전환 · '+(hcMeta?.hand_sides?'R 오른손↔왼손 · ':'')+'←→ 프레임 이동 · 더블클릭 크게 보기';
  document.querySelectorAll('.hcEditCanvas').forEach(c=>c.style.cursor=tool==='wand'?'copy':'crosshair');
  for(let c=0;c<4;c++)hcEditRing(c,null);
 }
@@ -511,6 +580,9 @@ $('hcEditObj').onchange=async()=>{
  if(!await hcEditResolve('대상 변경'))return;
  $('hcEditObj').value=hcEditObjValue=next;hcEditReset();hcWandSyncName();
 };
+// 고른 손을 선택칸 테두리 색(오른손 = 손 색, 왼손 = 파랑)으로 보여 줍니다.
+function hcSetSide(side){const el=$('hcHandSide');el.value=side;el.style.outline='3px solid '+(side==='left'?HC_SIDE_COLORS.left:hcMaskColors.hand);if(typeof hcEmptyNav!=='undefined')delete hcEmptyNav.lists[1];if(typeof hcShadowPv!=='undefined'&&hcShadowPv.open)hcShadowPvLoad();if(typeof hcEmptyNavControls==='function')hcEmptyNavControls()}
+$('hcHandSide').onchange=()=>{hcSetSide(hcSide());$('hcHandSide').blur()};
 hcWandSyncName();hcSetTool('add');
 document.addEventListener('keydown',e=>{
  if(page!=='review'||!hcMeta||hcStage!=='mask'||$('hcWorkspace').classList.contains('hidden')||document.querySelector('dialog[open]')||e.isComposing||e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable="true"]'))return;
@@ -524,6 +596,7 @@ document.addEventListener('keydown',e=>{
  else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(key==='b'||key==='e'||key==='w')){e.preventDefault();hcSetTool({b:'add',e:'erase',w:'wand'}[key])}
  else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(key==='['||key===']')&&hcTool()!=='wand'){e.preventDefault();hcRadiusStep(key==='['?-1:1)}
  else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&key==='q'&&!e.repeat){e.preventDefault();const sel=$('hcEditObj');if(!hcEdit.saving&&!hcBusy&&!hcBatch.running){sel.value=sel.value==='1'?'0':'1';sel.onchange()}}
+ else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&key==='r'&&!e.repeat&&hcMeta?.hand_sides){e.preventDefault();hcSetSide(hcSide()==='right'?'left':'right')}
  else if(key==='enter'&&(hcWandReadyCams().length||hcWandBusyCams().length)){e.preventDefault();if(!e.repeat)hcWandApply()}
  // 브러시·지우개 수정: Enter = 수정 저장(버튼에 포커스가 있어도 그 버튼을 누르지 않고 저장합니다)
  else if(key==='enter'&&!e.repeat&&hcEditDirty()){e.preventDefault();if(!hcEdit.saving)hcSaveEdits()}
@@ -606,7 +679,9 @@ async function hcBatchRun(){
  if(!await hcWandSettle(e,'빈 마스크 채우기')||!e.wand?.points.some(x=>x[2]===1)){hcWandMessage('마법봉 결과가 바뀌었습니다. 노란 결과를 확인한 뒤 다시 눌러 주세요.',true);return}
  // 저장하지 않은 수정을 저장하면 프레임을 다시 불러와 점이 지워지므로, 프롬프트를 먼저 복사해 둡니다.
  const {cam,frame:refFrame,points,threshold}=hcWandRequestBody(e),obj=e.obj,path=hcPath,token=hcToken,episode=hcMeta.episode;
- const [from,to]=hcBatchRange(),ref=Math.min(to,Math.max(from,refFrame)),minPx=hcBatchMinPx(),objName=obj===0?'물체':'손',otherName=obj===0?'손':'물체';
+ const side=obj===1&&hcMeta?.hand_sides?hcSide():null,other=side==='left'?'right':'left';  // 양손: 고른 손 자리만 보고 채웁니다
+ const [from,to]=hcBatchRange(),ref=Math.min(to,Math.max(from,refFrame)),minPx=hcBatchMinPx(),objName=obj===0?'물체':side?hcSideName():'손',otherName=obj===0?'손':'물체';
+ const pngOf=d=>d.missing?null:side?d.sides?.[side]:d.mask_png;  // 비교할 마스크: 양손이면 고른 손만
  // 손·물체 구분: 일괄 적용은 '이름으로 찾기'를 반드시 씁니다. 클릭만으로는 점 아래 무엇이든(손이면 천도) 잡히기 때문입니다.
  // 이름은 대상별 이름(손 = hand, 물체 = 이 에피소드의 SAM3 프롬프트)을 씁니다.
  const text=String(hcEdit.names[obj]||(obj===1?'hand':'')).trim();
@@ -626,12 +701,12 @@ async function hcBatchRun(){
   else for(let f=from;f<=to&&!hcBatch.stop;f++){
    hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 빈 '+objName+' 마스크 찾는 중 '+(f-from+1)+'/'+(to-from+1));
    const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f}));
-   const a=d.missing?0:await hcPngArea(d.mask_png);area.set(f,a);
+   const a=pngOf(d)?await hcPngArea(pngOf(d)):0;area.set(f,a);
    if(a<minPx)targets.push(f);
   }
   // 이어 붙이기 순서: 기준 프레임부터 뒤로(오름차순), 그다음 기준 프레임 앞을 거꾸로(내림차순).
   const order=[...targets.filter(f=>f>=ref),...targets.filter(f=>f<ref).reverse()],masks=new Map();  // masks: 프레임 → 마스크 PNG(받아 둔 것)
-  const maskOf=async g=>{if(!masks.has(g)){const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:g}));masks.set(g,d.missing?null:d.mask_png)}return masks.get(g)};
+  const maskOf=async g=>{if(!masks.has(g)){const d=await hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:g}));masks.set(g,pngOf(d)||null)}return masks.get(g)};
   // 이웃 마스크: 기준 프레임 쪽(방금 처리한 쪽)을 먼저, HC_CHAIN_GAP 프레임 안에서 마스크가 기준 px 이상인 가장 가까운 프레임.
   const anchorFor=async f=>{
    if(f===ref)return null;  // 기준 프레임은 직접 찍은 점을 씁니다.
@@ -658,11 +733,13 @@ async function hcBatchRun(){
     const [fresh,other]=await Promise.all([hcRequest(path+'/edit?'+new URLSearchParams({cam,obj,frame:f})),hcRequest(path+'/edit?'+new URLSearchParams({cam,obj:1-obj,frame:f}))]);
     // 결과가 다른 대상(손↔물체)의 기존 마스크와 대부분 겹치면 그 대상을 잡은 것이므로 건너뜁니다.
     if(!other.missing&&await hcOverlapRatio(r.mask_png,other.mask_png,fresh.width,fresh.height)>HC_BATCH_MAX_OVERLAP){otherTarget++;why.set(f,otherName+' 마스크와 겹침');continue}
+    // 양손: 결과가 다른 손 자리와 대부분 겹치면 다른 손을 잡은 것이므로 건너뜁니다.
+    if(side&&fresh.sides?.[other]&&await hcOverlapRatio(r.mask_png,fresh.sides[other],fresh.width,fresh.height)>HC_BATCH_MAX_OVERLAP){otherTarget++;why.set(f,(other==='left'?'왼손':'오른손')+'과 겹침');continue}
     // 이어 붙인 결과가 이웃 마스크와 거의 겹치지 않으면 다른 손(물체)을 잡은 것일 수 있어 건너뜁니다.
     if(anchor&&await hcMaskOverlap(r.mask_png,anchor.png,fresh.width,fresh.height)<HC_CHAIN_MIN_OVERLAP){lowOverlap++;why.set(f,'프레임 '+(anchor.frame+1)+' '+objName+'과 겹침 부족(다른 '+objName+'일 수 있음)');continue}
-    if(!(fresh.missing||await hcPngArea(fresh.mask_png)<minPx)){changed++;handled.add(f);area.set(f,minPx);masks.set(f,fresh.mask_png||null);continue}  // 그 사이 다른 곳에서 수정됨
+    if(!(!pngOf(fresh)||await hcPngArea(pngOf(fresh))<minPx)){changed++;handled.add(f);area.set(f,minPx);masks.set(f,pngOf(fresh)||null);continue}  // 그 사이 다른 곳에서 수정됨
     const png=await hcBinaryPng(r.mask_png,fresh.width,fresh.height);
-    const res=await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({cam,obj,frame:f,basis:fresh.basis,file_sha256:fresh.file_sha256,mask_png:png})});
+    const res=await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({cam,obj,frame:f,basis:fresh.basis,file_sha256:fresh.file_sha256,mask_png:png,...(side?{side}:{})})});  // 양손: 서버가 그 손 자리만 이 결과로 바꿉니다
     if(res.changed===false){notFound++;why.set(f,'새 결과가 기존과 같음');continue}
     saved++;handled.add(f);if(anchor)chained++;
     const a=await hcPngArea(png).catch(()=>minPx);hcEmptySaved(cam,obj,f,a);
@@ -693,7 +770,7 @@ async function hcBatchRun(){
 // '빈 마스크 기준' px 미만) 프레임 목록을 만듭니다. 이전/다음 버튼은 조회 없이 그 목록 안에서만 이동합니다.
 // 빈 마스크 일괄 적용이 끝나면 적용되지 않은 프레임이 이 목록이 되어(batch) 같은 버튼으로 바로 갈 수 있습니다.
 // 목록: {gen, minPx, batch, items:[{frame, cams:[{cam, note}]}]} — 저장해서 채운 카메라는 목록에서 빠집니다.
-function hcEmptyObjName(obj){return obj===0?'물체':'손'}
+function hcEmptyObjName(obj){return obj===0?'물체':hcMeta?.hand_sides?hcSideName():'손'}
 // 지금 화면(에피소드·대상·빈 마스크 기준)에 맞는 목록. 없으면 null(다시 찾아야 함).
 function hcEmptyList(){
  const list=hcEmptyNav.lists[$('hcEditObj').value];
@@ -710,7 +787,7 @@ function hcEmptyNavControls(){
 // 프레임 구간의 마스크 픽셀 수(-1 = 파일 없음)를 서버에서 한 번에 받습니다: {카메라: [픽셀 수, ...]}. 옛 워커면 null.
 async function hcAreas(obj,from,to,cams){
  if(hcEdit.legacyAreas)return null;
- try{return (await hcPost({op:'areas',obj,from,to,cams})).areas}
+ try{return (await hcPost({op:'areas',obj,from,to,cams,...(obj===1?hcSideReq():{})})).areas}
  catch(err){if(!/Invalid mask coordinates/.test(err.message))throw err;hcEdit.legacyAreas=true;return null}
 }
 // 저장한 마스크가 기준 이상으로 채워졌으면 목록에서 뺍니다. 찾는 중에 저장한 것은 찾기가 끝난 뒤 반영합니다.
@@ -823,12 +900,12 @@ async function hcOverlapRun(single=false){
  if(hcBatch.running||hcEdit.saving||hcBusy||!hcMeta)return;
  const blocked=hcEditBlocked();if(blocked){hcStatus(blocked,true);return}
  if(!await hcEditResolve('겹침 정리'))return;
- const drop=Number($('hcOverlapDrop').value),dropName=drop===0?'물체':'손',keepName=drop===0?'손':'물체',episode=hcMeta.episode;
+ const hand=hcMeta?.hand_sides?hcSideName():'손',drop=Number($('hcOverlapDrop').value),dropName=drop===0?'물체':hand,keepName=drop===0?hand:'물체',episode=hcMeta.episode;
  const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
  const span=single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)');
- hcStatus('손·물체 겹침 찾는 중… '+span);
+ hcStatus(hand+'·물체 겹침 찾는 중… '+span);
  let scan;
- try{scan=await hcPost({op:'overlap_scan',from,to})}catch(err){hcStatus('겹침을 찾지 못했습니다: '+err.message,true);return}
+ try{scan=await hcPost({op:'overlap_scan',from,to,...hcSideReq()})}catch(err){hcStatus('겹침을 찾지 못했습니다: '+err.message,true);return}
  if(!hcMeta||hcMeta.episode!==episode)return;
  if(!scan.frames.length){hcStatus(span+'에 손·물체 마스크가 겹친 곳이 없습니다.');return}
  const perCam=[0,0,0,0];let most=0;
@@ -839,7 +916,7 @@ async function hcOverlapRun(single=false){
  let summary='',error=false;
  try{
   hcStatus('겹침 정리 중… '+dropName+' 마스크에서 지우는 중');
-  const r=await hcPost({op:'overlap_clean',drop,from,to});
+  const r=await hcPost({op:'overlap_clean',drop,from,to,...hcSideReq()});
   summary='겹침 정리 완료 · '+span+' · '+dropName+' 마스크 '+r.changed+'장('+r.frames+'개 프레임)에서 '+r.removed_px.toLocaleString()+'px 지움 · 결과를 넘겨 보며 확인하세요.';
  }catch(err){summary='겹침 정리 실패: '+err.message;error=true}
  finally{delete hcEmptyNav.lists[drop];hcBatch.running=false;hcEdit.saving=false}
@@ -875,7 +952,7 @@ async function hcRefineRun(kind,single=false){
  // 미리보기 줄이 열려 있으면 그 슬라이더 값(카메라별일 수 있음)을 씁니다. 카메라별이면 카메라마다 자기 기준으로 지웁니다.
  if(kind==='shadow'){const sv=hcShadowPv.open?await shadowDarksSave(hcShadowPvValues(),true):await shadowDarkSave($('hcShadowDark'));if(!sv)return;extra={dark:sv.dark??sv.darks};note=' · 기준 피부 밝기의 '+shadowDarkLabel(sv)}
  const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
- const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note;
+ const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note+(hcMeta?.hand_sides?' · '+hcSideName()+'만':'');
  if(single?hcApproved()&&!await hcAsk(k.title+' · 현재 프레임',span+'에 '+k.title+'를 적용합니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.',k.title):!await hcAsk(k.title,span+' · 카메라 4대\n\n'+k.what+'\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),k.title))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
@@ -893,7 +970,7 @@ async function hcRefineRun(kind,single=false){
    }
   })();
   let r;
-  try{r=await hcPost({op:k.op,from,to,...extra})}finally{polling=false;await poll}
+  try{r=await hcPost({op:k.op,from,to,...extra,...hcSideReq()})}finally{polling=false;await poll}
   summary=r.changed?k.title+' 완료 · '+span+' · '+k.target+' '+r.changed+'장('+r.frames+'개 프레임) · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+' · 결과를 넘겨 보며 확인하세요.':span+': '+k.none;
  }catch(err){summary=k.title+' 실패: '+err.message;error=true}
  finally{delete hcEmptyNav.lists[k.obj];hcBatch.running=false;hcEdit.saving=false}
@@ -958,12 +1035,12 @@ function hcShadowPvClose(){
 }
 async function hcShadowPvLoad(){
  if(!hcShadowPv.open||!hcMeta)return;
- const key=hcPath+'|'+hcFrame+'|'+hcImageRev;if(key===hcShadowPv.key)return;
+ const key=hcPath+'|'+hcFrame+'|'+hcImageRev+'|'+(hcMeta?.hand_sides?hcSide():'');if(key===hcShadowPv.key)return;
  hcShadowPv.key=key;const seq=++hcShadowPv.seq,frame=hcFrame;
  hcShadowPv.maps=[null,null,null,null];hcShadowPvRender();
  $('hcShadowPvInfo').textContent='프레임 '+(frame+1)+' 계산 중…';
  try{
-  const r=await hcPost({op:'shadow_preview',frame});
+  const r=await hcPost({op:'shadow_preview',frame,...hcSideReq()});
   const maps=await Promise.all(r.maps.map(async m=>{
    const im=await hcEditImage('data:image/png;base64,'+m.png);
    const c=document.createElement('canvas');c.width=m.width;c.height=m.height;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0);
@@ -1004,7 +1081,7 @@ async function hcTrackRun(forward){
  const e=hcWandEntry();
  if(e?.wand?.busy&&!await hcWandSettle(e,'일괄 교체')){hcWandMessage('마법봉 결과가 바뀌었습니다. 노란 결과를 확인한 뒤 다시 눌러 주세요.',true);return}
  if(!e?.wand?.mask){hcWandMessage('먼저 품질이 나쁜 프레임에서 마법봉으로 대상을 클릭해 노란 결과를 확인하세요. 그 결과를 시드로 추적합니다.',true);return}
- const body=hcWandRequestBody(e),obj=e.obj,path=hcPath,token=hcToken,episode=hcMeta.episode,objName=obj===0?'물체':'손';
+ const body=hcWandRequestBody(e),obj=e.obj,path=hcPath,token=hcToken,episode=hcMeta.episode,objName=obj===0?'물체':hcMeta?.hand_sides?(hcSide()==='left'?'왼손':'오른손'):'손';  // 양손: 고른 손만 교체
  // 마법봉 결과를 만든 뒤 대상을 바꿨다면 진행하지 않습니다(대상 전환 시 점이 지워지지만 한 번 더 확인).
  if(String(obj)!==$('hcEditObj').value){hcWandMessage('마스크 수정 대상이 바뀌었습니다. 지금 대상으로 마법봉을 다시 클릭하세요.',true);return}
  const range=hcBatchRange(),to=range[1],from=forward?body.frame:range[0],label=forward?'현재 프레임 이후 일괄 교체':'전체 프레임 일괄 교체';
@@ -1016,7 +1093,10 @@ async function hcTrackRun(forward){
  const headers={'Content-Type':'application/json','X-CSRF-Token':token};let job=null,summary='',error=false;
  try{
   hcWandMessage(label+' · 시작하는 중…'+(hcEdit.wandLoaded?'':' 처음 한 번은 모델을 불러오느라 10~20초 걸립니다.'));
-  job=await hcRequest(path+'/wand/track',{method:'POST',headers,body:JSON.stringify({...body,obj,from,to})});
+  // 양손: 교체할 손을 먼저 남깁니다(워커가 이 손만 교체하고 다른 손은 그대로 둠).
+  const side=obj===1&&hcMeta?.hand_sides?hcSide():null;
+  if(side)await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({op:'track_side',cam:body.cam,obj,side})});
+  job=await hcRequest(path+'/wand/track',{method:'POST',headers,body:JSON.stringify({...body,obj,from,to,...(side?{side}:{})})});
   for(;;){
    await new Promise(r=>setTimeout(r,1500));
    job=await hcRequest(path+'/wand/track/'+encodeURIComponent(job.id));

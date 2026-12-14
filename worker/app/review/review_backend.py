@@ -33,7 +33,8 @@ def episode_lock(project, ep, wait=5.0):
 
 
 def fingerprint(review, draft):
-    value = review.snapshot([draft/'mask', draft/'basis.json'], draft)
+    # 양손 에피소드는 손별 라벨 층(hand_sides)도 포함합니다. 한 손 에피소드는 예전과 같은 값입니다.
+    value = review.snapshot([draft/'mask', draft/'basis.json'] + ([draft/'hand_sides'] if (draft/'hand_sides').is_dir() else []), draft)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -56,7 +57,8 @@ def inspect(review, project, ep):
         meta = json.loads((prepared/'metadata.json').read_text())
         return {'episode': ep, 'frames': meta['frame_num'], 'cameras': 4,
                 'basis': fingerprint(review, draft),
-                'approval': review.approval_summary(project, ep)}
+                'approval': review.approval_summary(project, ep),
+                **({'hand_sides': list(getattr(review, 'HAND_SIDES', ()))} if (draft/'hand_sides').is_dir() else {})}
 
 
 def missing_masks(review, project, ep):
@@ -170,9 +172,37 @@ def image(review, project, ep, cam, frame, mode, colors=None):
         if p.exists():
             with Image.open(p) as im:
                 mask = im.convert('L').point(lambda v: 100 if v else 0)
+            if obj == 1 and side_overlay(result, draft, cam, frame, mask, color):
+                continue
             result.paste(Image.new('RGB', result.size, color), (0, 0), mask)
     out = io.BytesIO();result.save(out, format='JPEG', quality=90)
     return out.getvalue()
+
+# 양손 라벨 색: 오른손 = 손 색, 왼손 = 파랑. 라벨은 손 마스크를 빈틈없이 나눕니다(mask_review.partition_sides).
+# 화면 편집(mask-editor.js HC_SIDE_COLORS)과 같은 색입니다.
+SIDE_COLORS = {'left': (60, 150, 255)}
+
+
+def side_overlay(result, draft, cam, frame, mask, color):
+    """양손 초안이면 손 마스크를 라벨별 색으로 칠하고 True. mask = 손 마스크 알파(칠한 곳 100)."""
+    base = draft/'hand_sides'/str(cam)
+    if not base.is_dir():
+        return False
+    from PIL import ImageChops
+    def label(side):
+        q = base/side/f'{frame}.png'
+        if not q.exists():
+            return Image.new('L', mask.size, 0)
+        with Image.open(q) as im:
+            m = im.convert('L').point(lambda v: 100 if v else 0)
+        return m if m.size == mask.size else m.resize(mask.size, Image.NEAREST)
+    left = ImageChops.subtract(ImageChops.darker(mask, label('left')), ImageChops.darker(mask, label('right')))
+    right = ImageChops.subtract(mask, left)
+    for m, c in ((right, color), (left, SIDE_COLORS['left'])):
+        if m.getbbox():
+            result.paste(Image.new('RGB', result.size, c), (0, 0), m)
+    return True
+
 
 def tracking_context(project, ep):
     import tracking_review

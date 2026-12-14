@@ -703,8 +703,29 @@ def hand_points(data):
   if data.sam_hand_points:raise HTTPException(400,'손 포인트는 손 포인트 방식에서만 보냅니다.')
   return None
  if data.sam_object_mode not in ('bbox_track','point_track'):raise HTTPException(400,'손 포인트 방식은 물체 포인트(또는 bbox) 추적과 함께만 쓸 수 있습니다.')
- try:return object_points(data.sam_hand_points)
+ value=data.sam_hand_points
+ if isinstance(value,dict) and any(isinstance(v,dict) for v in value.values()):return hand_points_by_side(value)
+ try:return object_points(value)
  except HTTPException as e:raise HTTPException(400,'손 포인트: '+str(e.detail).replace('포인트 물체 추적은','손 포인트 방식은').replace('물체를 클릭','손을 클릭')) from e
+
+HAND_SIDES={'right':'오른손','left':'왼손'}
+def hand_points_by_side(value):
+ """양손 형식 {"0".."3": {"right": [...], "left": [...]}}: 작업자가 손마다 찍은 포인트. 왼손만 있어도 됩니다.
+ 카메라 4대가 같은 손 구성이어야 합니다(MANO가 손마다 카메라 4대를 함께 씁니다). Worker(parse_hand_points)도 같은 기준으로 다시 검사합니다."""
+ if sorted(value)!=['0','1','2','3'] or not all(isinstance(v,dict) for v in value.values()):raise HTTPException(400,'손 포인트 방식은 카메라 4대 모두 손을 클릭해야 합니다.')
+ layout=None
+ for cam,by in value.items():
+  if not by or set(by)-set(HAND_SIDES):raise HTTPException(400,'손 포인트는 오른손/왼손으로만 나눕니다.')
+  sides=tuple(s for s in HAND_SIDES if by.get(s))
+  if layout is None:layout=sides
+  elif sides!=layout:raise HTTPException(400,f'카메라 {int(cam)+1}: 찍은 손(오른손/왼손)이 다른 카메라와 다릅니다. 찍은 손은 카메라 4대 모두에 찍으세요.')
+ if not layout:raise HTTPException(400,'손 포인트가 없습니다.')
+ result={c:{} for c in value}
+ for side in layout:
+  try:pts=object_points({c:value[c][side] for c in value})
+  except HTTPException as e:raise HTTPException(400,HAND_SIDES[side]+' 포인트: '+str(e.detail).replace('포인트 물체 추적은','손 포인트 방식은').replace('물체를 클릭','손을 클릭')) from e
+  for c,p in pts.items():result[c][side]=p
+ return result
 
 # ---- 기본 분할 방식(이 PC 설정) ----
 # 실행 화면을 열었을 때 미리 선택되는 분할 방식. 이 PC의 UI DB에만 저장합니다(PC마다 따로). 실행할 때마다 바꿀 수 있습니다.
