@@ -18,7 +18,14 @@ function contTodo(){
  const list=(contData&&contData.todo||[]).map(t=>t.episode);
  return list.filter(e=>!contSkipped.includes(e)).concat(contSkipped.filter(e=>list.includes(e)));
 }
-function contObject(ep){const t=(contData&&contData.todo||[]).find(x=>x.episode===ep);return t?t.object:null}
+// 할당되지 않은 RAW(아무에게도 배정·분배되지 않은 RAW). '건너뛰기'는 내 목록이 아니라 이 목록으로 넘어갑니다.
+function contFree(){
+ const list=(contData&&contData.free||[]).map(t=>t.episode);
+ return list.filter(e=>!contSkipped.includes(e)).concat(contSkipped.filter(e=>list.includes(e)));
+}
+function contIsFree(ep){return !!ep&&(contData&&contData.free||[]).some(t=>t.episode===ep)&&!contTodo().includes(ep)}
+function contKnown(ep){return contTodo().includes(ep)||contIsFree(ep)}
+function contObject(ep){const t=(contData&&contData.todo||[]).concat(contData&&contData.free||[]).find(x=>x.episode===ep);return t?t.object:null}
 function contReady(){return contEp&&contLoaded.size===4&&[1,2,3,4].every(c=>(contPoints[c]||[]).some(p=>p[2]===1))&&contHandOk()&&$('contPrompt').value.trim()}
 function contStatus(text){$('contPickStatus').textContent=text||''}
 function contButtons(){
@@ -67,8 +74,8 @@ async function contShow(ep,onlyImages=false){
  if(onlyImages&&contEp)return contShowImages(gen,todo);
  $('contPicker').hidden=!contEp;$('contEmpty').hidden=!!contEp;
  if(!contEp){contStatus('');contHandProfileView();contButtons();return}
- const idx=todo.indexOf(contEp);
- $('contEpName').textContent=contEp;$('contEpPos').textContent='포인트 찍기 남은 '+todo.length+'개 중 '+(idx+1)+'번째'+(contSkipped.includes(contEp)?' · 건너뛴 항목':'');
+ const free=contIsFree(contEp),list=free?contFree():todo,idx=list.indexOf(contEp);
+ $('contEpName').textContent=contEp;$('contEpPos').textContent=(free?'할당되지 않은 RAW '+list.length+'개 중 '+(idx+1)+'번째 · 완료하면 내가 가져갑니다':'포인트 찍기 남은 '+todo.length+'개 중 '+(idx+1)+'번째')+(contSkipped.includes(contEp)?' · 건너뛴 항목':'');
  $('contPrompt').value=contObject(contEp)||'';
  if(!$('contPrompt').value){
   api('/api/continuous/object?'+new URLSearchParams({episode:contEp})).then(d=>{if(gen===contGen&&!$('contPrompt').value&&d.object){$('contPrompt').value=d.object;contButtons()}}).catch(()=>{});
@@ -77,6 +84,7 @@ async function contShow(ep,onlyImages=false){
  return contShowImages(gen,todo);
 }
 function contShowImages(gen,todo){
+ if(contIsFree(contEp))todo=contFree();
  const idx=todo.indexOf(contEp),seedWait=contSeed.set(contEp,targetFps());
  $('contImages').innerHTML=[1,2,3,4].map(c=>'<figure><div class="bboxStage"><img alt="카메라 '+c+' 첫 프레임" data-cam="'+c+'"><canvas data-cam="'+c+'" role="img" aria-label="카메라 '+c+' 포인트 찍기"></canvas></div><figcaption>카메라 '+c+' · <span class="seedWord">'+contSeed.word()+'</span> · <span data-cont-label="'+c+'">포인트 없음</span></figcaption></figure>').join('');
  for(const img of $('contImages').querySelectorAll('img')){
@@ -107,9 +115,13 @@ document.addEventListener('keydown',e=>{
 $('contUndo').onclick=()=>{const last=contHistory.pop();if(!last)return;const [c,onHand]=last;((onHand?contHand:contPoints)[c]||[]).pop();contPaint(c);contButtons()};
 $('contClearAll').onclick=()=>{contPoints={};contHand={};contHistory=[];[1,2,3,4].forEach(contPaint);contButtons()};
 $('contPrompt').oninput=contButtons;
+// 건너뛰기: 할당되지 않은 RAW로 넘어갑니다(아직 안 본 것부터). 할당되지 않은 RAW가 없으면 내 목록의 다음 RAW로.
 $('contSkip').onclick=()=>{
  if(!contEp)return;const i=contSkipped.indexOf(contEp);if(i>=0)contSkipped.splice(i,1);contSkipped.push(contEp);
- const todo=contTodo();contShow(todo.find(e=>e!==contEp)||todo[0]);
+ const free=contFree(),todo=contTodo();
+ const next=free.find(e=>e!==contEp&&!contSkipped.includes(e))||todo.find(e=>e!==contEp&&!contSkipped.includes(e))||free.find(e=>e!==contEp)||todo.find(e=>e!==contEp)||contEp;
+ if(next===contEp)notice('넘어갈 다른 RAW가 없습니다(할당되지 않은 RAW도 없음).',true);
+ contShow(next);
 };
 $('contDone').onclick=async()=>{
  if(!contReady()||contSubmitting)return;contSubmitting=true;contButtons();
@@ -118,9 +130,9 @@ $('contDone').onclick=async()=>{
  try{
   await api('/api/continuous/submit',{method:'POST',body:JSON.stringify({episode:ep,sam_prompt:$('contPrompt').value.trim(),points,hand_points:hands,seed_raw:contSeed.payload(),defer_mano:!$('contDeferBox').hidden&&$('contDefer').checked,target_fps:targetFps(),hand_profile:$('contHandBox').hidden?null:$('contHandProfile').value})});
   const i=contSkipped.indexOf(ep);if(i>=0)contSkipped.splice(i,1);
-  if(contData)contData.todo=contData.todo.filter(t=>t.episode!==ep);
+  if(contData){contData.todo=contData.todo.filter(t=>t.episode!==ep);contData.free=(contData.free||[]).filter(t=>t.episode!==ep)}
   notice(ep+' · 연속 모드 대기열에 넣었습니다. 순서대로 RAW 전처리 → SAM3를 실행합니다.');
-  contShow(contTodo()[0]);loadContinuous(true);
+  contShow(contTodo()[0]||contFree()[0]);loadContinuous(true);
  }catch(e){notice(e.message,true)}
  finally{contSubmitting=false;contButtons()}
 };
@@ -148,15 +160,15 @@ async function loadContinuous(force=false){
   $('contDeferBox').hidden=$('pc1DayOption').hidden;
   if(!contDeferInit){contDeferInit=true;$('contDefer').checked=$('deferMano').checked}
   const todo=contTodo(),open=$('contPicker').dataset.open==='1';
-  if(contEp&&!todo.includes(contEp)){notice(contEp+'는 더 이상 내 연속 모드 목록에 없습니다(회수·다른 PC 실행 등). 다음 RAW로 넘어갑니다.',true);contShow(todo[0])}
+  if(contEp&&!contKnown(contEp)){notice(contEp+'는 더 이상 연속 모드 목록에 없습니다(회수·다른 작업자 배정·다른 PC 실행 등). 다음 RAW로 넘어갑니다.',true);contShow(todo[0]||contFree()[0])}
   else if(!contEp&&open&&todo.length)contShow(todo[0]);
   if(!contEp){$('contEmpty').hidden=false;$('contEmpty').textContent=todo.length?'"연속 모드 시작"을 누르면 첫 RAW부터 포인트를 찍습니다.':open?'포인트를 모두 찍었습니다. 대기열 순서대로 실행합니다.':'포인트를 찍을 RAW가 없습니다. 관리자가 PC 현황에서 분배하면 여기에 나타납니다.'}
-  $('contStart').hidden=open||!todo.length;
+  $('contStart').hidden=open||!(todo.length||contFree().length);
   loadContMano();
  }catch(e){$('contSummary').textContent=e.message}
  finally{contBusy=false}
 }
-$('contStart').onclick=()=>{$('contPicker').dataset.open='1';$('contStart').hidden=true;$('contClose').hidden=false;contShow(contTodo()[0])};
+$('contStart').onclick=()=>{$('contPicker').dataset.open='1';$('contStart').hidden=true;$('contClose').hidden=false;contShow(contTodo()[0]||contFree()[0])};
 $('contClose').onclick=()=>{$('contPicker').dataset.open='';contEp='';$('contPicker').hidden=true;$('contClose').hidden=true;loadContinuous(true)};
 $('contRefresh').onclick=()=>{loadContinuous(true);loadContMano(true)};
 $('contQueue').addEventListener('click',async e=>{
