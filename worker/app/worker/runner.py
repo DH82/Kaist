@@ -390,10 +390,11 @@ def stop(req):
  return {'stopped':stopped}
 
 # ---- 마법봉 우선 (검수 화면 마법봉이 GPU 메모리가 모자랄 때 worker_service가 부름) ----
-PREEMPT_MARK='마법봉에 GPU를 양보하려고 멈췄습니다. 마법봉을 다 쓰면 처음부터 다시 실행합니다.'
+PREEMPT_MARK='마법봉에 GPU를 양보하려고 멈췄습니다. 마법봉을 다 쓰면 이어서 실행합니다(끝난 구간은 건너뜀).'
 def preempt(req):
  """GPU를 쥐고 실행 중인 작업 중 가장 늦게 시작한 것(잃는 계산이 가장 적은 것) 하나를 프로세스 트리째 끝내고
- 시작 전(not_started)으로 되돌립니다. 이전 기록은 retry처럼 attempts/에 보관합니다. Airflow(direct_worker.poll·MANO 일괄)는
+ 시작 전(not_started)으로 되돌립니다. 이전 기록은 retry처럼 attempts/에 보관합니다. 단계 결과 폴더는 그대로 두므로
+ OOM 등으로 끊긴 뒤 다시 실행할 때처럼 단계 스크립트가 _resume 기록으로 끝난 구간을 건너뛰고 이어서 합니다. Airflow(direct_worker.poll·MANO 일괄)는
  다음 확인 때 jobs/start로 다시 시작하고, 마법봉이 GPU를 쓰는 동안은 gpu_slots가 그 작업을 기다리게 합니다.
  req.stages가 있으면 그 단계만 고릅니다(RTX 5090에서 SAM 자리가 모자랄 때 sam3만). GPU를 이미 돌려준 작업(gpu_slot=None)은 건너뜁니다."""
  import shutil

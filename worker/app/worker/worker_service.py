@@ -202,7 +202,8 @@ WAND_WANT_SECONDS=600
 # 돌던 작업이 끝나 메모리가 비기를 기다렸다가 마법봉을 띄웁니다. KAIST_WAND_WAIT로 조정합니다(0=예전처럼 바로 거절).
 WAND_WAIT=int(os.environ.get('KAIST_WAND_WAIT','240'))
 # 마법봉 우선(작업 멈춤): 그래도 모자라면 GPU를 쥔 실행 중 작업을 가장 늦게 시작한 것부터 하나씩 멈춰(runner.py preempt)
-# 마법봉 메모리를 만듭니다. 멈춘 작업은 시작 전으로 되돌아가 마법봉을 다 쓰면(WAND_IDLE초 미사용) 처음부터 다시 실행됩니다.
+# 마법봉 메모리를 만듭니다. 멈춘 작업은 시작 전으로 되돌아가 마법봉을 다 쓰면(WAND_IDLE초 미사용) 다시 시작되고,
+# 단계 결과는 그대로 두므로 OOM으로 끊긴 뒤처럼 끝난 구간을 건너뛰고 이어서 합니다.
 # KAIST_WAND_PREEMPT=0이면 멈추지 않고 기다리기만 합니다.
 WAND_PREEMPT=os.environ.get('KAIST_WAND_PREEMPT','1')!='0'
 WAND_PREEMPT_GAP=8  # 작업 하나를 멈춘 뒤 GPU 메모리가 풀리기를 기다리는 시간(초). 그 뒤에도 모자라면 다음 작업을 멈춥니다.
@@ -295,7 +296,7 @@ class Wand:
         if stopped:
             names={'sam3':'SAM3','track':'추적','reconstruct':'3D 복원','prepare_reconstruction':'3D 복원 준비','hands':'MANO 피팅','preflight':'사전 점검'}
             self.note=('마법봉에 GPU를 비워 주려고 실행 중이던 작업을 멈췄습니다: '+', '.join(f"{j.get('episode')} {names.get(j.get('stage'),j.get('stage'))}" for j in stopped)+
-                       f'. 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 마법봉이 내려가고 멈춘 작업이 처음부터 다시 실행됩니다.')
+                       f'. 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 마법봉이 내려가고 멈춘 작업이 이어서 실행됩니다(끝난 구간은 건너뜀).')
     def segment(self,cfg,request):
         return self.call(cfg,request)
     def call(self,cfg,request,fresh=False,stop_after=False):

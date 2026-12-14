@@ -17,7 +17,7 @@ SAM3 2개가 도는 중에 마법봉을 누르면 '마법봉 대기' 표시(WANT
 마법봉 우선(GPU 메모리): 검수 화면의 마법봉이 GPU 메모리(또는 SAM 자리)를 기다리는 동안에는 'GPU 마법봉 우선' 표시
 (WAND_WAIT_BYTE 잠금)가 켜지고, 그동안 새 GPU 단계(SAM3·추적·3D 복원·MANO 등)는 시작하지 않고 기다립니다.
 그래도 메모리가 모자라면 worker_service가 실행 중인 GPU 작업을 가장 늦게 시작한 것부터 하나씩 멈추고(runner.py preempt,
-시작 전으로 되돌려 마법봉을 다 쓴 뒤 처음부터 다시 실행), 작업을 멈춘 경우에는 마법봉이 내려갈 때까지 이 표시를 유지합니다.
+시작 전으로 되돌려 마법봉을 다 쓴 뒤 이어서 실행), 작업을 멈춘 경우에는 마법봉이 내려갈 때까지 이 표시를 유지합니다.
 """
 import errno,fcntl,os,struct,subprocess,time
 from pathlib import Path
