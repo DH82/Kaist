@@ -186,12 +186,13 @@ def capture_key(ep):
  # ep_YYYYMMDD_HHMMSS → 촬영 시각 순서(오래된 것부터)
  return ep
 
-def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None):
+def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=()):
  """episodes: 이 PC의 RAW 목록, done: 3D 복원까지 끝난 RAW, started: 실행 기록이 있는 RAW.
  - 회수: 실행을 시작했거나(담당자 생김) 목록에서 사라졌거나 배정받은 작업자의 세션이 없으면 배정을 풉니다.
  - 부하: 작업자별 (시작 전 배정) + (본인 담당이면서 3D 복원이 끝나지 않은 RAW)
  - 채우기: 담당자·실행 기록·배정이 없는 RAW를 오래된 촬영부터, 부하가 가장 적은 작업자에게 하나씩 줍니다.
  - 제외: 누구든 '내 작업에서 제외'한 RAW(이 PC 기록 + blocked: 다른 PC가 NAS에 남긴 제외)는 아무에게도 배정하지 않습니다.
+ - hold: 새로 배정하지 않을 RAW(SAM3 연속 모드 대기열에 넣은 할당되지 않은 RAW). 이미 있는 배정은 그대로 둡니다.
  - 큐 크기: targets(이름 → 개수 함수)로 작업자마다 다르게 정할 수 있고, 줄이면 시작 전 배정 중 늦은 촬영부터 풉니다."""
  def tgt(u):
   v=targets(u) if targets else None
@@ -221,7 +222,7 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
     for ep in mine[:extra]:
      c.execute('DELETE FROM raw_assignments WHERE episode=?',(ep,));del rows[ep];load[u]-=1
      if release and not own.get(ep):release(ep)
-   pool=[ep for ep in sorted(eps,key=capture_key) if not own.get(ep) and ep not in started and ep not in rows and ep not in blocked]
+   pool=[ep for ep in sorted(eps,key=capture_key) if not own.get(ep) and ep not in started and ep not in rows and ep not in blocked and ep not in hold]
    for ep in pool:
     needy=[u for u in ops if load[u]<goal[u] and (worker_id,ep,u) not in excluded]
     if not needy:continue

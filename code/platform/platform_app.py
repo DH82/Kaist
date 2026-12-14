@@ -2050,7 +2050,7 @@ def raw_episodes(req:Request):
  excluded=access.excluded_raw(user['name'],selected_worker(req))
  def hidden(ep):
   return user['role']!='admin' and ep in excluded_by and ep not in excluded and owners.get(ep)!=user['name'] and ep not in latest
- assigned,team=access.rebalance(selected_worker(req),episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view);mark('assign')
+ assigned,team=access.rebalance(selected_worker(req),episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_eps());mark('assign')
  episodes=[ep for ep in episodes if not hidden(ep)]
  others=[ep for ep in others if not hidden(ep)]
  out=[]
@@ -3673,6 +3673,10 @@ def cont_db():
  if 'seed_raw' not in columns:
   try:c.execute('ALTER TABLE sam_queue ADD COLUMN seed_raw TEXT')
   except sqlite3.OperationalError:pass
+ # 할당되지 않은 RAW(건너뛰기로 고른, 아무에게도 배정·분배되지 않은 RAW)로 넣은 항목이면 1.
+ if 'free' not in columns:
+  try:c.execute('ALTER TABLE sam_queue ADD COLUMN free INTEGER NOT NULL DEFAULT 0')
+  except sqlite3.OperationalError:pass
  return c
 
 def my_distributed(view=False):
@@ -3688,6 +3692,22 @@ def raw_startable(req,ep,wid):
  if access.selectable(req,ep,wid):return True
  u=access.user(req)
  return ep in my_distributed() and ep not in access.excluded_raw(u['name'],wid) and access.owners().get(ep) in (None,u['name'])
+
+def cont_free_eps(me,wid,raws,view=True):
+ """SAM3 연속 모드 '건너뛰기'로 고를 수 있는 할당되지 않은 RAW: 이 PC의 RAW 중 담당(실행)·자동 배정·분배가 없고,
+ 다른 PC가 선점·시작하지 않았고, 누구도 '내 작업에서 제외'하지 않았고, 대기열에 없는 RAW(오래된 촬영부터)."""
+ own=access.owners();assigned=access.assignments();started=set(own)
+ try:
+  if fleet.available():
+   dist=set((nas_view('distributed',fleet.raw_distributed) if view else fleet.raw_distributed()))
+   others=nas_view('taken',fleet.raw_taken_elsewhere) if view else fleet.raw_taken_elsewhere()
+  else:dist,others=set(),{}
+ except OSError:return []
+ blocked=set(global_excluded(view))|set(access.excluded_any(wid))|access.excluded_raw(me,wid)
+ busy=cont_waiting_eps()|run_queue_waiting_eps()
+ with cont_db() as c:busy|={r[0] for r in c.execute("SELECT raw_episode FROM sam_queue WHERE state='failed'")}
+ return sorted((ep for ep in raws if raw_in_queue(ep,own) and ep not in started and ep not in assigned and ep not in dist
+                and ep not in others and ep not in blocked and ep not in busy),key=access.capture_key)
 
 def raw_object(ep,cache=None):
  """RAW 촬영 기록(rgbd_episode.json)의 물체 이름 → SAM3 분할 대상 기본값"""
@@ -3735,7 +3755,10 @@ def cont_tick():
   own=access.owners().get(ep)
   if own:return cont_fail(nxt['id'],f'이미 실행을 시작한 RAW입니다({own}). 같은 RAW를 두 번 실행하지 않습니다.')
   if fleet.available():
-   if not (own==op or ep in my_distributed() or access.assignments().get(ep)==op):return cont_fail(nxt['id'],'분배·배정이 회수된 RAW입니다.')
+   held=access.assignments().get(ep)
+   # 할당되지 않은 RAW로 넣은 항목: 그 사이 다른 작업자에게 배정되지 않았으면 그대로 시작합니다(대기 중에는 자동 배정에서 빠짐).
+   free_ok=bool(nxt['free']) and held in (None,op)
+   if not (own==op or ep in my_distributed() or held==op or free_ok):return cont_fail(nxt['id'],'분배·배정이 회수된 RAW입니다.')
    where=fleet.raw_taken_elsewhere().get(ep)
    if where:return cont_fail(nxt['id'],f'이 RAW는 {where.upper()}에서 작업 중입니다.')
   # 포인트를 찍은 작업자 이름의 관리자 세션으로 일반 실행과 같은 검사를 거쳐 시작합니다(동시 실행 한도만 제외).
@@ -3786,6 +3809,7 @@ def cont_status(req:Request):
  except OSError:others={}
  cand=dist|{ep for ep,op in assigned.items() if op==me}
  todo=sorted(ep for ep in cand if not own.get(ep) and ep not in active and ep not in excluded and ep not in others and (raws is None or ep in raws))
+ free=cont_free_eps(me,wid,raws) if raws is not None else []
  cache={r['episode']:r for r in (raw_frames() or [])}
  n=0;shown=0
  for r in rows:
@@ -3804,6 +3828,7 @@ def cont_status(req:Request):
     r['stage']=(JOB_STAGE_LABELS.get(stage,stage or '실행 대기'))+(' · 검수 대기' if stage in WAIT_STAGES[1:] else ' · 실패' if state=='failed' else '')
   except Exception:r['stage']=None
  return {'available':True,'me':me,'todo':[{'episode':ep,'object':raw_object(ep,cache) if i<1 or ep in cache else None} for i,ep in enumerate(todo)],
+         'free':[{'episode':ep,'object':cache[ep].get('object') if ep in cache else None} for ep in free],
          'queue':rows,'started_today':started_today,'distributed':len(dist),'busy_stages':list(CONT_BUSY_STAGES)}
 
 JOB_STAGE_LABELS={'prepare_raw':'RAW 전처리','sam_settings_ready':'분할 설정 확인','sam3':'SAM3','mask_approved':'마스크 검수','preflight':'추적 사전 검사','track':'추적',
@@ -3835,7 +3860,14 @@ def cont_submit(data:ContSubmit,req:Request):
  if data.defer_mano and wid!=DEFAULT_WORKER:raise HTTPException(400,'MANO 나중에 실행은 이 PC에서만 선택할 수 있습니다.')
  hand_choice=hand_profile_choice(ep,data.hand_profile)
  if access.owners().get(ep):raise HTTPException(409,'이미 실행을 시작한 RAW입니다.')
- if not raw_startable(req,ep,wid):raise HTTPException(403,'나에게 분배·배정된 RAW가 아닙니다. 목록을 새로고침하세요.')
+ free=False
+ if not raw_startable(req,ep,wid):
+  # 건너뛰기로 고른 할당되지 않은 RAW(지금도 아무에게도 배정·분배되지 않았으면 허용)
+  try:raws=set(raw_worker_info(wid)['episodes'])
+  except HTTPException:raws=set()
+  if ep not in cont_free_eps(u['name'],wid,[ep] if ep in raws else [],view=False):
+   raise HTTPException(403,'나에게 분배·배정된 RAW도, 할당되지 않은 RAW도 아닙니다(그 사이 다른 작업자에게 배정됐을 수 있습니다). 목록을 새로고침하세요.')
+  free=True
  if fleet.available():
   where=fleet.raw_taken_elsewhere().get(ep)
   if where:raise HTTPException(409,f'이 RAW는 {where.upper()}에서 작업 중입니다.')
@@ -3847,10 +3879,10 @@ def cont_submit(data:ContSubmit,req:Request):
  with cont_db() as c:
   c.execute('BEGIN IMMEDIATE')
   if c.execute("SELECT 1 FROM sam_queue WHERE raw_episode=? AND state IN ('waiting','failed')",(ep,)).fetchone():raise HTTPException(409,'이미 연속 모드 대기열에 있는 RAW입니다.')
-  c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,defer_mano,created,state,target_fps,hand_points,seed_raw) VALUES(?,?,?,?,?,?,?,'waiting',?,?,?)",
+  c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,defer_mano,created,state,target_fps,hand_points,seed_raw,free) VALUES(?,?,?,?,?,?,?,'waiting',?,?,?,?)",
             (ep,u['name'],wid,data.sam_prompt.strip(),json.dumps(points),int(data.defer_mano),time.time(),data.target_fps,json.dumps(hands) if hands else None,
-             json.dumps(seed) if seed else None))
- access.audit(req,'continuous submit '+ep+' '+data.sam_prompt.strip())
+             json.dumps(seed) if seed else None,int(free)))
+ access.audit(req,'continuous submit '+ep+(' (unassigned)' if free else '')+' '+data.sam_prompt.strip())
  cont_kick()
  return {'ok':True}
 
