@@ -554,6 +554,26 @@ def worker_gpu():
     except (OSError,subprocess.SubprocessError,ValueError) as error:raise HTTPException(503,f'nvidia-smi 조회 실패: {error}') from error
     return {'gpus':gpus,'worker_gpu_uuid':cfg.get('gpu_uuid')}
 
+# ---- 추적 우선 모드 (gpu_slots 설명): UI 사이드바에서 켜고 끕니다. 실행 중·대기 중 작업에도 다음 자리 배분부터 바로 적용됩니다.
+@app.get('/worker/track-priority')
+def get_track_priority():
+    from gpu_slots import track_priority,slot_count,PRIORITY_FILE,TRACK_SLOTS_MAX
+    d=track_priority(WORKER_ROOT/'gpu_4090_a.lock')
+    try:raw=json.loads((WORKER_ROOT/PRIORITY_FILE).read_text())
+    except (OSError,ValueError):raw={}
+    return {**d,'by':raw.get('by'),'at':raw.get('at'),'gpu_slots':slot_count(),'max':TRACK_SLOTS_MAX}
+
+@app.post('/worker/track-priority')
+async def set_track_priority(request:Request):
+    from gpu_slots import save_track_priority,TRACK_SLOTS_MAX
+    try:
+        data=json.loads(await request.body())
+        on=data['on'];slots=int(data.get('slots',3));by=str(data.get('by') or '')
+    except (KeyError,TypeError,ValueError):raise HTTPException(400,'Invalid track priority')
+    if not isinstance(on,bool) or not 1<=slots<=TRACK_SLOTS_MAX:raise HTTPException(400,f'추적 동시 실행 수는 1~{TRACK_SLOTS_MAX}개입니다.')
+    save_track_priority(WORKER_ROOT/'gpu_4090_a.lock',on,slots,by)
+    return get_track_priority()
+
 @app.post('/worker/jobs/{action}')
 async def jobs(action:str,request:Request):
     # stop: 실행 강제 종료 · skip: 시작 전 단계 건너뜀 · sync/sync-status: 에피소드 작업 폴더를 NAS에 올리기 (모두 runner.py가 새 프로세스로 처리)

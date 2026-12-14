@@ -281,3 +281,72 @@ class WandPreempt(unittest.TestCase):
         self.act('stop', {'run_id': 'r1', 'episode': 'ep_a'})
         self.act('stop', {'run_id': 'r1', 'episode': 'ep_b'})
 
+
+
+class TrackFirst(unittest.TestCase):
+    """추적 우선 모드: 기다리는 추적이 다른 GPU 단계보다 먼저 자리를 잡고, 추적은 설정한 개수(GPU 자리 밖 전용 자리 포함)까지 함께 돕니다."""
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / 'worker/app/worker'))
+        import gpu_slots
+        self.g = gpu_slots
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lock = self.tmp / 'gpu.lock'
+        os.environ['KAIST_GPU_SLOTS'] = '2'
+
+    def take(self, stage, **kw):
+        f, slot = self.g.acquire(self.lock, block=False, stage=stage, **kw)
+        if f:
+            self.addCleanup(f.close)
+        return f
+
+    def test_off_is_unchanged(self):
+        self.assertEqual(self.g.track_priority(self.lock), {'on': False, 'slots': 3})
+        a, b = self.take('track'), self.take('track')
+        self.assertTrue(a and b)
+        self.assertIsNone(self.take('track'))                      # 꺼져 있으면 GPU 자리 2개뿐
+
+    def test_tracks_fill_three_and_go_first(self):
+        self.g.save_track_priority(self.lock, True, 3, 'test')
+        q = self.g.mark_track_queued(self.lock)                    # 추적이 기다리는 중
+        self.assertIsNone(self.take('sam3'))                       # 빈 자리가 있어도 SAM3는 양보
+        self.assertIsNone(self.take('reconstruct', yield_to_sam=True))
+        sam_q = self.g.mark_sam_queued(self.lock)                  # SAM3가 기다려도 추적은 양보하지 않음
+        t = [self.take('track', yield_to_sam=True) for _ in range(3)]
+        self.assertTrue(all(t))                                    # GPU 자리 2개 + 추적 전용 1개
+        self.assertIsNone(self.take('track'))                      # 설정한 3개까지
+        q.close(); sam_q.close()
+        for f in t:
+            f.close()
+        run = self.g.mark_sam_running(self.lock)                   # SAM3가 GPU에서 계산 중이면 전용 자리는 새로 안 잡음
+        sam = self.take('sam3')
+        self.assertTrue(sam)
+        self.assertTrue(self.take('track'))
+        self.assertIsNone(self.take('track'))
+        run.close()
+        q = self.g.mark_track_queued(self.lock)
+        self.assertTrue(self.take('track'))                         # SAM3 계산이 끝나면 다시 전용 자리 사용
+        q.close()
+        self.g.save_track_priority(self.lock, False, 3)
+        self.assertIsNone(self.take('track'))                      # 끄면 바로 예전 방식(전용 자리 없음)
+
+
+class TrackFirstJobs(WandPreempt):
+    """실제 runner 작업: SAM3가 먼저 대기열에 있어도 추적 우선이면 자리가 나는 대로 추적이 먼저 시작합니다."""
+    test_preempt_and_restart = None   # 상속한 작업 환경만 씁니다
+    def test_track_starts_before_queued_sam3(self):
+        self.env['FAKE_SECONDS'] = '4'
+        self.env['KAIST_SAM3_SLOTS'] = '2'
+        import gpu_slots
+        gpu_slots.save_track_priority(self.tmp / 'worker/gpu_4090_a.lock', True, 2)   # 전용 자리 없이 순서만 확인
+        r = lambda st, ep: {'stage': st, 'episode': ep, 'run_id': 'r1', 'sam_prompt': '', 'sam_scene': '2d', 'sam_confirmed': False}
+        for ep in ('ep_a', 'ep_b'):
+            self.act('start', r('reconstruct', ep))
+        for ep in ('ep_a', 'ep_b'):
+            self.wait(r('reconstruct', ep), lambda s: s['state'] == 'running')
+        self.act('start', r('sam3', 'ep_c'))
+        time.sleep(1)
+        self.act('start', r('track', 'ep_d'))
+        self.wait(r('track', 'ep_d'), lambda s: s['state'] == 'running')
+        self.assertEqual(self.act('status', r('sam3', 'ep_c'))['state'], 'queued')    # SAM3는 추적 뒤
+        self.wait(r('sam3', 'ep_c'), lambda s: s['state'] == 'running', limit=20)

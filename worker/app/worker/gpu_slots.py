@@ -18,8 +18,11 @@ SAM3 2개가 도는 중에 마법봉을 누르면 '마법봉 대기' 표시(WANT
 (WAND_WAIT_BYTE 잠금)가 켜지고, 그동안 새 GPU 단계(SAM3·추적·3D 복원·MANO 등)는 시작하지 않고 기다립니다.
 그래도 메모리가 모자라면 worker_service가 실행 중인 GPU 작업을 가장 늦게 시작한 것부터 하나씩 멈추고(runner.py preempt,
 시작 전으로 되돌려 마법봉을 다 쓴 뒤 이어서 실행), 작업을 멈춘 경우에는 마법봉이 내려갈 때까지 이 표시를 유지합니다.
+
+추적 우선 모드(UI 사이드바 '지금 진행 중'에서 켬, worker/track_priority.json): 기다리는 추적이 SAM3·3D 복원·MANO보다 먼저
+GPU 자리를 잡고, 추적은 GPU 자리 밖의 추적 전용 자리까지 써서 모두 설정한 개수(기본 3개)까지 함께 돕니다(acquire 설명).
 """
-import errno,fcntl,os,struct,subprocess,time
+import errno,fcntl,json,os,struct,subprocess,time
 from pathlib import Path
 F_OFD_SETLK=getattr(fcntl,'F_OFD_SETLK',37)
 def slot_count():
@@ -43,6 +46,37 @@ def _try(path,slot,sam=False):
         raise
 SAM_QUEUE_BYTE=4096  # 'SAM3가 실행 순서·GPU 자리를 기다리는 중' 표시(작업마다 한 바이트)
 SAM_RUN_BYTE=5120    # 'SAM3가 GPU 자리를 잡고 계산 중' 표시(GPU 반납 때 끔)
+TRACK_QUEUE_BYTE=6144  # '추적이 GPU 자리를 기다리는 중' 표시(작업마다 한 바이트). 추적 우선 모드에서만 봅니다.
+TRACK_EXTRA_BYTE=7168  # 추적 우선 모드의 추적 전용 자리(GPU 자리 밖, 추적만)
+# ---- 추적 우선 모드 ----
+# 켜 두면(worker/track_priority.json, UI 사이드바 '지금 진행 중'에서 바꿈) 기다리는 추적이 SAM3·3D 복원·MANO보다 먼저 GPU 자리를 잡고,
+# 추적은 GPU 자리 밖의 추적 전용 자리까지 써서 모두 slots개(기본 3개)까지 함께 돕니다. 추적 전용 자리는 SAM3가 GPU에서
+# 계산 중이 아닐 때만 새로 잡습니다(SAM3와 추적 3개를 함께 올리면 24GB가 모자람).
+PRIORITY_FILE='track_priority.json'
+TRACK_SLOTS_DEFAULT,TRACK_SLOTS_MAX=3,4
+def track_priority(path):
+    """추적 우선 설정 {'on':bool,'slots':int}. 파일이 없거나 읽지 못하면 꺼짐."""
+    try:d=json.loads(Path(path).with_name(PRIORITY_FILE).read_text())
+    except (OSError,ValueError):return {'on':False,'slots':TRACK_SLOTS_DEFAULT}
+    try:n=min(TRACK_SLOTS_MAX,max(1,int(d.get('slots',TRACK_SLOTS_DEFAULT))))
+    except (TypeError,ValueError):n=TRACK_SLOTS_DEFAULT
+    return {'on':d.get('on') is True,'slots':n}
+def save_track_priority(path,on,slots,by=''):
+    slots=min(TRACK_SLOTS_MAX,max(1,int(slots)))
+    target=Path(path).with_name(PRIORITY_FILE);tmp=target.with_name(target.name+'.tmp')
+    tmp.write_text(json.dumps({'on':bool(on),'slots':slots,'by':str(by)[:80],'at':time.time()}));os.replace(tmp,target)
+    return track_priority(path)
+def mark_track_queued(path):
+    """추적 작업이 GPU 자리를 기다리는 동안 켜 두는 표시. 돌려준 파일을 닫으면 꺼집니다."""
+    return _mark(path,TRACK_QUEUE_BYTE)
+def track_waiting(path):return _marked(path,TRACK_QUEUE_BYTE)
+def _try_byte(path,byte):
+    f=Path(path).open('a')
+    try:_byte_lock(f,byte);return f
+    except OSError as e:
+        f.close()
+        if isinstance(e,BlockingIOError) or e.errno in (errno.EAGAIN,errno.EACCES):return None
+        raise
 MARK_N=32
 def _mark(path,base):
     for i in range(MARK_N):
@@ -76,24 +110,33 @@ def _other_slot_free(path,slot):
         g=_try(path,other)
         if g:g.close();return True
     return False
-def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0):
+def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0,stage=None):
     """빈 슬롯의 열린 파일 객체와 번호를 돌려줍니다. block=False이고 빈 슬롯이 없으면 (None,None).
 
     yield_to_sam=True(추적·3D 복원·MANO 등 SAM3가 아닌 GPU 단계): GPU 자리가 필요한 SAM3가 기다리면 마지막 남은 자리는
     grace초 동안 잡지 않습니다. SAM3가 GPU를 반납한 직후 다음 SAM3보다 먼저 추적 두 개가 두 자리를 다 차지해
     SAM3가 추적이 끝날 때까지(3~4분) 서 있던 문제(12-08 오전 15건 중 3건) 때문입니다. SAM3가 GPU에서 계산 중이면
     양보하지 않으므로(sam_needs_slot) SAM3와 추적이 함께 실행되는 것은 그대로입니다. grace초가 지나면 그래도 잡습니다
-    (표시만 남고 SAM3가 오지 않는 경우 대비)."""
+    (표시만 남고 SAM3가 오지 않는 경우 대비).
+
+    stage: 단계 이름. 추적 우선 모드(track_priority)에서 'track'은 SAM3에 양보하지 않고 추적 전용 자리까지 쓰며,
+    다른 단계는 기다리는 추적(track_waiting)이 있으면 빈 자리를 추적에 넘깁니다. 돌려주는 번호가 slot_count() 이상이면 추적 전용 자리입니다."""
     last_since=None
     while True:
         yielded=False
-        for slot in range(slot_count()):
-            f=_try(path,slot)
+        prio=track_priority(path);track=prio['on'] and stage=='track'
+        n=slot_count()
+        extra=max(0,prio['slots']-n) if track and not _marked(path,SAM_RUN_BYTE) else 0
+        for slot in range(n+extra):
+            f=_try(path,slot) if slot<n else _try_byte(path,TRACK_EXTRA_BYTE+slot-n)
             if not f:continue
+            # 추적 우선: 추적이 GPU 자리를 기다리면 다른 단계는 빈 자리를 추적에 넘깁니다.
+            if prio['on'] and stage!='track' and track_waiting(path):
+                f.close();yielded=True;break
             # 마법봉이 GPU 메모리를 기다리는 중이면 새 GPU 단계는 시작하지 않습니다(마법봉 우선).
             if wand_waiting(path):
                 f.close();yielded=True;break
-            if yield_to_sam and not _other_slot_free(path,slot) and sam_needs_slot(path):
+            if yield_to_sam and not track and not _other_slot_free(path,slot) and sam_needs_slot(path):
                 now=time.monotonic()
                 if last_since is None:last_since=now
                 if now-last_since<grace:

@@ -650,6 +650,34 @@ def _job_status(d):
  if rq is not None:_job_status_cache[str(d)]=(sig,st,rq)  # request.json이 아직 없으면 기억하지 않고 다음에 다시 읽음
  return st,rq
 
+# ---- 추적 우선 모드(이 PC Worker 설정): 기다리는 추적이 SAM3·3D 복원·MANO보다 먼저 GPU 자리를 잡고,
+# 추적은 설정한 개수(기본 3개)까지 함께 돕니다. 값은 Worker(worker/track_priority.json)에 두고 다음 자리 배분부터 바로 적용됩니다.
+class TrackPriority(BaseModel):
+ on:bool
+ slots:int=3
+
+def _track_priority_call(method,**kw):
+ try:return {'available':True,**call(method,'/worker/track-priority',worker_id=DEFAULT_WORKER,**kw)}
+ except httpx.HTTPStatusError as e:
+  if e.response.status_code==404:return {'available':False}   # Worker가 아직 이 기능 이전 버전
+  try:detail=e.response.json().get('detail')
+  except ValueError:detail=None
+  raise HTTPException(e.response.status_code,detail or 'Worker 요청 실패')
+ except httpx.HTTPError as e:raise HTTPException(503,'Worker에 연결하지 못했습니다: '+str(e)[:200])
+
+@app.get('/api/track-priority')
+def get_track_priority(req:Request):
+ guard(req)
+ return _track_priority_call('GET')
+
+@app.post('/api/track-priority')
+def set_track_priority(data:TrackPriority,req:Request):
+ guard(req);u=access.user(req)
+ if not 1<=data.slots<=4:raise HTTPException(400,'추적 동시 실행 수는 1~4개입니다.')
+ r=_track_priority_call('POST',json={'on':data.on,'slots':data.slots,'by':u.get('label') or u['name']})
+ access.audit(req,f"track-priority {'on' if data.on else 'off'} slots={data.slots}")
+ return r
+
 @app.get('/api/activity')
 def activity(req:Request):
  guard(req)

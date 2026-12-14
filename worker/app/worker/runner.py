@@ -225,7 +225,7 @@ def run(p):
    from gpu_slots import acquire_cpu
    lock,slot=acquire_cpu(ROOT/'gpu_4090_a.lock'),None
   else:
-   from gpu_slots import acquire,acquire_sam,mark_sam_queued,mark_sam_running
+   from gpu_slots import acquire,acquire_sam,mark_sam_queued,mark_sam_running,mark_track_queued
    if req['stage']=='sam3':
     try:uuid=json.loads(CONFIG.read_text()).get('gpu_uuid')
     except (OSError,ValueError):uuid=None
@@ -233,12 +233,16 @@ def run(p):
     queued=mark_sam_queued(ROOT/'gpu_4090_a.lock')
     try:
      sam_lock=acquire_sam(ROOT/'gpu_4090_a.lock',uuid,waiting=lambda:print('다른 SAM3 작업이 끝나기를 기다립니다(이 GPU는 SAM3를 한 번에 1개만 실행).',flush=True))
-     lock,slot=acquire(ROOT/'gpu_4090_a.lock')
+     lock,slot=acquire(ROOT/'gpu_4090_a.lock',stage='sam3')
      sam_run=mark_sam_running(ROOT/'gpu_4090_a.lock')
     finally:
      if queued:queued.close()
    else:
-    lock,slot=acquire(ROOT/'gpu_4090_a.lock',yield_to_sam=True)
+    # 추적 우선 모드: 추적이 기다리는 동안 '추적 대기' 표시를 켜 다른 GPU 단계가 빈 자리를 추적에 넘기게 합니다(gpu_slots.acquire).
+    track_q=mark_track_queued(ROOT/'gpu_4090_a.lock') if req['stage']=='track' else None
+    try:lock,slot=acquire(ROOT/'gpu_4090_a.lock',yield_to_sam=True,stage=req['stage'])
+    finally:
+     if track_q:track_q.close()
   with sam_lock or contextlib.nullcontext(),lock or contextlib.nullcontext(),sam_run or contextlib.nullcontext():
    write(p/'status.json',{**initial,'state':'running','started':time.time(),'pid':os.getpid(),'gpu_slot':slot})
    cmd=['/usr/bin/python3',str(ADAPTER),req['stage'],req['episode'],req['run_id'],'--config',str(CONFIG),'--sam-prompt',req.get('sam_prompt',''),'--sam-scene',req.get('sam_scene','2d')]
@@ -300,7 +304,7 @@ def run(p):
      q_=mark_sam_queued(ROOT/'gpu_4090_a.lock')
      try:
       s_=acquire_sam(ROOT/'gpu_4090_a.lock',uuid_,waiting=lambda:print('빈 마스크 채우기: 다른 SAM3가 끝나기를 기다립니다.',flush=True))
-      l_,_=acquire(ROOT/'gpu_4090_a.lock')
+      l_,_=acquire(ROOT/'gpu_4090_a.lock',stage='sam3')
      finally:
       if q_:q_.close()
      stack=contextlib.ExitStack()
