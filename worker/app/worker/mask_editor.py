@@ -494,8 +494,8 @@ def gap_fill(review,project,ep,data,operator,config,auto=False):
 # ---- 바닥 그림자 지우기 ----
 # 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크(1)에서 뺍니다(shadow_cut.py).
 # 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
-# 지우는 기준 dark(피부 밝기 대비 %, 0~100, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
-SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,0,100
+# 지우는 기준 dark(피부 밝기 대비 %, 0~100, 기본 30): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
+SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=30,0,100
 # 카메라마다 다르게: 정수 하나(4대 공통) 또는 [cam0,cam1,cam2,cam3] 목록. 항상 카메라 4대 목록으로 돌려줍니다.
 def shadow_dark(v):
  if v is None:return [SHADOW_DARK_DEFAULT]*4
@@ -546,6 +546,97 @@ def shadow_auto(review,project,ep,config,dark=None):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
  return shadow_cut(review,project,ep,{**rng,'dark':dark},'자동(SAM3 후 바닥 그림자 지우기)',config,auto=True)
+# ---- 그림자 지우기 되돌리기 ----
+# 구간의 그림자 지우기(shadow_cut) 기록마다 '그때 뺀 손 픽셀' = 그 직전 손 마스크(before) − 그 직후 손 마스크 를 손 마스크에 다시 더합니다.
+# 직후 손 마스크 = 그 뒤 처음으로 같은 손 마스크를 바꾼 기록의 이전 파일(없으면 지금 파일). 그래서 그 뒤 손목 정리·수동 수정은 그대로 남습니다.
+# 그 뒤 물체 마스크에 새로 칠해진 그 자리(빈틈 채우기 등)는 물체에서 뺍니다(그림자 지우기 때 이미 물체였던 곳은 그대로).
+# 되돌린 프레임은 그 shadow_cut 기록에 undone으로 남겨 두 번 되돌리지 않습니다. 이전 파일은 before/<cam>_<obj>_<frame>.png (kind shadow_undo).
+def _history_events(d):
+ out=[]
+ for e in (d/'review/edit_history').glob('*/edit.json'):
+  try:j=json.loads(e.read_text())
+  except ValueError:continue
+  out.append((str(j.get('time') or ''),e.stat().st_mtime,e.parent,j))
+ out.sort(key=lambda x:(x[0],x[1]));return [(p,j) for _,_,p,j in out]
+def _event_before(e,j,cam,obj,f):
+ """기록 e가 (cam,obj,f) 마스크를 바꿨으면 그 직전 파일 내용(bytes, 없던 파일이면 None), 안 바꿨으면 False."""
+ kind=j.get('kind')
+ if kind is None:  # 수동 저장(write_one)
+  if (j.get('camera'),j.get('object'),j.get('frame'))!=(cam,obj,f):return False
+  p=e/'before.png'
+ elif kind=='track_replace':
+  if (j.get('camera'),j.get('object'))!=(cam,obj) or f not in (j.get('changed_frames') or []):return False
+  p=e/'before'/f'{f}.png'
+ elif kind in ('empty_fill','shadow_undo'):
+  if [cam,obj,f] not in (j.get('changed') or []):return False
+  p=e/'before'/f'{cam}_{obj}_{f}.png'
+ else:  # overlap_clean · wrist_clean · gap_fill · shadow_cut
+  if j.get('object')!=obj or not any(c[:2]==[cam,f] for c in (j.get('changed') or [])):return False
+  p=e/'before'/f'{cam}_{f}.png'
+ return p.read_bytes() if p.is_file() else None
+def _shadow_undone(j,f):
+ u=j.get('undone')
+ if isinstance(u,dict):return True   # 전체 되돌림(관리자 복원)
+ return any(x.get('from',0)<=f<=x.get('to',-1) for x in (u or []))
+def shadow_undo(review,project,ep,data,operator):
+ if not str(operator).strip():raise ValueError('검수자 정보가 필요합니다.')
+ from PIL import ImageChops
+ with episode_lock(project,ep):
+  idle(ep)
+  d,draft,meta,a,b=_overlap_range(review,project,ep,data);size=tuple(meta['WH'])
+  events=_history_events(d);plan={}   # (cam,f) -> [hand_removed, first shadow index]
+  for i,(e,j) in enumerate(events):
+   if j.get('kind')!='shadow_cut' or j.get('object')!=1:continue
+   for c in j.get('changed') or []:
+    cam,f=c[0],c[1]
+    if not a<=f<=b or _shadow_undone(j,f):continue
+    before=_event_before(e,j,cam,1,f)
+    if before is False:continue
+    after=next((x for x in (_event_before(e2,j2,cam,1,f) for e2,j2 in events[i+1:]) if x is not False),False)
+    if after is False:
+     p=draft/f'mask/{cam}/1/{f}.png';after=p.read_bytes() if p.is_file() else None
+    removed=ImageChops.subtract(_binary_of(before,size),_binary_of(after,size))
+    if (cam,f) in plan:plan[(cam,f)][0]=ImageChops.lighter(plan[(cam,f)][0],removed)
+    else:plan[(cam,f)]=[removed,i]
+  event=uuid.uuid4().hex;history=None;changed=[];restored=0;taken=0
+  for (cam,f),(removed,i) in sorted(plan.items(),key=lambda x:(x[0][1],x[0][0])):
+   if not removed.getbbox():continue
+   d=review.root(project,ep);draft=d/'review/draft'
+   hp=draft/f'mask/{cam}/1/{f}.png';op=draft/f'mask/{cam}/0/{f}.png'
+   if hp.is_symlink() or op.is_symlink():raise ValueError('편집할 독립 마스크 파일이 없습니다: 카메라 '+str(cam+1)+' 프레임 '+str(f+1))
+   hand_raw=hp.read_bytes() if hp.is_file() else None;obj_raw=op.read_bytes() if op.is_file() else None
+   hand=_binary_of(hand_raw,size);new_hand=ImageChops.lighter(hand,removed)
+   # 그림자 지우기 때의 물체 = 그 뒤 처음으로 물체 마스크를 바꾼 기록의 이전 파일(없으면 지금 물체)
+   then=next((x for x in (_event_before(e2,j2,cam,0,f) for e2,j2 in events[i+1:]) if x is not False),False)
+   obj_now=_binary_of(obj_raw,size);obj_then=obj_now if then is False else _binary_of(then,size)
+   new_obj=ImageChops.subtract(obj_now,ImageChops.subtract(ImageChops.darker(removed,obj_now),obj_then))
+   for obj,raw,old,new in ((1,hand_raw,hand,new_hand),(0,obj_raw,obj_now,new_obj)):
+    if old.tobytes()==new.tobytes():continue
+    if history is None:history=d/'review/edit_history'/event;(history/'before').mkdir(parents=True)
+    if raw is not None:(history/'before'/f'{cam}_{obj}_{f}.png').write_bytes(raw)
+    px=sum(new.histogram()[1:])-sum(old.histogram()[1:])
+    if obj==1:restored+=px
+    else:taken-=px
+    review.write_mask(project,ep,cam,obj,f,new);changed.append([cam,obj,f])
+    d=review.root(project,ep);history=d/'review/edit_history'/event
+  # 되돌린 구간을 shadow_cut 기록마다 남깁니다(같은 픽셀을 두 번 되살리지 않도록).
+  undid=sorted({events[i][0].name for _,i in plan.values()}|{e.name for e,j in events if j.get('kind')=='shadow_cut' and j.get('object')==1 and any(a<=c[1]<=b for c in j.get('changed') or [])})
+  now=datetime.now(ZoneInfo('Asia/Seoul')).isoformat()
+  for e,j in events:
+   if e.name not in undid or isinstance(j.get('undone'),dict):continue
+   d=review.root(project,ep);path=d/'review/edit_history'/e.name/'edit.json'
+   if not path.is_file():continue
+   j=json.loads(path.read_text());j['undone']=(j.get('undone') or [])+[{'from':a,'to':b,'event':event,'time':now}]
+   path.write_text(json.dumps(j,indent=2,ensure_ascii=False))
+  if history is not None:
+   d=review.root(project,ep);history=d/'review/edit_history'/event
+   audit={'event':event,'kind':'shadow_undo','episode':ep,'object':1,'frames':[a,b],'changed':changed,'undid':undid,'restored_px':restored,'object_removed_px':taken,
+          'operator':str(operator).strip(),'time':now,'status':'saved'}
+   (history/'edit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False))
+  hands=[(c,f) for c,o,f in changed if o==1];per=[0,0,0,0]
+  for c,_ in hands:per[c]+=1
+  return {'changed':len(hands),'frames':len({f for _,f in hands}),'per_cam':per,'object_changed':sum(1 for _,o,_ in changed if o==0),
+          'restored_px':restored,'object_removed_px':taken,'from':a,'to':b,'approval':review.approval_summary(project,ep)}
 def wrist_auto(review,project,ep,config):
  rng=_auto_range(review,project,ep)
  if isinstance(rng,str):return {'skipped':rng}
@@ -633,6 +724,7 @@ if __name__=='__main__':
    elif op=='wrist_clean':value=wrist_clean(review,project,ep,payload,payload.get('operator',''),args.config)
    elif op=='gap_fill':value=gap_fill(review,project,ep,payload,payload.get('operator',''),args.config)
    elif op=='shadow_cut':value=shadow_cut(review,project,ep,payload,payload.get('operator',''),args.config)
+   elif op=='shadow_undo':value=shadow_undo(review,project,ep,payload,payload.get('operator',''))
    elif op=='shadow_preview':value=shadow_preview(review,project,ep,payload,args.config)
    else:value=save_frame(review,project,ep,payload,payload.get('operator',''))
   print(json.dumps(value,ensure_ascii=False))

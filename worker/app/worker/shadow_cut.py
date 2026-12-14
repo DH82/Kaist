@@ -11,7 +11,7 @@
 (12-10 ep_20261209_014640·015606·035116 시험: 카메라 3번 초반·마지막 구간 집중 제거, 손이 조각난 프레임 0.
  가장자리 띠 추가 후 015606·035116 손 마스크 안 아주 어두운(피부 50% 이하) 픽셀 약 70~90% 감소, 분홍 천 장면도 피부 안 깎임)
 
-지우는 기준(dark, 피부 밝기 대비 %, 기본 55): 사용자가 PC 설정·검수 화면에서 바꿉니다. 낮출수록 더 어두운 곳만 지웁니다(덜 지움).
+지우는 기준(dark, 피부 밝기 대비 %, 기본 30): 사용자가 PC 설정·검수 화면에서 바꿉니다. 낮출수록 더 어두운 곳만 지웁니다(덜 지움).
   덩어리 기준 = dark, 반그림자 넓히기 = dark+10, 가장자리 띠 = dark-5 (기본값 55일 때 55/65/50으로 예전과 같음).
   카메라마다 다르게 하려면 "darks":[cam0,cam1,cam2,cam3] (있으면 dark보다 우선).
 
@@ -32,7 +32,8 @@ import sys
 import cv2
 import numpy as np
 
-DARK_PCT = 55      # 기본 지우는 기준(피부 밝기 대비 %). 아래 비율은 모두 이 값에서 나옵니다.
+DARK_PCT = 55      # 책상 그림자 색을 잡는 고정 기준(피부 밝기 대비 %). 지우는 기준과 상관없이 고정(70 이상에 맞추면 그늘진 손가락까지 지워짐).
+DARK_DEFAULT = 30  # 기본 지우는 기준(%). 12-14: 55는 손가락 그늘까지 지우는 경우가 있어 30으로 낮춤.
 DARK_MIN, DARK_MAX = 0, 100   # 사용자가 고를 수 있는 범위(0 = 지우지 않음, 100 = 피부보다 어두운 그림자색은 모두)
 SOFT_ADD = 0.10    # 덩어리 둘레로 넓힐 때(반그림자): dark + 0.10
 OPEN = 3           # 열기 크기(px): 이보다 가는 점·선은 버립니다(손가락 사이 틈은 가늘어서 크게 잡지 않음)
@@ -50,13 +51,13 @@ MIN_PX = 10        # 프레임에서 이보다 적게 바뀌면 쓰지 않습니
 def check_dark(v):
     """지우는 기준(%)을 확인해 정수로 돌려줍니다(None이면 기본값)."""
     if v is None:
-        return DARK_PCT
+        return DARK_DEFAULT
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v != int(v) or not DARK_MIN <= v <= DARK_MAX:
         raise ValueError(f'그림자 지우기 기준은 {DARK_MIN}~{DARK_MAX} 사이 정수(%)여야 합니다: {v!r}')
     return int(v)
 
 
-def cut_frame(hand, obj, img, dark=DARK_PCT):
+def cut_frame(hand, obj, img, dark=DARK_DEFAULT):
     """hand/obj: bool HxW(obj는 None 가능), img: BGR, dark: 기준(피부 밝기 대비 %) -> 지울 픽셀(bool HxW)"""
     DARK = dark / 100
     SOFT, EDGE_DARK = DARK + SOFT_ADD, DARK - EDGE_SUB

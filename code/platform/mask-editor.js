@@ -92,7 +92,7 @@ function hcEditControls(){
  $('hcWandUndo').disabled=busy||!we?.wand.points.length;
  hcEmptyNavControls();
  $('hcBatchApply').textContent='빈 '+($('hcEditObj').value==='0'?'물체':'손')+' 마스크 프레임만 채우기';
- $('hcShadowDark').disabled=$('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=$('hcShadowRun').disabled=$('hcShadowFrame').disabled=busy||hcBatch.running;
+ $('hcShadowDark').disabled=$('hcOverlapRun').disabled=$('hcOverlapFrame').disabled=$('hcWristRun').disabled=$('hcWristFrame').disabled=$('hcGapRun').disabled=$('hcGapFrame').disabled=$('hcShadowRun').disabled=$('hcShadowFrame').disabled=$('hcShadowUndo').disabled=$('hcShadowUndoFrame').disabled=busy||hcBatch.running;
  $('hcBatchApply').disabled=busy||hcBatch.running;  // 조건이 안 맞으면 누를 때 이유를 보여 줍니다(꺼 두면 '반응 없음'처럼 보임)
  $('hcBatchStop').hidden=!hcBatch.running||hcBatch.track;
  // 추적 일괄 교체는 '마스크 수정 → 대상'에서 고른 마스크(손 / 물체)에만 진행합니다.
@@ -577,7 +577,7 @@ $('hcWandUndo').onclick=hcWandUndoPoint;
 $('hcBatchFrom').oninput=$('hcBatchTo').oninput=hcEditControls;
 $('hcEditUndo').onclick=hcEditUndo;$('hcEditRedo').onclick=hcEditRedo;
 $('hcDiscardEdits').onclick=hcEditDiscard;$('hcSaveEdits').onclick=()=>hcSaveEdits();
-$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcWristRun').onclick=()=>hcRefineRun('wrist',false);$('hcWristFrame').onclick=()=>hcRefineRun('wrist',true);$('hcGapRun').onclick=()=>hcRefineRun('gap',false);$('hcGapFrame').onclick=()=>hcRefineRun('gap',true);$('hcShadowRun').onclick=()=>hcRefineRun('shadow',false);$('hcShadowFrame').onclick=()=>hcRefineRun('shadow',true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
+$('hcOverlapRun').onclick=()=>hcOverlapRun(false);$('hcOverlapFrame').onclick=()=>hcOverlapRun(true);$('hcWristRun').onclick=()=>hcRefineRun('wrist',false);$('hcWristFrame').onclick=()=>hcRefineRun('wrist',true);$('hcGapRun').onclick=()=>hcRefineRun('gap',false);$('hcGapFrame').onclick=()=>hcRefineRun('gap',true);$('hcShadowRun').onclick=()=>hcRefineRun('shadow',false);$('hcShadowFrame').onclick=()=>hcRefineRun('shadow',true);$('hcShadowUndo').onclick=()=>hcRefineRun('shadowUndo',false);$('hcShadowUndoFrame').onclick=()=>hcRefineRun('shadowUndo',true);$('hcTrackApply').onclick=()=>hcTrackRun(false);$('hcTrackForward').onclick=()=>hcTrackRun(true);$('hcWandApply').onclick=hcWandApply;$('hcBatchApply').onclick=hcBatchRun;$('hcBatchStop').onclick=()=>{hcBatch.stop=true;hcWandMessage('일괄 적용을 중지하는 중… 지금 처리 중인 프레임까지만 저장합니다.')};$('hcWandClear').onclick=hcWandClear;$('hcWandClearAll').onclick=hcWandClearAll;
 $('hcWandText').oninput=()=>{hcEdit.names[Number($('hcEditObj').value)]=$('hcWandText').value};
 $('hcWandText').onchange=hcWandRerun;$('hcWandPrompt').onchange=()=>{$('hcWandText').disabled=$('hcWandPrompt').value!=='name';hcWandRerun()};$('hcWandThr').onchange=hcWandRerun;
 let hcEditObjValue=$('hcEditObj').value;
@@ -946,7 +946,10 @@ const HC_REFINE={
   none:'채울 손·물체 사이 빈틈이 없습니다.'},
  shadow:{op:'shadow_cut',title:'바닥 그림자 지우기',obj:1,target:'손 마스크',
   what:'책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크에서 뺍니다.\n· 피부보다 확연히 어둡고 손 바깥 책상 그림자 색에 가까운 덩어리만 뺍니다. 손이 물체 위에 있는 프레임은 대개 그대로입니다. 물체 마스크는 바뀌지 않습니다.',
-  none:'지울 바닥 그림자가 없습니다.'}};
+  none:'지울 바닥 그림자가 없습니다.'},
+ shadowUndo:{op:'shadow_undo',title:'그림자 지우기 되돌리기',obj:1,target:'손 마스크',noSide:true,
+  what:'그림자 지우기(자동·수동)가 손 마스크에서 뺀 픽셀을 다시 손으로 되살립니다.\n· 그 뒤의 손목 정리·직접 고친 내용은 그대로 둡니다. 그 자리가 뒤에 물체로 칠해졌으면(빈틈 채우기 등) 물체 마스크에서 뺍니다.\n· 양손이면 두 손 모두 되돌립니다. 이미 되돌린 프레임은 다시 되돌리지 않습니다. 필요하면 되돌린 뒤 낮은 기준으로 다시 그림자 지우기를 하세요.',
+  none:'되돌릴 그림자 지우기 기록이 없습니다(이 구간에 그림자 지우기를 한 적이 없거나 이미 되돌림).'}};
 async function hcRefineRun(kind,single=false){
  const k=HC_REFINE[kind];
  if(hcBatch.running||hcEdit.saving||hcBusy||!hcMeta)return;
@@ -958,7 +961,7 @@ async function hcRefineRun(kind,single=false){
  // 미리보기 줄이 열려 있으면 그 슬라이더 값(카메라별일 수 있음)을 씁니다. 카메라별이면 카메라마다 자기 기준으로 지웁니다.
  if(kind==='shadow'){const sv=hcShadowPv.open?await shadowDarksSave(hcShadowPvValues(),true):await shadowDarkSave($('hcShadowDark'));if(!sv)return;extra={dark:sv.dark??sv.darks};note=' · 기준 피부 밝기의 '+shadowDarkLabel(sv)}
  const [from,to]=single?[hcFrame,hcFrame]:hcBatchRange(),ranged=$('hcBatchFrom').value.trim()!==''||$('hcBatchTo').value.trim()!=='';
- const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note+(hcMeta?.hand_sides?' · '+hcSideName()+'만':'');
+ const span=(single?'프레임 '+(hcFrame+1)+' (현재 프레임)':'프레임 '+(from+1)+'~'+(to+1)+(ranged?' (마법봉 일괄 영역의 프레임 구간)':' (전체)'))+note+(hcMeta?.hand_sides&&!k.noSide?' · '+hcSideName()+'만':'');
  if(single?hcApproved()&&!await hcAsk(k.title+' · 현재 프레임',span+'에 '+k.title+'를 적용합니다.\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.',k.title):!await hcAsk(k.title,span+' · 카메라 4대\n\n'+k.what+'\n· 이전 마스크는 수정 이력에 보관됩니다.'+(hcApproved()?'\n· 저장하면 기존 승인이 해제되고 다시 검수해야 합니다.':''),k.title))return;
  if(!hcMeta||hcMeta.episode!==episode||hcBatch.running)return;
  hcBatch.running=true;hcBatch.leaveOk=false;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
@@ -976,10 +979,10 @@ async function hcRefineRun(kind,single=false){
    }
   })();
   let r;
-  try{r=await hcPost({op:k.op,from,to,...extra,...hcSideReq()})}finally{polling=false;await poll}
-  summary=r.changed?k.title+' 완료 · '+span+' · '+k.target+' '+r.changed+'장('+r.frames+'개 프레임) · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+' · 결과를 넘겨 보며 확인하세요.':span+': '+k.none;
+  try{r=await hcPost({op:k.op,from,to,...extra,...(k.noSide?{}:hcSideReq())})}finally{polling=false;await poll}
+  summary=r.changed?k.title+' 완료 · '+span+' · '+k.target+' '+r.changed+'장('+r.frames+'개 프레임) · 카메라별 '+r.per_cam.map((n,i)=>(i+1)+'번 '+n+'장').join(' · ')+(r.object_changed?' · 물체 마스크 '+r.object_changed+'장에서 그 자리 뺌':'')+' · 결과를 넘겨 보며 확인하세요.':span+': '+k.none;
  }catch(err){summary=k.title+' 실패: '+err.message;error=true}
- finally{delete hcEmptyNav.lists[k.obj];hcBatch.running=false;hcEdit.saving=false}
+ finally{delete hcEmptyNav.lists[k.obj];if(k.op==='shadow_undo')delete hcEmptyNav.lists[0];hcBatch.running=false;hcEdit.saving=false}
  if(hcMeta&&hcMeta.episode===episode){
   try{const meta=await hcRequest(hcPath);if(meta&&hcMeta&&meta.episode===episode)hcMeta=meta}catch(_){}
   hcImageRev++;await hcShowFrame(hcFrame,true);hcEnable();if(typeof loadJobs==='function')loadJobs();
@@ -1029,7 +1032,7 @@ function hcShadowPvCanvas(cam){
 function hcShadowPvOpen(){
  if(!hcMeta||hcStage!=='mask')return;
  const p=hcShadowPvPanel(),sv=typeof autoFix!=='undefined'&&autoFix.shadowCut?.darks,box=Number($('hcShadowDark').value);
- const darks=$('hcShadowDark').value.trim()!==''&&box>=0&&box<=100?[box,box,box,box]:sv||[55,55,55,55];
+ const darks=$('hcShadowDark').value.trim()!==''&&box>=0&&box<=100?[box,box,box,box]:sv||[30,30,30,30];
  for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=darks[cam];$('hcShadowRange').value=darks[0];
  $('hcShadowPerCam').checked=new Set(darks).size>1;$('hcShadowAll').hidden=$('hcShadowPerCam').checked;$('hcShadowCams').hidden=!$('hcShadowPerCam').checked;
  p.hidden=false;hcShadowPv.open=true;hcShadowPv.key=null;hcShadowPvLoad();
