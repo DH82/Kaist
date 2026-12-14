@@ -558,13 +558,18 @@ function hcSetTool(tool){
   :(tool==='erase'?'지우개':'브러시')+' · "원본 + 마스크" 표시에서 카메라 화면을 드래그 · [ ] 반경 · Enter 저장(프레임을 옮겨도 자동 저장) · Ctrl/Cmd+Z 취소';
  $('hcEditHelp').textContent+=' · B 브러시 · E 지우개 · W 마법봉 · Q 대상(손↔물체) 전환 · '+(hcMeta?.hand_sides?'R 오른손↔왼손 · ':'')+'←→ 프레임 이동 · 더블클릭 크게 보기';
  document.querySelectorAll('.hcEditCanvas').forEach(c=>c.style.cursor=tool==='wand'?'copy':'crosshair');
+ if(typeof hcRadiusShow==='function')hcRadiusShow();
  for(let c=0;c<4;c++)hcEditRing(c,null);
 }
 $('hcBrush').onclick=()=>hcSetTool('add');$('hcEraser').onclick=()=>hcSetTool('erase');$('hcWand').onclick=()=>hcSetTool('wand');
-// 브러시·지우개 반경은 바꾼 값을 브라우저에 기억해, 프레임·에피소드를 옮기거나 새로고침·다시 접속해도 그 반경으로 이어서 작업합니다.
-$('hcRadius').oninput=()=>{$('hcRadiusLabel').textContent=$('hcRadius').value+'px';try{localStorage.setItem('kaistHcRadius',$('hcRadius').value)}catch(_){}};
-try{const el=$('hcRadius'),v=Math.round(Number(localStorage.getItem('kaistHcRadius')));if(v>=Number(el.min)&&v<=Number(el.max)){el.value=v;$('hcRadiusLabel').textContent=v+'px'}}catch(_){}
-// [ ] 로 브러시 반경을 줄이고 키웁니다(작을 때는 1px, 클수록 크게).
+// 브러시·지우개 반경은 도구마다 따로 정하고, 바꾼 값을 브라우저에 기억해 프레임·에피소드를 옮기거나 새로고침·다시 접속해도 그 반경으로 이어서 작업합니다.
+// 슬라이더는 하나이며, 도구를 바꾸면 그 도구의 반경을 불러옵니다(예전에 하나로 저장된 반경은 두 도구의 처음 값으로 씁니다).
+const hcRadii={add:Number($('hcRadius').value),erase:Number($('hcRadius').value)};
+try{const el=$('hcRadius'),ok=v=>v>=Number(el.min)&&v<=Number(el.max),legacy=Math.round(Number(localStorage.getItem('kaistHcRadius')));
+ for(const t of ['add','erase']){const v=Math.round(Number(localStorage.getItem('kaistHcRadius.'+t)));hcRadii[t]=ok(v)?v:ok(legacy)?legacy:hcRadii[t]}}catch(_){}
+function hcRadiusShow(){const t=hcTool();if(t==='wand')return;$('hcRadius').value=hcRadii[t];$('hcRadiusLabel').textContent=hcRadii[t]+'px';$('hcRadiusName').textContent=(t==='erase'?'지우개':'브러시')+' 반경'}
+$('hcRadius').oninput=()=>{const t=hcTool();if(t==='wand')return;hcRadii[t]=Number($('hcRadius').value);$('hcRadiusLabel').textContent=hcRadii[t]+'px';try{localStorage.setItem('kaistHcRadius.'+t,String(hcRadii[t]))}catch(_){}};
+// [ ] 로 지금 도구(브러시·지우개)의 반경을 줄이고 키웁니다(작을 때는 1px, 클수록 크게).
 function hcRadiusStep(dir){const el=$('hcRadius'),v=Number(el.value),step=v<10?1:v<30?2:5;el.value=Math.max(Number(el.min),Math.min(Number(el.max),v+dir*step));el.oninput()}
 $('hcWandUndo').onclick=hcWandUndoPoint;
 // 일괄 적용 영역은 마법봉 패널에 항상 보입니다. 구간을 바꾸면 버튼 문구도 바로 바뀝니다.
