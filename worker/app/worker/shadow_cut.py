@@ -21,7 +21,7 @@ CLI (sam-env 등 cv2·numpy가 있는 python):
 
 미리보기(검수 화면에서 기준 슬라이더를 끌며 지워질 곳 보기, 저장하지 않음):
   python shadow_cut.py < {"preview":[{"cam":0,"hand":"<손 마스크 png>","object":"<물체 png 또는 없음>","color":"<원본 png>"}]}
-  카메라마다 '픽셀이 처음 지워지는 기준(%)' 지도(8비트 PNG, 0 = 70%까지 안 지워짐)를 base64로 출력합니다.
+  카메라마다 '픽셀이 처음 지워지는 기준(%)' 지도(8비트 PNG, 0 = 100%까지 안 지워짐)를 base64로 출력합니다.
   화면은 지도 값이 1~슬라이더 값인 픽셀을 칠하면 됩니다(기준을 올리면 지우는 곳이 늘어나기만 하므로).
 """
 import base64
@@ -33,7 +33,7 @@ import cv2
 import numpy as np
 
 DARK_PCT = 55      # 기본 지우는 기준(피부 밝기 대비 %). 아래 비율은 모두 이 값에서 나옵니다.
-DARK_MIN, DARK_MAX = 30, 70   # 사용자가 고를 수 있는 범위
+DARK_MIN, DARK_MAX = 0, 100   # 사용자가 고를 수 있는 범위(0 = 지우지 않음, 100 = 피부보다 어두운 그림자색은 모두)
 SOFT_ADD = 0.10    # 덩어리 둘레로 넓힐 때(반그림자): dark + 0.10
 OPEN = 3           # 열기 크기(px): 이보다 가는 점·선은 버립니다(손가락 사이 틈은 가늘어서 크게 잡지 않음)
 MIN_BLOB = 30      # 이보다 작은 덩어리는 버립니다(px)
@@ -118,7 +118,8 @@ def level_map(hand, obj, img):
     x0, x1 = max(0, xs.min() - m), min(hand.shape[1], xs.max() + m + 1)
     h, o, im = hand[y0:y1, x0:x1], None if obj is None else obj[y0:y1, x0:x1], img[y0:y1, x0:x1]
     sub = out[y0:y1, x0:x1]
-    for d in range(DARK_MAX, DARK_MIN - 1, -1):   # 높은 기준부터: 낮은 기준에서도 지워지면 값이 더 낮게 덮입니다
+    # 기준 0은 아무것도 지우지 않으므로(밝기 < 0) 1부터 셉니다 → 지도 값 0 = 안 지워짐과 겹치지 않습니다.
+    for d in range(DARK_MAX, max(DARK_MIN, 1) - 1, -1):   # 높은 기준부터: 낮은 기준에서도 지워지면 값이 더 낮게 덮입니다
         sub[cut_frame(h, o, im, d)] = d
     return out
 

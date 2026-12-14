@@ -494,8 +494,8 @@ def gap_fill(review,project,ep,data,operator,config,auto=False):
 # ---- 바닥 그림자 지우기 ----
 # 책상 위에서 물건을 집을 때 엄지·검지 사이(손가락 사이)로 보이는 그림자 진 책상을 SAM3가 손으로 잡은 곳을 손 마스크(1)에서 뺍니다(shadow_cut.py).
 # 물체 마스크는 바뀌지 않습니다. 이전 파일은 edit_history/<event>/before/<cam>_<frame>.png (kind shadow_cut).
-# 지우는 기준 dark(피부 밝기 대비 %, 30~70, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
-SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,30,70
+# 지우는 기준 dark(피부 밝기 대비 %, 0~100, 기본 55): 낮출수록 더 어두운 곳만 지웁니다(덜 지움). 검수 화면은 요청 dark로, 자동은 --dark로 받습니다.
+SHADOW_DARK_DEFAULT,SHADOW_DARK_MIN,SHADOW_DARK_MAX=55,0,100
 # 카메라마다 다르게: 정수 하나(4대 공통) 또는 [cam0,cam1,cam2,cam3] 목록. 항상 카메라 4대 목록으로 돌려줍니다.
 def shadow_dark(v):
  if v is None:return [SHADOW_DARK_DEFAULT]*4

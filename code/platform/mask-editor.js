@@ -1001,7 +1001,7 @@ function hcShadowPvSave(){shadowDarksSave(hcShadowPvValues(),true)}
 function hcShadowPvPanel(){
  let p=$('hcShadowPanel');if(p)return p;
  p=document.createElement('div');p.id='hcShadowPanel';p.className='hcShadowPanel';p.hidden=true;
- const slider=(id,label)=>'<span class="hcSpvOne">'+label+'<span class="hcSpvScale">덜</span><input type="range" id="'+id+'" min="30" max="70" step="1"><span class="hcSpvScale">더</span><strong id="'+id+'Val"></strong></span>';
+ const slider=(id,label)=>'<span class="hcSpvOne">'+label+'<span class="hcSpvScale">덜</span><input type="range" id="'+id+'" min="0" max="100" step="1"><span class="hcSpvScale">더</span><strong id="'+id+'Val"></strong></span>';
  p.innerHTML='<b>② 그림자 지우는 기준</b><label class="hcSpvPer" title="카메라마다 조명·그림자가 달라 기준을 따로 정할 때 켭니다. 각 카메라 화면과 적용·SAM3 후 자동 지우기에 카메라별 값을 씁니다."><input type="checkbox" id="hcShadowPerCam"> 카메라별</label>'+
   '<span id="hcShadowAll">'+slider('hcShadowRange','<span class="hcSpvScale">낮을수록 덜 지움</span>')+'</span>'+
   '<span id="hcShadowCams" hidden>'+[0,1,2,3].map(cam=>slider('hcShadowRange'+cam,'<em>'+(cam+1)+'번</em>')).join('')+'</span>'+
@@ -1029,7 +1029,7 @@ function hcShadowPvCanvas(cam){
 function hcShadowPvOpen(){
  if(!hcMeta||hcStage!=='mask')return;
  const p=hcShadowPvPanel(),sv=typeof autoFix!=='undefined'&&autoFix.shadowCut?.darks,box=Number($('hcShadowDark').value);
- const darks=$('hcShadowDark').value.trim()!==''&&box>=30&&box<=70?[box,box,box,box]:sv||[55,55,55,55];
+ const darks=$('hcShadowDark').value.trim()!==''&&box>=0&&box<=100?[box,box,box,box]:sv||[55,55,55,55];
  for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=darks[cam];$('hcShadowRange').value=darks[0];
  $('hcShadowPerCam').checked=new Set(darks).size>1;$('hcShadowAll').hidden=$('hcShadowPerCam').checked;$('hcShadowCams').hidden=!$('hcShadowPerCam').checked;
  p.hidden=false;hcShadowPv.open=true;hcShadowPv.key=null;hcShadowPvLoad();
@@ -1074,7 +1074,7 @@ function hcShadowPvRender(){
  if(hcShadowPv.maps.some(Boolean))$('hcShadowPvInfo').textContent='프레임 '+(hcFrame+1)+' · 지워질 픽셀: '+counts.join(' · ');
 }
 $('hcShadowDark').onfocus=$('hcShadowDark').onclick=()=>{if(!hcShadowPv.open)hcShadowPvOpen()};
-$('hcShadowDark').addEventListener('input',()=>{if(hcShadowPv.open){const n=Number($('hcShadowDark').value);if(n>=30&&n<=70){$('hcShadowRange').value=n;for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=n;$('hcShadowPerCam').checked=false;$('hcShadowAll').hidden=false;$('hcShadowCams').hidden=true;hcShadowPvSchedule()}}});
+$('hcShadowDark').addEventListener('input',()=>{if(hcShadowPv.open){const n=Number($('hcShadowDark').value);if(n>=0&&n<=100){$('hcShadowRange').value=n;for(let cam=0;cam<4;cam++)$('hcShadowRange'+cam).value=n;$('hcShadowPerCam').checked=false;$('hcShadowAll').hidden=false;$('hcShadowCams').hidden=true;hcShadowPvSchedule()}}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&hcShadowPv.open&&!document.querySelector('dialog[open]')){e.preventDefault();e.stopImmediatePropagation();hcShadowPvClose()}},true);
 // ---- 추적 일괄 교체 ----
 // 마지막으로 클릭한 카메라의 마법봉 결과(노란 영역)를 시드로, SAM3 트래커가 클릭한 프레임에서 앞뒤로 따라갑니다.

@@ -147,7 +147,7 @@ def folder(req):
  # 그림자 지우기 기준(이 PC 설정, 피부 밝기 대비 %): 기본값(55)이 아닐 때만 그림자 자동이 켜진 sam3 단계에 옵니다.
  if 'sam_shadow_dark' in req:
   v=req['sam_shadow_dark'];vals=v if isinstance(v,list) and len(v)==4 else [v]
-  if req.get('sam_shadow_cut') is not True or any(isinstance(x,bool) or not isinstance(x,int) or not 30<=x<=70 for x in vals):raise ValueError('Invalid shadow cut level')
+  if req.get('sam_shadow_cut') is not True or any(isinstance(x,bool) or not isinstance(x,int) or not 0<=x<=100 for x in vals):raise ValueError('Invalid shadow cut level')
  return JOBS/hashlib.sha256((req['run_id']+'\0'+req['episode']+'\0'+req['stage']).encode()).hexdigest()[:32]
 def status(p):
  st=json.loads((p/'status.json').read_text()) if (p/'status.json').exists() else {'state':'not_started'}
