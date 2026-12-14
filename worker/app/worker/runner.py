@@ -389,6 +389,47 @@ def stop(req):
    stopped.append(stage)
  return {'stopped':stopped}
 
+# ---- 마법봉 우선 (검수 화면 마법봉이 GPU 메모리가 모자랄 때 worker_service가 부름) ----
+PREEMPT_MARK='마법봉에 GPU를 양보하려고 멈췄습니다. 마법봉을 다 쓰면 처음부터 다시 실행합니다.'
+def preempt(req):
+ """GPU를 쥐고 실행 중인 작업 중 가장 늦게 시작한 것(잃는 계산이 가장 적은 것) 하나를 프로세스 트리째 끝내고
+ 시작 전(not_started)으로 되돌립니다. 이전 기록은 retry처럼 attempts/에 보관합니다. Airflow(direct_worker.poll·MANO 일괄)는
+ 다음 확인 때 jobs/start로 다시 시작하고, 마법봉이 GPU를 쓰는 동안은 gpu_slots가 그 작업을 기다리게 합니다.
+ req.stages가 있으면 그 단계만 고릅니다(RTX 5090에서 SAM 자리가 모자랄 때 sam3만). GPU를 이미 돌려준 작업(gpu_slot=None)은 건너뜁니다."""
+ import shutil
+ only=set(req.get('stages') or [])
+ if any(s not in STAGES for s in only):raise ValueError('Unknown stage')
+ found=[]
+ for p in JOBS.iterdir() if JOBS.is_dir() else []:
+  if not p.is_dir() or p.name.startswith('_') or not (p/'status.json').exists():continue
+  st=status(p)
+  if st['state']!='running' or st.get('gpu_slot') is None or (only and st.get('stage') not in only):continue
+  found.append((st.get('started',0),p))
+ for _,p in sorted(found,key=lambda x:x[0],reverse=True):
+  with (p/'launch.lock').open('a') as lock:
+   fcntl.flock(lock,fcntl.LOCK_EX)
+   st=status(p)
+   if st['state']!='running' or st.get('gpu_slot') is None:continue
+   pid=st.get('pid')
+   if not pid and (p/'pid').exists():pid=int((p/'pid').read_text())
+   try:mine=bool(pid and str(p).encode() in (Path('/proc')/str(pid)/'cmdline').read_bytes())
+   except (OSError,ValueError):mine=False
+   if not mine:continue
+   # 끝내는 동안 status()가 'interrupted'(실패)로 적지 않도록 먼저 'preempting'으로 바꿉니다(Airflow는 대기로 봅니다).
+   write(p/'status.json',{**st,'state':'preempting','progress':{'label':'마법봉에 GPU를 양보하는 중','updated':time.time()}})
+   if not _kill_tree(int(pid)):
+    write(p/'status.json',{**st,'state':'interrupted','error':'마법봉 양보 중 프로세스를 종료하지 못했습니다.','finished':time.time()})
+    raise RuntimeError('프로세스를 종료하지 못했습니다: '+st.get('stage',''))
+   with (p/'job.log').open('a') as log:log.write('\n[마법봉 우선] '+time.strftime('%Y-%m-%d %H:%M:%S')+' '+PREEMPT_MARK+'\n')
+   archive=p/'attempts'/uuid.uuid4().hex;archive.mkdir(parents=True)
+   for name in ('request.json','status.json','job.log','pid'):
+    if (p/name).exists():shutil.copy2(p/name,archive/name)
+   write(p/'status.json',{'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,
+                          'previous_attempt':str(archive),'log':str(p/'job.log'),'progress':{'label':PREEMPT_MARK,'updated':time.time()}})
+   r=json.loads((p/'request.json').read_text())
+   return {'preempted':{'stage':st.get('stage'),'episode':r.get('episode'),'run_id':r.get('run_id')}}
+ return {'preempted':None}
+
 GATE_STAGES=('sam_settings_ready','mask_approved','tracking_approved')  # 검수·설정 확인(몇 초): 강제 업데이트도 건드리지 않습니다
 def stop_all(req):
  """강제 업데이트: 이 Worker의 대기·실행 중인 단계 작업을 모두 종료하고 '사용자 강제 종료'(interrupted)로 기록합니다.
@@ -683,6 +724,7 @@ if __name__=='__main__':
   elif action=='reset-status':print(json.dumps(reset_status(req),ensure_ascii=False))
   elif action=='drift':print(json.dumps(drift(req),ensure_ascii=False))
   elif action=='stop-all':print(json.dumps(stop_all(req),ensure_ascii=False))
+  elif action=='preempt':print(json.dumps(preempt(req),ensure_ascii=False))
   elif action=='purge':print(json.dumps(purge_start(req),ensure_ascii=False))
   elif action=='purge-status':print(json.dumps(purge_status(req),ensure_ascii=False))
   else:

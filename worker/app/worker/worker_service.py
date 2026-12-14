@@ -201,6 +201,17 @@ WAND_WANT_SECONDS=600
 # 마법봉 우선: GPU 메모리(또는 SAM 자리)가 모자라면 바로 거절하지 않고, 새 GPU 작업 시작을 멈춘 채 이 시간(초)까지
 # 돌던 작업이 끝나 메모리가 비기를 기다렸다가 마법봉을 띄웁니다. KAIST_WAND_WAIT로 조정합니다(0=예전처럼 바로 거절).
 WAND_WAIT=int(os.environ.get('KAIST_WAND_WAIT','240'))
+# 마법봉 우선(작업 멈춤): 그래도 모자라면 GPU를 쥔 실행 중 작업을 가장 늦게 시작한 것부터 하나씩 멈춰(runner.py preempt)
+# 마법봉 메모리를 만듭니다. 멈춘 작업은 시작 전으로 되돌아가 마법봉을 다 쓰면(WAND_IDLE초 미사용) 처음부터 다시 실행됩니다.
+# KAIST_WAND_PREEMPT=0이면 멈추지 않고 기다리기만 합니다.
+WAND_PREEMPT=os.environ.get('KAIST_WAND_PREEMPT','1')!='0'
+WAND_PREEMPT_GAP=8  # 작업 하나를 멈춘 뒤 GPU 메모리가 풀리기를 기다리는 시간(초). 그 뒤에도 모자라면 다음 작업을 멈춥니다.
+def wand_preempt(stages=None):
+    try:
+        r=subprocess.run(['/usr/bin/python3',str(WORKER_ROOT/'runner.py'),'preempt'],input=json.dumps({'stages':stages} if stages else {}),
+                         capture_output=True,text=True,timeout=60)
+        return json.loads(r.stdout).get('preempted') if r.returncode==0 else None
+    except (OSError,subprocess.SubprocessError,ValueError):return None
 def gpu_free_mb(uuid=None):
     try:
         out=subprocess.check_output(['nvidia-smi','--query-gpu=uuid,memory.free','--format=csv,noheader,nounits'],text=True,timeout=10)
@@ -211,7 +222,7 @@ def gpu_free_mb(uuid=None):
     return None
 class Wand:
     def __init__(self):
-        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0
+        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0;self.hold=None;self.note=''
         threading.Thread(target=self._reaper,daemon=True).start()
     def _env(self,cfg):
         scripts=Path(cfg['scripts_dir'])
@@ -229,6 +240,9 @@ class Wand:
         self.proc=None
         if self.gpu:
             self.gpu.close();self.gpu=None
+        # 작업을 멈추고 띄운 마법봉: 내려갈 때 'GPU 마법봉 우선' 표시를 꺼서 멈춘 작업이 다시 시작하게 합니다.
+        if self.hold:
+            self.hold.close();self.hold=None
     def _sam_unit(self,cfg,path):
         # RTX 5090처럼 SAM3를 2개까지 함께 돌리는 GPU: 마법봉이 그중 한 자리를 씁니다(gpu_slots 설명 참고).
         # SAM3 2개가 이미 돌고 있으면 '마법봉 대기' 표시를 켜 두어, 하나가 끝난 뒤 다음 SAM3가 그 자리를 채우지 않게 합니다.
@@ -243,22 +257,29 @@ class Wand:
     def _unwant(self):
         if self.want:self.want.close();self.want=None
     def _start(self,cfg):
-        # 마법봉 우선: 마법봉이 뜰 때까지 'GPU 마법봉 우선' 표시를 켜 새 GPU 작업(SAM3·추적·3D 복원·MANO)이 시작하지 않게
-        # 막고, 돌던 작업이 끝나 자리·메모리가 비는 대로 마법봉을 띄웁니다. 돌던 작업은 끊지 않습니다.
+        # 마법봉 우선: 마법봉이 뜰 때까지 'GPU 마법봉 우선' 표시를 켜 새 GPU 작업(SAM3·추적·3D 복원·MANO)이 시작하지 않게 막습니다.
         # 다른 GPU 작업이 돌고 있는지가 아니라, 남은 GPU 메모리로 판단합니다(MANO 등은 메모리를 적게 써서 함께 쓸 수 있습니다).
+        # 자리·메모리가 모자라면 GPU를 쥔 작업을 가장 늦게 시작한 것부터 하나씩 멈춥니다(WAND_PREEMPT, runner.py preempt).
+        # 작업을 멈췄으면 마법봉이 내려갈 때(_stop)까지 표시를 유지해, 멈춘 작업이 다시 올라와 마법봉 메모리를 뺏지 않게 합니다.
         from gpu_slots import wait_wand
         path=WORKER_ROOT/'gpu_4090_a.lock'
-        deadline=time.monotonic()+WAND_WAIT;hold=wait_wand(path)
+        deadline=time.monotonic()+WAND_WAIT;hold=wait_wand(path);stopped=[];next_stop=0.0
         try:
             while True:
                 slot=self._sam_unit(cfg,path)
                 free=gpu_free_mb(cfg.get('gpu_uuid')) if slot else None
                 if slot and (free is None or free>=WAND_MIN_FREE_MB):break
-                if time.monotonic()>=deadline:
+                now=time.monotonic()
+                if WAND_PREEMPT and now>=next_stop:
+                    # RTX 5090에서 SAM 자리가 없으면 SAM3 작업을, 메모리가 모자라면 GPU를 쥔 아무 작업이나 멈춥니다.
+                    job=wand_preempt(None if slot else ['sam3'])
+                    if job:stopped.append(job);next_stop=now+WAND_PREEMPT_GAP;continue
+                    next_stop=now+5
+                if now>=deadline:
                     self._stop()
                     if not slot:raise HTTPException(409,'SAM3 작업 2개가 함께 실행 중이라 지금은 마법봉을 쓸 수 없습니다. 하나가 끝나면 그 자리를 마법봉용으로 10분 동안 비워 두니, 잠시 뒤 다시 눌러 주세요.')
                     raise HTTPException(409,f'GPU 메모리가 부족해 마법봉을 쓸 수 없습니다. (남은 메모리 {free/1024:.1f}GB, 필요 {WAND_MIN_FREE_MB/1024:.0f}GB 이상)'+
-                                        (f' {WAND_WAIT}초 동안 새 GPU 작업을 멈추고 기다렸지만 돌던 작업이 끝나지 않았습니다.' if WAND_WAIT else '')+' 브러시를 쓰거나 잠시 뒤 다시 시도하세요.')
+                                        (f' {WAND_WAIT}초 동안 새 GPU 작업을 멈추고 기다렸지만 메모리가 비지 않았습니다.' if WAND_WAIT else '')+' 브러시를 쓰거나 잠시 뒤 다시 시도하세요.')
                 time.sleep(2)
             # 모델이 GPU에 다 올라갈 때까지(10~20초) 표시를 유지해, 그 사이 새 작업이 메모리를 먼저 잡지 않게 합니다.
             env,cwd=self._env(cfg)
@@ -269,7 +290,12 @@ class Wand:
             if not ready.strip().startswith('{"ready"'):
                 self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
         finally:
+            if stopped and self.proc and hold:self.hold,hold=hold,None
             if hold:hold.close()
+        if stopped:
+            names={'sam3':'SAM3','track':'추적','reconstruct':'3D 복원','prepare_reconstruction':'3D 복원 준비','hands':'MANO 피팅','preflight':'사전 점검'}
+            self.note=('마법봉에 GPU를 비워 주려고 실행 중이던 작업을 멈췄습니다: '+', '.join(f"{j.get('episode')} {names.get(j.get('stage'),j.get('stage'))}" for j in stopped)+
+                       f'. 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 마법봉이 내려가고 멈춘 작업이 처음부터 다시 실행됩니다.')
     def segment(self,cfg,request):
         return self.call(cfg,request)
     def call(self,cfg,request,fresh=False,stop_after=False):
@@ -290,6 +316,7 @@ class Wand:
             self._stop();raise HTTPException(500,'SAM3 마법봉이 종료됐습니다. 다시 시도하세요. (worker/sam_wand.log)')
         result=json.loads(line)
         if not result.get('ok'):raise HTTPException(409,result.get('error','분할하지 못했습니다.'))
+        if self.note:result['preempted']=self.note;self.note=''  # 멈춘 작업 안내는 한 번만 보냅니다
         return result
     def status(self):
         return {'loaded':bool(self.proc and self.proc.poll() is None),'idle_seconds':WAND_IDLE}

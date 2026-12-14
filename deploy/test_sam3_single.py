@@ -225,3 +225,59 @@ class WandFirst(unittest.TestCase):
         f, _ = self.g.acquire(self.lock, block=False)
         self.assertIsNotNone(f)
         f.close()
+
+
+class WandPreempt(unittest.TestCase):
+    """마법봉 우선(작업 멈춤): GPU를 쥔 실행 중 작업을 멈춰 시작 전으로 되돌리고, 마법봉 표시가 꺼지면 다시 실행됩니다."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ('worker', 'dags', 'config'):
+            (self.tmp / d).mkdir()
+        for name in ('runner.py', 'gpu_slots.py'):
+            shutil.copy(ROOT / 'worker/app/worker' / name, self.tmp / 'worker' / name)
+        shutil.copy(ROOT / 'worker/app/dags/pipeline_progress.py', self.tmp / 'dags')
+        (self.tmp / 'dags/kaist_runtime.py').write_text(ADAPTER.replace('time.sleep(2)', 'time.sleep(float(__import__("os").environ.get("FAKE_SECONDS","2")))'))
+        (self.tmp / 'config/gpu_4090_a.json').write_text('{}')
+        self.env = {**os.environ, 'KAIST_SAM3_SLOTS': '1', 'FAKE_SECONDS': '60'}
+        sys.path.insert(0, str(self.tmp / 'worker'))
+
+    def act(self, action, req):
+        r = subprocess.run([sys.executable, 'runner.py', action], input=json.dumps(req), cwd=self.tmp / 'worker',
+                           capture_output=True, text=True, check=True, env=self.env)
+        return json.loads(r.stdout)
+
+    def wait(self, req, ok, limit=15):
+        end = time.time() + limit
+        while time.time() < end:
+            st = self.act('status', req)
+            if ok(st):
+                return st
+            time.sleep(0.3)
+        self.fail('state not reached: ' + json.dumps(st))
+
+    def test_preempt_and_restart(self):
+        old = {'stage': 'track', 'episode': 'ep_a', 'run_id': 'r1', 'sam_prompt': '', 'sam_scene': '2d', 'sam_confirmed': False}
+        new = {**old, 'episode': 'ep_b'}
+        self.act('start', old)
+        self.wait(old, lambda s: s['state'] == 'running' and s.get('gpu_slot') is not None)
+        time.sleep(1.1)
+        self.act('start', new)
+        st = self.wait(new, lambda s: s['state'] == 'running' and s.get('gpu_slot') is not None)
+        pid = st['pid']
+        self.assertEqual(self.act('preempt', {})['preempted']['episode'], 'ep_b')   # 가장 늦게 시작한 작업부터
+        st = self.act('status', new)
+        self.assertEqual(st['state'], 'not_started')
+        self.assertTrue(st['preempted_by_wand'])
+        self.assertFalse(Path(f'/proc/{pid}').exists() and b'runner.py' in Path(f'/proc/{pid}/cmdline').read_bytes())
+        self.assertEqual(self.act('preempt', {'stages': ['sam3']})['preempted'], None)   # 고른 단계만
+        import gpu_slots
+        hold = gpu_slots.wait_wand(self.tmp / 'worker/gpu_4090_a.lock')                   # 마법봉이 쓰는 동안
+        self.act('start', new)                                                           # Airflow가 다시 시작
+        time.sleep(4)
+        self.assertEqual(self.act('status', new)['state'], 'queued')                     # 마법봉이 내려갈 때까지 기다림
+        hold.close()
+        self.wait(new, lambda s: s['state'] == 'running')
+        self.act('stop', {'run_id': 'r1', 'episode': 'ep_a'})
+        self.act('stop', {'run_id': 'r1', 'episode': 'ep_b'})
+

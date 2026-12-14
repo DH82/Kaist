@@ -342,7 +342,7 @@ function hcWandRun(cam){
  w.done=(async()=>{
   do{
    w.again=false;const sent=w.points.length;
-   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 10~20초 걸립니다. (GPU 메모리가 모자라면 새 작업을 멈추고, 돌던 작업이 끝나는 대로 마법봉이 먼저 올라갑니다)');
+   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 10~20초 걸립니다. (GPU 메모리가 모자라면 실행 중인 작업을 멈추고 마법봉이 먼저 올라갑니다)');
    try{
     const r=await hcRequest(hcPath+'/wand',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(hcWandRequestBody(e))});
     hcEdit.wandLoaded=true;
@@ -352,7 +352,7 @@ function hcWandRun(cam){
     for(let i=0;i<px.data.length;i+=4){const inside=px.data[i]>127;px.data[i]=px.data[i+1]=px.data[i+2]=255;px.data[i+3]=inside?255:0}
     ctx.putImageData(px,0,0);w.mask=c;
     const how={text:'이름으로 찾음','text+points':'이름 + 클릭으로 다듬음',points:'클릭으로 분할'}[r.method]||r.method;
-    hcWandMessage('카메라 '+(cam+1)+' · '+how+' · '+r.area.toLocaleString()+'px · '+r.message+' 노란 영역을 확인하고 Enter(적용)를 누르세요.');
+    hcWandMessage('카메라 '+(cam+1)+' · '+how+' · '+r.area.toLocaleString()+'px · '+r.message+' 노란 영역을 확인하고 Enter(적용)를 누르세요.'+(r.preempted?' ⚠ '+r.preempted:''));
    }catch(err){
     if(!live())return;if(w.again)continue;
     // 실패한 요청의 마지막 점은 되돌립니다(이전 결과가 있으면 그대로 둡니다).
