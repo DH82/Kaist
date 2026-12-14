@@ -223,7 +223,7 @@ def gpu_free_mb(uuid=None):
     return None
 class Wand:
     def __init__(self):
-        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0;self.hold=None;self.note=''
+        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0;self.hold=None;self.note='';self.on=None;self.loaded_at=0.0;self.uuid=None
         threading.Thread(target=self._reaper,daemon=True).start()
     def _env(self,cfg):
         scripts=Path(cfg['scripts_dir'])
@@ -244,6 +244,8 @@ class Wand:
         # 작업을 멈추고 띄운 마법봉: 내려갈 때 'GPU 마법봉 우선' 표시를 꺼서 멈춘 작업이 다시 시작하게 합니다.
         if self.hold:
             self.hold.close();self.hold=None
+        if self.on:
+            self.on.close();self.on=None
     def _sam_unit(self,cfg,path):
         # RTX 5090처럼 SAM3를 2개까지 함께 돌리는 GPU: 마법봉이 그중 한 자리를 씁니다(gpu_slots 설명 참고).
         # SAM3 2개가 이미 돌고 있으면 '마법봉 대기' 표시를 켜 두어, 하나가 끝난 뒤 다음 SAM3가 그 자리를 채우지 않게 합니다.
@@ -261,7 +263,8 @@ class Wand:
         # 마법봉 우선: 마법봉이 뜰 때까지 'GPU 마법봉 우선' 표시를 켜 새 GPU 작업(SAM3·추적·3D 복원·MANO)이 시작하지 않게 막습니다.
         # 다른 GPU 작업이 돌고 있는지가 아니라, 남은 GPU 메모리로 판단합니다(MANO 등은 메모리를 적게 써서 함께 쓸 수 있습니다).
         # 자리·메모리가 모자라면 GPU를 쥔 작업을 가장 늦게 시작한 것부터 하나씩 멈춥니다(WAND_PREEMPT, runner.py preempt).
-        # 작업을 멈췄으면 마법봉이 내려갈 때(_stop)까지 표시를 유지해, 멈춘 작업이 다시 올라와 마법봉 메모리를 뺏지 않게 합니다.
+        # 작업을 멈췄으면 마법봉이 뜬 뒤 GPU 메모리가 WAND_MIN_FREE_MB 이상 남을 때까지(_reaper가 10초마다 확인) 표시를 유지해,
+        # 멈춘 작업이 마법봉이 자리 잡기 전에 다시 올라와 메모리를 뺏지 않게 합니다. 마법봉이 내려가면(_stop) 바로 풉니다.
         from gpu_slots import wait_wand
         path=WORKER_ROOT/'gpu_4090_a.lock'
         deadline=time.monotonic()+WAND_WAIT;hold=wait_wand(path);stopped=[];next_stop=0.0
@@ -290,13 +293,15 @@ class Wand:
             ready=self.proc.stdout.readline()
             if not ready.strip().startswith('{"ready"'):
                 self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
+            from gpu_slots import mark_wand_loaded
+            self.on=mark_wand_loaded(path);self.loaded_at=time.monotonic();self.uuid=cfg.get('gpu_uuid')
         finally:
             if stopped and self.proc and hold:self.hold,hold=hold,None
             if hold:hold.close()
         if stopped:
             names={'sam3':'SAM3','track':'추적','reconstruct':'3D 복원','prepare_reconstruction':'3D 복원 준비','hands':'MANO 피팅','preflight':'사전 점검'}
             self.note=('마법봉에 GPU를 비워 주려고 실행 중이던 작업을 멈췄습니다: '+', '.join(f"{j.get('episode')} {names.get(j.get('stage'),j.get('stage'))}" for j in stopped)+
-                       f'. 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 마법봉이 내려가고 멈춘 작업이 이어서 실행됩니다(끝난 구간은 건너뜀).')
+                       f'. GPU 메모리가 넉넉해지거나 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 멈춘 작업이 이어서 실행됩니다(끝난 구간은 건너뜀).')
     def segment(self,cfg,request):
         return self.call(cfg,request)
     def call(self,cfg,request,fresh=False,stop_after=False):
@@ -326,6 +331,11 @@ class Wand:
             time.sleep(10)
             with self.lock:
                 if self.proc and time.monotonic()-self.last>WAND_IDLE:self._stop()
+                # 작업을 멈추고 띄운 마법봉: 메모리가 넉넉해지면 표시를 풀어 멈춘 작업이 다시 돌게 합니다(마법봉을 계속 써도).
+                if self.hold and self.proc:
+                    from gpu_slots import wand_hold_done
+                    if wand_hold_done(time.monotonic()-self.loaded_at,gpu_free_mb(self.uuid),WAND_MIN_FREE_MB):
+                        self.hold.close();self.hold=None
                 # 마법봉을 다시 누르지 않으면 대기 표시를 10분 뒤 꺼서 SAM3가 다시 2개씩 돌게 합니다.
                 if self.want and time.monotonic()-self.want_at>WAND_WANT_SECONDS:self._unwant()
 wand=Wand()

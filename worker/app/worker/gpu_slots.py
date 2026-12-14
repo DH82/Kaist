@@ -31,12 +31,13 @@ def slot_count():
 SAM_BYTE=1024   # GPU 슬롯이 쓰는 바이트(0..)와 겹치지 않는 자리
 WANT_BYTE=2048  # 마법봉이 SAM 자리를 기다리는 중이라는 표시
 WAND_WAIT_BYTE=2049  # 마법봉이 GPU 메모리를 기다리는 중: 새 GPU 단계는 시작하지 않습니다(마법봉 우선)
+WAND_ON_BYTE=2050    # 마법봉(SAM3.1)이 GPU에 떠 있는 중: 추적 우선 모드의 추적 전용 자리를 쓰지 않습니다(추적 3개 + 마법봉은 24GB를 넘김)
 CPU_BYTE=3072   # GPU를 쓰지 않는 무거운 단계(RAW 전처리) 자리. GPU 슬롯과 따로 셉니다.
 def _byte_lock(f,byte):fcntl.fcntl(f,F_OFD_SETLK,struct.pack('hhqqi4x',fcntl.F_WRLCK,os.SEEK_SET,byte,1,0))
 def _try(path,slot,sam=False):
     f=Path(path).open('a')
     try:
-        if sam:_byte_lock(f,slot if slot in (WANT_BYTE,WAND_WAIT_BYTE) else SAM_BYTE+slot)
+        if sam:_byte_lock(f,slot if slot in (WANT_BYTE,WAND_WAIT_BYTE,WAND_ON_BYTE) else SAM_BYTE+slot)
         elif slot==0:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         else:_byte_lock(f,slot-1)
         return f
@@ -126,7 +127,8 @@ def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0,stage=None):
         yielded=False
         prio=track_priority(path);track=prio['on'] and stage=='track'
         n=slot_count()
-        extra=max(0,prio['slots']-n) if track and not _marked(path,SAM_RUN_BYTE) else 0
+        # 마법봉이 떠 있으면 추적은 GPU 자리 수까지만(12-14 PC6: 추적 3개 + 마법봉에 추적 2개가 OOM으로 실패).
+        extra=max(0,prio['slots']-n) if track and not _marked(path,SAM_RUN_BYTE) and not wand_loaded(path) else 0
         for slot in range(n+extra):
             f=_try(path,slot) if slot<n else _try_byte(path,TRACK_EXTRA_BYTE+slot-n)
             if not f:continue
@@ -213,3 +215,15 @@ def wand_waiting(path):
     f=_try(path,WAND_WAIT_BYTE,sam=True)
     if f:f.close()
     return f is None
+def mark_wand_loaded(path):
+    """'마법봉이 GPU에 떠 있음' 표시를 켭니다. 돌려준 파일을 닫으면 꺼집니다."""
+    return _try(path,WAND_ON_BYTE,sam=True)
+def wand_loaded(path):
+    f=_try(path,WAND_ON_BYTE,sam=True)
+    if f:f.close()
+    return f is None
+WAND_HOLD_SETTLE=20  # 마법봉이 뜬 뒤 메모리 자리를 잡을 때까지 기다리는 시간(초)
+def wand_hold_done(loaded_seconds,free_mb,need_mb):
+    """작업을 멈추고 띄운 마법봉의 'GPU 마법봉 우선' 표시를 이제 풀어도 되는지. 마법봉이 뜬 뒤 GPU 메모리가 need_mb 이상 남으면
+    풀어서 멈춘 작업이 다시 돌게 합니다(12-14 PC6: 마법봉을 계속 쓰는 동안 메모리가 17GB 남아도 모든 GPU 작업이 10분 넘게 멈춤)."""
+    return loaded_seconds>=WAND_HOLD_SETTLE and free_mb is not None and free_mb>=need_mb

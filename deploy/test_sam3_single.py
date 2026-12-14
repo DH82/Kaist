@@ -227,6 +227,40 @@ class WandFirst(unittest.TestCase):
         f.close()
 
 
+class WandShare(unittest.TestCase):
+    """12-14 17:39 PC6: 마법봉이 추적을 멈춘 뒤 '마법봉 우선' 표시를 마법봉이 내려갈 때까지 쥐어, 메모리가 17GB 남아도 모든 GPU 작업이 10분 넘게 멈춤.
+    추적 우선 3개 + 마법봉이 4090 메모리를 넘겨 추적 2개가 OOM으로 실패."""
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / 'worker/app/worker'))
+        import gpu_slots
+        self.g = gpu_slots
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lock = self.tmp / 'gpu.lock'
+        os.environ['KAIST_GPU_SLOTS'] = '2'
+
+    def take(self, stage):
+        f, _ = self.g.acquire(self.lock, block=False, stage=stage)
+        if f: self.addCleanup(f.close)
+        return f
+
+    def test_tracks_limited_to_gpu_slots_while_wand_loaded(self):
+        self.g.save_track_priority(self.lock, True, 3, 'test')
+        on = self.g.mark_wand_loaded(self.lock)
+        self.assertTrue(self.g.wand_loaded(self.lock))
+        self.assertTrue(self.take('track') and self.take('track'))
+        self.assertIsNone(self.take('track'))                      # 마법봉이 떠 있으면 추적 전용 자리는 안 씀
+        on.close()
+        self.assertFalse(self.g.wand_loaded(self.lock))
+        self.assertTrue(self.take('track'))                        # 내려가면 다시 3개까지
+
+    def test_hold_released_once_memory_is_free(self):
+        r = self.g.wand_hold_done
+        self.assertFalse(r(5, 17000, 8192))                         # 막 뜬 직후(메모리 자리 잡는 중)는 유지
+        self.assertFalse(r(60, 4000, 8192))                         # 메모리가 모자라면 유지
+        self.assertFalse(r(60, None, 8192))                         # 메모리를 모르면 유지(마법봉이 내려갈 때 풂)
+        self.assertTrue(r(60, 17000, 8192))                         # 충분히 남으면 풀어 멈춘 작업이 다시 돌게
+
+
 class WandPreempt(unittest.TestCase):
     """마법봉 우선(작업 멈춤): GPU를 쥔 실행 중 작업을 멈춰 시작 전으로 되돌리고, 마법봉 표시가 꺼지면 다시 실행됩니다."""
     def setUp(self):
