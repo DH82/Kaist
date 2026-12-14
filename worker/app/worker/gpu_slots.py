@@ -193,7 +193,12 @@ def acquire_wand(path,uuid=None):
     """마법봉용 SAM 자리. (자리가 필요한 GPU인지, 잡은 잠금 또는 None)을 돌려줍니다. SAM3를 2개 이상 함께 돌리는 GPU에서만 필요합니다."""
     limit=sam_limit(uuid)
     if not limit or limit<2:return False,None
-    return True,_try(path,limit-1,sam=True)
+    # 빈 SAM 자리 아무 곳이나(마지막 자리부터). 마지막 자리만 보면, 마법봉이 자리를 만들려고 가장 늦게 시작한 SAM3를
+    # 멈췄는데 그 SAM3가 첫 자리를 쥐고 있던 경우 자리를 못 잡고 나머지 SAM3까지 멈췄습니다. SAM3+마법봉 합계는 그대로 limit개입니다.
+    for i in reversed(range(limit)):
+        f=_try(path,i,sam=True)
+        if f:return True,f
+    return True,None
 def want_wand(path):
     """'마법봉 대기' 표시를 켭니다. 돌려준 파일을 닫으면 꺼집니다."""
     return _try(path,WANT_BYTE,sam=True)

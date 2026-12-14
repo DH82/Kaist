@@ -350,3 +350,28 @@ class TrackFirstJobs(WandPreempt):
         self.wait(r('track', 'ep_d'), lambda s: s['state'] == 'running')
         self.assertEqual(self.act('status', r('sam3', 'ep_c'))['state'], 'queued')    # SAM3는 추적 뒤
         self.wait(r('sam3', 'ep_c'), lambda s: s['state'] == 'running', limit=20)
+
+
+class WandAnySamSlot(unittest.TestCase):
+    """RTX 5090(SAM3 2개): 마법봉은 SAM 자리 중 빈 아무 자리나 씁니다. 마지막 자리만 보면, 마법봉이 가장 늦게 시작한
+    SAM3(첫 자리를 쥔 경우)를 멈춰도 자리를 못 잡고 나머지 SAM3까지 멈추게 됩니다."""
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / 'worker/app/worker'))
+        import gpu_slots
+        self.g = gpu_slots
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lock = self.tmp / 'gpu.lock'
+        os.environ['KAIST_SAM3_SLOTS'] = '2'
+        self.addCleanup(os.environ.pop, 'KAIST_SAM3_SLOTS', None)
+
+    def test_wand_takes_first_slot_when_last_is_busy(self):
+        older = self.g._try(self.lock, 1, sam=True)          # 먼저 시작한 SAM3가 마지막 자리
+        self.assertTrue(older)
+        self.assertEqual(self.g.acquire_wand(self.lock)[1] is None, False)   # 첫 자리가 비어 있으면 마법봉이 잡음
+        older.close()
+
+    def test_still_limited_to_two(self):
+        a, b = self.g._try(self.lock, 0, sam=True), self.g._try(self.lock, 1, sam=True)
+        self.assertEqual(self.g.acquire_wand(self.lock), (True, None))       # SAM3 2개면 자리 없음
+        a.close(); b.close()
