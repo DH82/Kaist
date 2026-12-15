@@ -44,6 +44,10 @@ def main(argv):
     # 진행률 표시는 부가 기능이라 실패해도 계산은 그대로 진행합니다.
     try:install and install()
     except Exception as ex:print('진행률 표시 비활성:',ex,file=sys.stderr)
+    # 추적은 모델을 한 번만 올리는 빠른 엔진으로 계산합니다(track_fast_hook.py, KAIST_TRACK_FAST=0이면 원본 그대로).
+    if script.name=='07_track.py' and '--check' not in args:
+        from track_fast_hook import install as fast_track
+        fast_track()
     sys.argv=[str(script),*args]
     runpy.run_path(str(script),run_name='__main__')
 
