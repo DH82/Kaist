@@ -1791,7 +1791,7 @@ async def review_proxy(path:str,req:Request):
  extra={'timeout':httpx.Timeout(120,read=WAND_PROXY_TIMEOUT)} if re.search(r'/episodes/ep_[A-Za-z0-9_]+/wand(/|$)',path) else {}
  upstream=client.build_request(req.method,target,params=req.query_params,headers=headers,content=await req.body(),**extra)
  r=await client.send(upstream,stream=True)
- if req.method=='POST' and r.status_code<400:
+ if req.method=='POST' and r.status_code<400 and not path.endswith('/wand/warm'):  # 모델 준비만 하는 요청은 검수 변경이 아님
   def record_change():
    with review_queue_lock(wid):
     invalidate_review_queue(wid)

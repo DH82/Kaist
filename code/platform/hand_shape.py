@@ -54,7 +54,7 @@ def variant_label(v, settings=None):
     return f"손가락 시간축 {float(pt):g} · HaMBA {float(hw):g} · 자세 사전 {float(pr):g} · {'프레임별 HaMBA 시작' if m.group(1) == 'hamba' else '이전 프레임 시작'}" + (' · MediaPipe 잘라서 재검출' if m.group(2) else '') + (f' · 관절 평활 ±{m.group(3)[2:]}' if m.group(3) else '') + (' · 기본 β 보정' if m.group(4) else ' · User2 β')
 SUBTRACT = ['human forearm', 'shadow']
 WAND_IDLE = 180
-WAND_MIN_FREE_MB = 8192
+WAND_MIN_FREE_MB = 4096  # worker_service.py와 같은 기준(마법봉 최대 사용량 약 3GB + 여유)
 EP = re.compile(r'ep_[A-Za-z0-9_]+$')
 PID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
 # 운영 18_fit_hands.py(mano-geometric-shared-shape-v7)의 피팅 설정 + --shape_only (공유 형상 보정까지만)

@@ -196,8 +196,18 @@ def refine_progress(dag_id:str,episode:str):
 import fcntl,shlex,threading,time,uuid
 WAND_IDLE=int(os.environ.get('KAIST_WAND_IDLE','180'))
 # 마법봉(SAM3.1)을 띄우기 위해 남아 있어야 하는 GPU 메모리(MiB). KAIST_WAND_MIN_FREE_MB로 조정합니다.
-WAND_MIN_FREE_MB=int(os.environ.get('KAIST_WAND_MIN_FREE_MB','8192'))
+# 실측: 클릭·구간 추적 모두 최대 약 2.5GB(+CUDA 기본 사용량 약 0.5GB). 함께 도는 작업이 조금 늘어날 여유를 더해 4GB로 둡니다.
+WAND_MIN_FREE_MB=int(os.environ.get('KAIST_WAND_MIN_FREE_MB','4096'))
+# 작업을 멈추고 띄운 마법봉이 '마법봉 우선' 표시를 푸는 기준(남은 GPU 메모리). 멈춘 작업이 다시 올라올 자리이므로 위 값과 따로 둡니다.
+WAND_HOLD_FREE_MB=max(8192,WAND_MIN_FREE_MB)
 WAND_WANT_SECONDS=600
+# 마법봉 대기: 검수 화면을 열거나 마법봉이 내려가면 모델을 CPU 메모리(RAM, 약 2~3GB)에 미리 올려 둡니다(GPU는 쓰지 않음).
+# 다음에 쓸 때는 GPU로 옮기기만 하므로 5~10초 대신 1초 안에 뜹니다. 이 시간(초) 동안 안 쓰면 RAM에서도 내립니다(0=끔).
+WAND_PARK=int(os.environ.get('KAIST_WAND_PARK','1800'))
+WAND_PARK_MIN_RAM_MB=12288  # 쓸 수 있는 RAM이 이보다 적으면 대기시키지 않습니다(3D 복원 등이 먼저)
+def ram_free_mb():
+    try:return next(int(l.split()[1])//1024 for l in open('/proc/meminfo') if l.startswith('MemAvailable'))
+    except (OSError,StopIteration,ValueError):return 0
 # 마법봉 우선: GPU 메모리(또는 SAM 자리)가 모자라면 바로 거절하지 않고, 새 GPU 작업 시작을 멈춘 채 이 시간(초)까지
 # 돌던 작업이 끝나 메모리가 비기를 기다렸다가 마법봉을 띄웁니다. KAIST_WAND_WAIT로 조정합니다(0=예전처럼 바로 거절).
 WAND_WAIT=int(os.environ.get('KAIST_WAND_WAIT','240'))
@@ -223,7 +233,7 @@ def gpu_free_mb(uuid=None):
     return None
 class Wand:
     def __init__(self):
-        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0;self.hold=None;self.note='';self.on=None;self.loaded_at=0.0;self.uuid=None
+        self.lock=threading.Lock();self.proc=None;self.gpu=None;self.last=0.0;self.want=None;self.want_at=0.0;self.hold=None;self.note='';self.on=None;self.loaded_at=0.0;self.uuid=None;self.spare=None;self.spare_at=0.0
         threading.Thread(target=self._reaper,daemon=True).start()
     def _env(self,cfg):
         scripts=Path(cfg['scripts_dir'])
@@ -259,11 +269,76 @@ class Wand:
         self.gpu=unit;self._unwant();return True
     def _unwant(self):
         if self.want:self.want.close();self.want=None
+    def _spawn(self,cfg,*args):
+        env,cwd=self._env(cfg)
+        with (WORKER_ROOT/'sam_wand.log').open('ab') as log:
+            return subprocess.Popen([env['KP_PY_SAM3'],str(WORKER_ROOT/'sam_wand_server.py'),*args],cwd=cwd,env=env,
+                                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
+    def _park(self,cfg):
+        # 모델을 RAM에만 올려 두는 대기 프로세스를 띄웁니다. 기다리지 않으며, 실패해도 쓸 때 새로 띄우면 되므로 알리지 않습니다.
+        self.spare_at=time.monotonic()
+        if self.spare and self.spare.poll() is None:return
+        self._unpark()
+        if WAND_PARK<=0 or ram_free_mb()<WAND_PARK_MIN_RAM_MB:return
+        try:self.spare=self._spawn(cfg,'--park')
+        except (OSError,ValueError,KeyError):self.spare=None
+    def _unpark(self):
+        p,self.spare=self.spare,None
+        if p:
+            p.kill();p.wait()
+            for f in (p.stdin,p.stdout):
+                try:f.close()
+                except OSError:pass
+    def _wake(self):
+        # 대기 중인 모델을 GPU로 옮깁니다. 아직 만드는 중이면 끝나는 대로 이어서 옮깁니다. 안 되면 False(새로 띄움).
+        p=self.spare
+        if not p:return False
+        try:
+            p.stdin.write('{"type": "wake"}\n');p.stdin.flush()
+            if p.stdout.readline().strip().startswith('{"ready"'):
+                self.proc,self.spare=p,None;return True
+        except (OSError,ValueError):pass
+        self._unpark();return False
+    def _launch(self,cfg,path):
+        if not self._wake():
+            self.proc=self._spawn(cfg)
+            if not self.proc.stdout.readline().strip().startswith('{"ready"'):
+                self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
+        from gpu_slots import mark_wand_loaded
+        self.on=mark_wand_loaded(path);self.loaded_at=time.monotonic();self.uuid=cfg.get('gpu_uuid');self.cfg=cfg
+    def park(self,cfg):
+        # 검수 화면을 열었을 때: RAM에만 준비해 둡니다.
+        if not self.lock.acquire(blocking=False):return
+        try:
+            if not (self.proc and self.proc.poll() is None):self._park(cfg)
+        finally:self.lock.release()
+    def warm(self,cfg):
+        # 마법봉 도구를 고르는 순간 모델을 미리 올려 첫 클릭의 기다림을 줄입니다. GPU 메모리(와 SAM 자리)가 지금 비어 있을 때만 하고,
+        # 아직 클릭한 것은 아니므로 작업을 멈추거나 기다리게 하지 않습니다. 다른 마법봉 요청이 처리 중이면 할 일이 없습니다.
+        from gpu_slots import acquire_wand,wait_wand
+        if not self.lock.acquire(blocking=False):return False
+        try:
+            if self.proc and self.proc.poll() is not None:self._stop()
+            if self.proc:
+                self.last=time.monotonic();return True
+            path=WORKER_ROOT/'gpu_4090_a.lock'
+            free=gpu_free_mb(cfg.get('gpu_uuid'))
+            if free is None or free<WAND_MIN_FREE_MB:
+                self._park(cfg);return False
+            shared,unit=acquire_wand(path,cfg.get('gpu_uuid'))
+            if shared and not unit:return False
+            self.gpu=unit;hold=wait_wand(path)
+            try:self._launch(cfg,path)
+            except BaseException:self._stop();raise
+            finally:
+                if hold:hold.close()
+            self.last=time.monotonic();return True
+        finally:self.lock.release()
     def _start(self,cfg):
         # 마법봉 우선: 마법봉이 뜰 때까지 'GPU 마법봉 우선' 표시를 켜 새 GPU 작업(SAM3·추적·3D 복원·MANO)이 시작하지 않게 막습니다.
         # 다른 GPU 작업이 돌고 있는지가 아니라, 남은 GPU 메모리로 판단합니다(MANO 등은 메모리를 적게 써서 함께 쓸 수 있습니다).
         # 자리·메모리가 모자라면 GPU를 쥔 작업을 가장 늦게 시작한 것부터 하나씩 멈춥니다(WAND_PREEMPT, runner.py preempt).
-        # 작업을 멈췄으면 마법봉이 뜬 뒤 GPU 메모리가 WAND_MIN_FREE_MB 이상 남을 때까지(_reaper가 10초마다 확인) 표시를 유지해,
+        # 작업을 멈췄으면 마법봉이 뜬 뒤 GPU 메모리가 WAND_HOLD_FREE_MB 이상 남을 때까지(_reaper가 10초마다 확인) 표시를 유지해,
         # 멈춘 작업이 마법봉이 자리 잡기 전에 다시 올라와 메모리를 뺏지 않게 합니다. 마법봉이 내려가면(_stop) 바로 풉니다.
         from gpu_slots import wait_wand
         path=WORKER_ROOT/'gpu_4090_a.lock'
@@ -285,16 +360,7 @@ class Wand:
                     raise HTTPException(409,f'GPU 메모리가 부족해 마법봉을 쓸 수 없습니다. (남은 메모리 {free/1024:.1f}GB, 필요 {WAND_MIN_FREE_MB/1024:.0f}GB 이상)'+
                                         (f' {WAND_WAIT}초 동안 새 GPU 작업을 멈추고 기다렸지만 메모리가 비지 않았습니다.' if WAND_WAIT else '')+' 브러시를 쓰거나 잠시 뒤 다시 시도하세요.')
                 time.sleep(2)
-            # 모델이 GPU에 다 올라갈 때까지(10~20초) 표시를 유지해, 그 사이 새 작업이 메모리를 먼저 잡지 않게 합니다.
-            env,cwd=self._env(cfg)
-            log=(WORKER_ROOT/'sam_wand.log').open('ab')
-            self.proc=subprocess.Popen([env['KP_PY_SAM3'],str(WORKER_ROOT/'sam_wand_server.py')],cwd=cwd,env=env,
-                                       stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
-            ready=self.proc.stdout.readline()
-            if not ready.strip().startswith('{"ready"'):
-                self._stop();raise HTTPException(500,'SAM3 마법봉을 시작하지 못했습니다. worker/sam_wand.log를 확인하세요.')
-            from gpu_slots import mark_wand_loaded
-            self.on=mark_wand_loaded(path);self.loaded_at=time.monotonic();self.uuid=cfg.get('gpu_uuid')
+            self._launch(cfg,path)  # 모델이 다 올라갈 때까지 표시를 유지해, 그 사이 새 작업이 메모리를 먼저 잡지 않게 합니다.
         finally:
             if stopped and self.proc and hold:self.hold,hold=hold,None
             if hold:hold.close()
@@ -304,13 +370,14 @@ class Wand:
                        f'. GPU 메모리가 넉넉해지거나 마법봉을 {WAND_IDLE//60}분 동안 쓰지 않으면 멈춘 작업이 이어서 실행됩니다(끝난 구간은 건너뜀).')
     def segment(self,cfg,request):
         return self.call(cfg,request)
-    def call(self,cfg,request,fresh=False,stop_after=False):
+    def call(self,cfg,request,stop_after=False):
         with self.lock:
-            try:return self._call(cfg,request,fresh)
+            try:return self._call(cfg,request)
             finally:
-                if stop_after:self._stop()
-    def _call(self,cfg,request,fresh):
-        if self.proc and (fresh or self.proc.poll() is not None):self._stop()
+                if stop_after:
+                    self._stop();self._park(cfg)
+    def _call(self,cfg,request):
+        if self.proc and self.proc.poll() is not None:self._stop()
         if not self.proc:self._start(cfg)
         self.last=time.monotonic()
         try:
@@ -330,11 +397,13 @@ class Wand:
         while True:
             time.sleep(10)
             with self.lock:
-                if self.proc and time.monotonic()-self.last>WAND_IDLE:self._stop()
+                if self.proc and time.monotonic()-self.last>WAND_IDLE:
+                    self._stop();self._park(self.cfg)
+                if self.spare and (time.monotonic()-self.spare_at>WAND_PARK or self.spare.poll() is not None):self._unpark()
                 # 작업을 멈추고 띄운 마법봉: 메모리가 넉넉해지면 표시를 풀어 멈춘 작업이 다시 돌게 합니다(마법봉을 계속 써도).
                 if self.hold and self.proc:
                     from gpu_slots import wand_hold_done
-                    if wand_hold_done(time.monotonic()-self.loaded_at,gpu_free_mb(self.uuid),WAND_MIN_FREE_MB):
+                    if wand_hold_done(time.monotonic()-self.loaded_at,gpu_free_mb(self.uuid),WAND_HOLD_FREE_MB):
                         self.hold.close();self.hold=None
                 # 마법봉을 다시 누르지 않으면 대기 표시를 10분 뒤 꺼서 SAM3가 다시 2개씩 돌게 합니다.
                 if self.want and time.monotonic()-self.want_at>WAND_WANT_SECONDS:self._unwant()
@@ -372,8 +441,8 @@ TRACK_JOBS={}
 _track_lock=threading.Lock()
 def _track_run(job,dag_id,episode,cfg,req,apply):
     try:
-        # GPU 초기화: 마법봉 프로세스를 새로 띄워(이전 세션·캐시 메모리 해제) 추적하고, 끝나면 바로 내려 메모리를 돌려줍니다.
-        res=wand.call(cfg,req,fresh=True,stop_after=True)
+        # 떠 있는 마법봉을 그대로 씁니다(track()이 이전 세션·특징 캐시를 비우고 시작). 끝나면 바로 내려 메모리를 돌려줍니다.
+        res=wand.call(cfg,req,stop_after=True)
         job.update(state='applying',track=res)
         out=edit_backend(dag_id,episode,'apply_track',data=apply,timeout=900)
         job.update(state='done',result=out,finished=time.time())
@@ -427,6 +496,17 @@ def wand_track_status(dag_id:str,episode:str,job_id:str):
         try:out['progress']=json.loads((Path(job['out'])/'progress.json').read_text())
         except (OSError,ValueError):out['progress']={'done':0,'total':job['frames'][1]-job['frames'][0]+1,'phase':'load'}
     return out
+
+@app.post('/dags/{dag_id}/episodes/{episode}/wand/warm',dependencies=[Depends(requires_access_dag(method='POST'))])
+async def wand_warm(dag_id:str,episode:str,request:Request,user:GetUserDep):
+    if urlsplit(request.headers.get('origin','')).netloc!=request.headers.get('host'):raise HTTPException(403,'Same-origin editing required')
+    cookie=request.cookies.get('kaist_review_csrf','');header=request.headers.get('x-csrf-token','')
+    if not cookie or not secrets.compare_digest(cookie,header):raise HTTPException(403,'Invalid CSRF token')
+    cfg=json.loads(config_for(dag_id).read_text())
+    import asyncio
+    if request.query_params.get('park'):  # 검수 화면을 열었을 때: GPU는 쓰지 않고 RAM에만 준비
+        await asyncio.to_thread(wand.park,cfg);return {'loaded':False}
+    return {'loaded':await asyncio.to_thread(wand.warm,cfg)}
 
 @app.get('/dags/{dag_id}/wand/status',dependencies=[Depends(requires_access_dag(method='GET'))])
 def wand_status(dag_id:str):

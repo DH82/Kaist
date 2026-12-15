@@ -119,6 +119,7 @@ async function openReview(episode,stage='mask'){
    $('hcEvents').querySelectorAll('[data-event]').forEach(b=>b.onclick=()=>hcSeek(hcMeta.events[+b.dataset.event].start_frame));$('hcEvents').onchange=()=>{hcEnable();hcEventsAllSync()};hcEventsFit();hcEventsAllSync();
   }
   hcStatus('');hcEnable();
+  if(stage==='mask'&&!hcApproved()&&typeof hcWandWarm==='function')hcWandWarm(true);
   // 이미 승인된 검수를 열면 그 뒤 진행 중인 단계의 로그를 바로 보여 줍니다.
   if(hcApproved())hcFollowStart();else hcFollowStop();
  }catch(e){if(generation!==hcLoadGeneration)return;hcMeta=null;hcStatus(e.message,true);$('hcDecision').classList.add('hidden')}

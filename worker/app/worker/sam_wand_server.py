@@ -2,6 +2,7 @@
 
 sam-env Python에서 상주하며 표준입력으로 JSON 요청을 한 줄씩 받고, 표준출력으로 JSON 응답을 한 줄씩 냅니다.
 GPU 잠금과 유휴 종료는 이 프로세스를 띄운 worker_service가 관리합니다.
+--park를 붙이면 모델을 CPU 메모리에만 올려 두고 기다리다가, 첫 줄({"type": "wake"})을 받으면 GPU로 옮기고 시작합니다.
 
 요청: {"image": "<RGB png 경로>", "points": [[x, y, label], ...], "text": "cloth" | "", "threshold": 0.5}
   - x, y는 0~1 정규화 좌표, label 1=포함(양성) 0=제외(음성)
@@ -39,14 +40,192 @@ t0 = time.monotonic()
 import torch
 from sam3.model_builder import build_sam3_predictor
 
-PREDICTOR = build_sam3_predictor(version='sam3.1', use_fa3=False)
-log(f'ready in {time.monotonic() - t0:.1f}s')
+
+# 상주 서버로 띄웠을 때만 쓰는 절약 모드입니다. sam_combo.py가 모듈로 불러 본 SAM3와 모델을 나눠 쓸 때는 모델을 건드리지 않습니다.
+LEAN = __name__ == '__main__'
+
+
+def build_fast():
+    """build_sam3_predictor와 같은 모델을 군더더기 없이 만듭니다.
+
+    원래 빌더는 (1) 곧바로 버릴 이미지 백본을 하나 더 만들고 (2) 같은 체크포인트를 두 번 읽고 (3) 곧 덮어쓸 가중치를
+    난수로 채웁니다. 여기서는 셋 다 건너뜁니다. 난수를 건너뛰므로, 체크포인트에 없는 가중치가 하나라도 있으면
+    (계산으로 만드는 freqs_cis 버퍼 제외) 예외를 내고 호출한 쪽이 원래 빌더로 다시 만듭니다.
+    모두 CPU 메모리에서 만들고 GPU는 건드리지 않습니다. GPU로는 wake()가 옮깁니다.
+    """
+    from unittest import mock
+    from torch.overrides import TorchFunctionMode
+    load = torch.load
+
+    class OnCpu(TorchFunctionMode):
+        """SAM3 코드가 device='cuda'로 바로 만드는 작은 표(위치 인코딩 등)도 CPU에 만듭니다."""
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = dict(kwargs or {})
+            if func is torch.Tensor.cuda:
+                return args[0]
+            if kwargs.get('device') is not None and torch.device(kwargs['device']).type == 'cuda':
+                kwargs['device'] = 'cpu'
+            return func(*args, **kwargs)
+
+    keep = lambda self, *a, **k: self
+    # GPU 세대만 묻는 코드(Ampere 이상인지)입니다. 실제로 물으면 GPU 메모리를 수백 MB 잡으므로, 지원하는 GPU로 답해 둡니다.
+    props = type('Props', (), {'major': 8, 'minor': 9, 'name': 'parked', 'total_memory': 24 << 30})()
+    with mock.patch.object(torch.cuda, 'get_device_properties', lambda *a, **k: props), \
+            mock.patch.object(torch.cuda, 'is_bf16_supported', lambda *a, **k: True), OnCpu():
+        import sam3.model_builder as mb
+        from sam3.model.sam3_multiplex_tracking import Sam3MultiplexTrackingWithInteractivity as Demo
+        tracker = mb.build_sam3_multiplex_video_model
+
+        def light_tracker(**kw):
+            # 추적기의 백본은 빌더가 바로 지우므로 만들지 않고, 가중치는 뒤의 전체 체크포인트에서 한 번만 읽습니다.
+            with mock.patch.object(mb, '_create_multiplex_tri_backbone', lambda **k: None), \
+                    mock.patch.object(mb, 'TriHeadVisionOnly', lambda **k: torch.nn.Identity()):
+                return tracker(**{**kw, 'checkpoint_path': None, 'load_from_HF': False, 'device': 'cpu'})
+
+        def load_weights(self, state, strict=True):
+            result = torch.nn.Module.load_state_dict(self, state, strict=False)
+            lost = [k for k in result.missing_keys if 'freqs_cis' not in k]
+            if lost:
+                raise RuntimeError(f'체크포인트에 없는 가중치: {lost[:5]}')
+            return result
+
+        with mock.patch.object(mb, 'build_sam3_multiplex_video_model', light_tracker), \
+                mock.patch.object(torch, 'load', lambda f, **k: load(f, **{**k, 'mmap': True})), \
+                mock.patch.object(Demo, 'load_state_dict', load_weights), mock.patch.object(Demo, 'cuda', keep), \
+                mock.patch.object(torch.Tensor, 'uniform_', keep), mock.patch.object(torch.Tensor, 'normal_', keep), \
+                mock.patch.object(torch.Tensor, 'erfinv_', keep):
+            predictor = mb.build_sam3_predictor(version='sam3.1', use_fa3=False)
+    slim(predictor.model)
+    return predictor
+
+
+def wake(model):
+    """CPU 메모리에 만들어 둔 모델을 GPU로 옮깁니다(약 0.5초). 텍스트 인코더는 CPU에 남깁니다."""
+    def moved(v):
+        if isinstance(v, torch.Tensor):
+            return v.cuda()
+        if type(v) in (list, tuple):
+            return type(v)(moved(x) for x in v)
+        if type(v) is dict:
+            return {k: moved(x) for k, x in v.items()}
+        return v
+
+    encoder = model.detector.backbone.language_backbone
+    skip = {id(m) for m in encoder.modules()}
+    for m in model.modules():
+        if id(m) in skip:
+            continue
+        for table in (m._parameters, m._buffers):
+            for v in table.values():
+                if v is not None:
+                    v.data = v.data.cuda()
+        # 모듈에 그냥 달아 둔 텐서(미리 계산한 위치 인코딩 등)는 Module.cuda()가 옮기지 않으므로 직접 옮깁니다.
+        for k, v in list(vars(m).items()):
+            if k in ('_parameters', '_buffers', '_modules'):
+                continue
+            if k == '_device':  # SAM3가 기억해 둔 장치
+                m._device = None
+            elif isinstance(v, (torch.Tensor, list, tuple, dict)):
+                setattr(m, k, moved(v))
+
+
+def slim(model):
+    """autocast(bf16)가 어차피 16비트로 바꿔 쓰는 가중치를 처음부터 16비트로 둡니다(계산 결과는 같음).
+
+    그대로 두면 32비트 원본과 autocast가 만든 16비트 사본이 함께 GPU에 남습니다. autocast를 끄고 계산하는
+    디코더 FFN(linear1·linear2)과, autocast가 32비트로 계산하는 정규화 층은 32비트로 둡니다. 추적기의 메모리 인코더
+    (maskmem_backbone)도 32비트로 둡니다. 16비트로 바꾸면 추적 마스크가 프레임마다 몇 픽셀씩 달라지는 것을 확인했습니다.
+    """
+    nn = torch.nn
+    from sam3.model.decoder import TransformerDecoderLayer
+    full = {id(m) for d in model.modules() if isinstance(d, TransformerDecoderLayer) for m in (d.linear1, d.linear2)}
+    full |= {id(m) for m in model.tracker.maskmem_backbone.modules()}
+    for m in model.modules():
+        if id(m) in full:
+            continue
+        names = (('weight', 'bias') if isinstance(m, (nn.Linear, nn.modules.conv._ConvNd)) else
+                 ('in_proj_weight', 'in_proj_bias') if isinstance(m, nn.MultiheadAttention) else ())
+        for name in names:
+            p = getattr(m, name, None)
+            if p is not None and p.dtype == torch.float32:
+                p.data = p.data.to(torch.bfloat16)
+
+
+FEATURES = {'key': None, 'out': None}  # 마지막으로 본 사진 한 장의 이미지 특징
+TEXTS = {}  # 이름 -> 텍스트 특징(작음)
+MAX_TEXTS = 32
+
+
+def install_caches(model):
+    """같은 사진을 다시 클릭할 때 이미지 특징을, 같은 이름을 다시 쓸 때 텍스트 특징을 재사용합니다."""
+    backbone = model.detector.backbone
+    image, text, encoder = backbone.forward_image, backbone.forward_text, backbone.language_backbone
+
+    def forward_image(samples, **kw):
+        if FEATURES['key'] is None or kw:
+            return image(samples, **kw)
+        if FEATURES['out'] is None:
+            FEATURES['out'] = image(samples)
+        return dict(FEATURES['out'])
+
+    def forward_text(captions, input_boxes=None, additional_text=None, device='cuda'):
+        key = tuple(captions) if input_boxes is None and additional_text is None else None
+        if key is None or key not in TEXTS:
+            # 텍스트 인코더는 새 이름이 나올 때만 GPU에 올립니다.
+            encoder.to(model.device)
+            try:
+                out = text(captions, input_boxes=input_boxes, additional_text=additional_text, device=device)
+            finally:
+                encoder.to('cpu')
+            if key is None:
+                return out
+            while len(TEXTS) >= MAX_TEXTS:
+                TEXTS.pop(next(iter(TEXTS)))
+            TEXTS[key] = out
+        return dict(TEXTS[key])
+
+    backbone.forward_image, backbone.forward_text = forward_image, forward_text
+
+
+def use_image(path):
+    """지금부터 계산할 사진을 정합니다. 사진이 바뀌면 앞 사진의 특징을 버립니다. None이면 재사용하지 않습니다(영상 추적)."""
+    if not LEAN:
+        return
+    key = None
+    if path is not None:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    if key != FEATURES['key']:
+        FEATURES.update(key=key, out=None)
+
+
+def build(before_gpu=lambda: None):
+    """before_gpu: 모델을 CPU 메모리에 다 만든 뒤, GPU로 옮기기 직전에 부릅니다(대기 모드에서 신호를 기다리는 곳)."""
+    if not LEAN:
+        return build_sam3_predictor(version='sam3.1', use_fa3=False)
+    try:
+        predictor = build_fast()
+    except Exception as e:  # SAM3 코드나 체크포인트가 달라졌을 때: 느리지만 원래 방법으로 만듭니다.
+        log('fast build failed, using the stock builder:', repr(e))
+        before_gpu()
+        predictor = build_sam3_predictor(version='sam3.1', use_fa3=False)
+        slim(predictor.model)
+        predictor.model.detector.backbone.language_backbone.to('cpu')
+        free_gpu()
+    else:
+        before_gpu()
+        wake(predictor.model)
+    install_caches(predictor.model)
+    return predictor
+
+
 SESSIONS = {}  # image path -> session id (가장 최근 몇 개만 유지)
-MAX_SESSIONS = 4
+MAX_SESSIONS = 1 if LEAN else 4  # 사진을 다시 읽는 시간은 짧고, 열린 세션마다 GPU 메모리를 약 270MB씩 씁니다.
 CLICK_OBJ = 1000  # 클릭 전용 물체 번호 (텍스트 검출 번호와 겹치지 않게)
 
 
 def session_for(path):
+    use_image(path)
     sid = SESSIONS.pop(path, None)
     if sid is None:
         sid = PREDICTOR.handle_request(request=dict(type='start_session', resource_path=path,
@@ -97,6 +276,26 @@ def masks_of(outputs):
 
 def add(sid, **kw):
     return PREDICTOR.handle_request(request=dict(type='add_prompt', session_id=sid, frame_index=0, **kw))['outputs']
+
+
+def wait_for_wake():
+    """--park로 띄웠으면 {"type": "wake"}가 올 때까지 GPU를 쓰지 않고 기다립니다. 입력이 닫히면 그대로 끝냅니다."""
+    if not (LEAN and '--park' in sys.argv[1:]):
+        return
+    # 32비트 원본을 읽으며 쓴 메모리를 운영체제에 돌려줍니다(안 하면 기다리는 동안 2GB 남짓 더 잡고 있음).
+    import ctypes, gc
+    gc.collect()
+    try:
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+    log(f'parked in RAM after {time.monotonic() - t0:.1f}s')
+    if not sys.stdin.readline():
+        sys.exit(0)
+
+
+PREDICTOR = build(wait_for_wake)
+log(f'ready in {time.monotonic() - t0:.1f}s')
 
 
 def segment(req):
@@ -186,6 +385,30 @@ def seed_mask(req):
                   'area': int(mask.sum()), 'message': message}
 
 
+def track_feats(model, state, f, reverse):
+    """추적에 쓰는 프레임 f의 이미지 특징만 준비합니다.
+
+    SAM3의 _prepare_backbone_feats는 추적에 쓰지 않는 물체 검출까지 16프레임씩 함께 돌립니다. 여기서는 특징만 계산해
+    feature_cache에 같은 형식(sam3_multiplex_base.run_backbone_and_detection의 Step 3)으로 넣습니다.
+    """
+    if not LEAN:
+        return model._prepare_backbone_feats(state, f, reverse)
+    from sam3.model.data_misc import NestedTensor
+    cache = state['feature_cache']
+    if f not in cache:
+        frame = state['input_batch'].img_batch.tensors[f]
+        out = model.detector.backbone.forward_image(frame.unsqueeze(0).to(model.device, torch.float32), need_sam3_out=False)
+        packed = {}
+        for name, part, dec in (('interactive', 'interactive', model.tracker.interactive_sam_mask_decoder),
+                                ('sam2_backbone_out', 'sam2_backbone_out', model.tracker.sam_mask_decoder)):
+            fpn = [x.tensors for x in out[part]['backbone_fpn']]
+            fpn = [dec.conv_s0(fpn[0]), dec.conv_s1(fpn[1]), fpn[2]]
+            packed[name] = {'vision_features': fpn[-1], 'vision_mask': None, 'vision_pos_enc': out[part]['vision_pos_enc'],
+                            'backbone_fpn': [NestedTensor(x, None) for x in fpn]}
+        cache[f] = (frame, packed)
+    cache.pop(f + 1 if reverse else f - 1, None)
+
+
 def track(req):
     """클릭한 프레임의 시드 마스크를 SAM3 트래커로 앞뒤로 전파합니다(sam_object_point_track.py와 같은 추적 경로)."""
     import subprocess
@@ -207,6 +430,9 @@ def track(req):
         torch.cuda.reset_peak_memory_stats()
     seed, info = seed_mask(dict(req, image=os.path.join(color, f'{s}.png')))
     H, W = seed.shape
+    if LEAN:  # 시드를 만든 사진의 특징과 세션은 추적에 쓰지 않으므로 먼저 비웁니다.
+        use_image(None)
+        free_gpu(close_sessions=True)
     # 구간만 무손실 mp4로 만듭니다(원본 PNG는 바꾸지 않음). 영상 안 프레임 번호 = 원래 번호 - a
     video = os.path.join(out, 'track_input.mp4')
     subprocess.run(['ffmpeg', '-v', 'error', '-n', '-framerate', str(req.get('fps') or 30), '-start_number', str(a),
@@ -226,13 +452,13 @@ def track(req):
                 state['feature_cache'].pop(k, None)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            model._prepare_backbone_feats(state, s - a, reverse)
+            track_feats(model, state, s - a, reverse)
             trackers = model._tracker_add_new_objects(
                 frame_idx=s - a, num_frames=n, new_obj_ids=[0], new_obj_masks=init, tracker_states_local=[],
                 orig_vid_height=H, orig_vid_width=W, feature_cache=state['feature_cache'])
             for f in frames:
                 # reverse를 정확히 넘겨야 SAM3가 지난 프레임 특징을 지웁니다(틀리면 역방향에서 GPU 메모리가 계속 늘어남).
-                model._prepare_backbone_feats(state, f, reverse)
+                track_feats(model, state, f, reverse)
                 ids, low, _ = model._propogate_tracker_one_frame_local_gpu(
                     trackers, frame_idx=f, reverse=reverse, run_mem_encoder=True)
                 if reverse and f == s - a:

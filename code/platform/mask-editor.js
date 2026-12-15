@@ -342,7 +342,7 @@ function hcWandRun(cam){
  w.done=(async()=>{
   do{
    w.again=false;const sent=w.points.length;
-   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 10~20초 걸립니다. (GPU 메모리가 모자라면 실행 중인 작업을 멈추고 마법봉이 먼저 올라갑니다)');
+   hcWandMessage(hcEdit.wandLoaded?'SAM3로 분할하는 중…':'SAM3 모델을 GPU에 불러오는 중… 처음 한 번은 5~10초 걸립니다. (GPU 메모리가 모자라면 실행 중인 작업을 멈추고 마법봉이 먼저 올라갑니다)');
    try{
     const r=await hcRequest(hcPath+'/wand',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(hcWandRequestBody(e))});
     hcEdit.wandLoaded=true;
@@ -560,9 +560,16 @@ function hcSetTool(tool){
  $('hcEditHelp').textContent+=' · B 브러시 · E 지우개 · W 마법봉 · Q 대상(손↔물체) 전환 · '+(hcMeta?.hand_sides?'R 오른손↔왼손 · ':'')+'←→ 프레임 이동 · 더블클릭 크게 보기';
  document.querySelectorAll('.hcEditCanvas').forEach(c=>c.style.cursor=tool==='wand'?'copy':'crosshair');
  if(typeof hcRadiusShow==='function')hcRadiusShow();
+ if(tool==='wand'&&hcTool.last!=='wand')hcWandWarm();hcTool.last=tool;
  for(let c=0;c<4;c++)hcEditRing(c,null);
 }
 $('hcBrush').onclick=()=>hcSetTool('add');$('hcEraser').onclick=()=>hcSetTool('erase');$('hcWand').onclick=()=>hcSetTool('wand');
+// 마법봉을 고르면 모델을 미리 올려 첫 클릭의 기다림을 줄입니다. GPU가 비어 있을 때만 올리며(작업을 멈추지 않음), 실패해도 클릭할 때 다시 올리므로 알리지 않습니다.
+// park=true(마스크 검수 화면을 열 때): GPU는 쓰지 않고 RAM에만 준비합니다.
+async function hcWandWarm(park=false){
+ if(!hcPath||!hcToken||hcEditBlocked())return;
+ try{const r=await hcRequest(hcPath+'/wand/warm'+(park?'?park=1':''),{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:'{}'});if(r.loaded)hcEdit.wandLoaded=true}catch(_){}
+}
 // 브러시·지우개 반경은 도구마다 따로 정하고, 바꾼 값을 브라우저에 기억해 프레임·에피소드를 옮기거나 새로고침·다시 접속해도 그 반경으로 이어서 작업합니다.
 // 슬라이더는 하나이며, 도구를 바꾸면 그 도구의 반경을 불러옵니다(예전에 하나로 저장된 반경은 두 도구의 처음 값으로 씁니다).
 const hcRadii={add:Number($('hcRadius').value),erase:Number($('hcRadius').value)};
@@ -727,7 +734,7 @@ async function hcBatchRun(auto=false){
   // 2) 프레임마다 SAM3 분할 → 저장 직전에 다시 비어 있는지 확인 → 저장
   for(const [i,f] of order.entries()){
    if(hcBatch.stop)break;
-   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 프레임 '+(f+1)+' 분할 중 ('+(i+1)+'/'+order.length+') · 저장 '+saved+(hcEdit.wandLoaded?'':' · 처음 한 번은 모델을 불러오느라 10~20초 걸립니다'));
+   hcWandMessage('일괄 적용 · 카메라 '+(cam+1)+' 프레임 '+(f+1)+' 분할 중 ('+(i+1)+'/'+order.length+') · 저장 '+saved+(hcEdit.wandLoaded?'':' · 처음 한 번은 모델을 불러오느라 5~10초 걸립니다'));
    try{
     const anchor=await anchorFor(f);
     const req=anchor?{cam,frame:f,points:[[anchor.pt[0],anchor.pt[1],1]],text,threshold,near:true}:{cam,frame:f,points,text,threshold};
@@ -1101,7 +1108,7 @@ async function hcTrackRun(forward,auto=false){
  hcBatch.running=true;hcBatch.leaveOk=false;hcBatch.track=true;hcEmptyNav.stop=true;hcStop();hcEditReset();hcEdit.saving=true;hcEditControls();
  const headers={'Content-Type':'application/json','X-CSRF-Token':token};let job=null,summary='',error=false;
  try{
-  hcWandMessage(label+' · 시작하는 중…'+(hcEdit.wandLoaded?'':' 처음 한 번은 모델을 불러오느라 10~20초 걸립니다.'));
+  hcWandMessage(label+' · 시작하는 중…'+(hcEdit.wandLoaded?'':' 처음 한 번은 모델을 불러오느라 5~10초 걸립니다.'));
   // 양손: 교체할 손을 먼저 남깁니다(워커가 이 손만 교체하고 다른 손은 그대로 둠).
   const side=obj===1&&hcMeta?.hand_sides?hcSide():null;
   if(side)await hcRequest(path+'/edit',{method:'POST',headers,body:JSON.stringify({op:'track_side',cam:body.cam,obj,side})});
