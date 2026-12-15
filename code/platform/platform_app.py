@@ -2090,7 +2090,7 @@ def raw_episodes(req:Request):
  excluded=access.excluded_raw(user['name'],selected_worker(req))
  def hidden(ep):
   return user['role']!='admin' and ep in excluded_by and ep not in excluded and owners.get(ep)!=user['name'] and ep not in latest
- assigned,team=access.rebalance(selected_worker(req),episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_eps());mark('assign')
+ assigned,team=access.rebalance(selected_worker(req),episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops());mark('assign')
  episodes=[ep for ep in episodes if not hidden(ep)]
  others=[ep for ep in others if not hidden(ep)]
  out=[]
@@ -3733,6 +3733,10 @@ def my_distributed(view=False):
 
 def cont_waiting_eps():
  with cont_db() as c:return {r[0] for r in c.execute("SELECT raw_episode FROM sam_queue WHERE state='waiting'")}
+
+def cont_waiting_ops():
+ """대기열에서 기다리는 RAW → 넣은 작업자 (자동 배정의 큐 크기 계산용)"""
+ with cont_db() as c:return {r[0]:r[1] for r in c.execute("SELECT raw_episode,operator FROM sam_queue WHERE state='waiting'")}
 
 def raw_startable(req,ep,wid):
  """자동 배정·담당(access.selectable) 또는 이 PC에 연속 모드로 분배된 RAW"""

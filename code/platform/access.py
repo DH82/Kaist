@@ -186,17 +186,19 @@ def capture_key(ep):
  # ep_YYYYMMDD_HHMMSS → 촬영 시각 순서(오래된 것부터)
  return ep
 
-def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=()):
+def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=None):
  """episodes: 이 PC의 RAW 목록, done: 3D 복원까지 끝난 RAW, started: 실행 기록이 있는 RAW.
  - 회수: 실행을 시작했거나(담당자 생김) 목록에서 사라졌거나 배정받은 작업자의 세션이 없으면 배정을 풉니다.
  - 부하: 작업자별 (시작 전 배정) + (본인 담당이면서 3D 복원이 끝나지 않은 RAW)
  - 채우기: 담당자·실행 기록·배정이 없는 RAW를 오래된 촬영부터, 부하가 가장 적은 작업자에게 하나씩 줍니다.
  - 제외: 누구든 '내 작업에서 제외'한 RAW(이 PC 기록 + blocked: 다른 PC가 NAS에 남긴 제외)는 아무에게도 배정하지 않습니다.
- - hold: 새로 배정하지 않을 RAW(SAM3 연속 모드 대기열에 넣은 할당되지 않은 RAW). 이미 있는 배정은 그대로 둡니다.
+ - hold: SAM3 연속 모드 대기열에서 기다리는 RAW → 넣은 작업자. 새로 배정하지 않고, 배정이 없어도 그 작업자의 부하로 셉니다.
+   이미 있는 배정은 로그아웃(관리자 전환 포함)하거나 큐를 줄여도 풀지 않습니다(풀면 차례가 왔을 때 시작하지 못함).
  - 큐 크기: targets(이름 → 개수 함수)로 작업자마다 다르게 정할 수 있고, 줄이면 시작 전 배정 중 늦은 촬영부터 풉니다."""
  def tgt(u):
   v=targets(u) if targets else None
   return target if v is None else v
+ hold=hold or {}
  with _assign_lock:
   users=logged_in();ops=users['operators'];own=owners();eps=set(episodes)
   with db() as c:
@@ -204,12 +206,13 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
    rows={r['episode']:(r['operator'],r['worker_id']) for r in c.execute('SELECT episode,operator,worker_id FROM raw_assignments')}
    blocked=set(blocked)|{e for w,e,_ in excluded if w==worker_id}
    for ep,(op,wid) in list(rows.items()):
-    if own.get(ep) or ep in started or op not in ops or (wid==worker_id and ep not in eps) or (wid,ep,op) in excluded or ep in blocked:
+    if own.get(ep) or ep in started or (op not in ops and hold.get(ep)!=op) or (wid==worker_id and ep not in eps) or (wid,ep,op) in excluded or ep in blocked:
      c.execute('DELETE FROM raw_assignments WHERE episode=?',(ep,));del rows[ep]
      # 시작하지 않고 풀린 배정은 PC 간 선점(NAS)도 풀어 다른 PC가 가져갈 수 있게 합니다.
      if release and not own.get(ep) and ep not in started:release(ep)
    load={u:0 for u in ops}
-   for ep,(op,_) in rows.items():load[op]+=1
+   for op in [op for op,_ in rows.values()]+[op for ep,op in hold.items() if ep not in rows and not own.get(ep) and ep not in started]:
+    if op in load:load[op]+=1
    for ep in eps:
     o=own.get(ep)
     if o in load and ep not in done and (worker_id,ep,o) not in excluded:load[o]+=1
@@ -218,7 +221,7 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
    for u in ops:
     extra=load[u]-goal[u]
     if extra<=0:continue
-    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id),key=capture_key,reverse=True)
+    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id and ep not in hold),key=capture_key,reverse=True)
     for ep in mine[:extra]:
      c.execute('DELETE FROM raw_assignments WHERE episode=?',(ep,));del rows[ep];load[u]-=1
      if release and not own.get(ep):release(ep)

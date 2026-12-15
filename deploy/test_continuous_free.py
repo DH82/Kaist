@@ -51,7 +51,7 @@ class ContinuousFreeTests(unittest.TestCase):
         self.assertEqual((row['free'], row['state']), (1, 'waiting'))
         # 대기열에 있는 동안 자동 배정은 이 RAW를 다른 작업자에게 주지 않습니다.
         access.login('PC2', 'operator')
-        access.rebalance(ui.DEFAULT_WORKER, [MINE, OTHERS, FREE], set(), set(), hold=ui.cont_waiting_eps())
+        access.rebalance(ui.DEFAULT_WORKER, [MINE, OTHERS, FREE], set(), set(), hold=ui.cont_waiting_ops())
         self.assertNotIn(FREE, access.assignments())
         self.assertNotIn(FREE, [t['episode'] for t in self.client.get('/api/continuous').json()['free']])
         # 차례가 되면 넣은 작업자로 시작합니다.
@@ -63,6 +63,27 @@ class ContinuousFreeTests(unittest.TestCase):
         self.assertEqual(launched, [FREE])
         with ui.cont_db() as c:
             self.assertEqual(c.execute('SELECT state FROM sam_queue WHERE raw_episode=?', (FREE,)).fetchone()[0], 'started')
+
+    def test_waiting_raws_count_toward_queue_size_and_survive_logout(self):
+        eps = [f'ep_20990102_{i:06d}' for i in range(12)]
+        def balance(target=4):
+            return access.rebalance(ui.DEFAULT_WORKER, eps, set(), set(), target=target, hold=ui.cont_waiting_ops())[0]
+        def mine(): return {e for e, op in access.assignments().items() if op == 'PC1' and e in eps}
+        with access.db() as c: c.execute('DELETE FROM raw_assignments')
+        balance(); self.assertEqual(mine(), set(eps[:4]))
+        for ep in eps[:2]:   # 배정받은 RAW 2개를 대기열에 넣음
+            with ui.cont_db() as c:
+                c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,defer_mano,created,state) VALUES(?,'PC1',?,'t','{}',0,0,'waiting')", (ep, ui.DEFAULT_WORKER))
+        # 작업자 로그아웃(관리자 전환) → 대기 중인 배정만 유지. 다시 로그인해도 합계는 큐 크기 그대로
+        with access.db() as c: c.execute('DELETE FROM ui_sessions')
+        balance(); self.assertEqual(mine(), set(eps[:2]))
+        access.login('PC1', 'operator')
+        balance(); self.assertEqual(mine(), set(eps[:4]))
+        # 큐를 줄여도 대기 중인 배정은 풀지 않음
+        balance(target=1); self.assertEqual(mine(), set(eps[:2]))
+        # 배정 기록이 이미 사라진 대기 항목(건너뛰기로 넣은 것 포함)도 큐 크기에 포함: 새 배정은 2개만
+        with access.db() as c: c.execute('DELETE FROM raw_assignments')
+        balance(); self.assertEqual(mine(), set(eps[2:4]))
 
     def test_free_row_fails_if_someone_else_got_it_meanwhile(self):
         self.assertEqual(self.submit(FREE).status_code, 200)
