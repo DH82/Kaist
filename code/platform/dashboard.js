@@ -87,11 +87,13 @@ function renderDash(){
  const onDay=j=>dashDay(j.started)===day,endDay=j=>j.finished&&dashDay(j.finished)===day,cur=j=>j.attempt===0;
  const dayJobs=jobs.filter(onDay);
  const work=dayJobs.filter(j=>!DASH_CHECKS.has(j.stage)&&j.state!=='waiting');
+ const tracks=jobs.filter(j=>cur(j)&&j.stage==='track'&&j.state==='success'&&endDay(j));
  const recon=jobs.filter(j=>cur(j)&&j.stage==='reconstruct'&&j.state==='success'&&endDay(j));
  const mano=jobs.filter(j=>cur(j)&&j.stage==='hands'&&j.state==='success'&&endDay(j));
  const pub=d.published.filter(p=>p.at&&dashDay(p.at)===day);
  const fails=dayJobs.filter(j=>['failed','interrupted'].includes(j.state));
  const starts=dayJobs.filter(j=>cur(j)&&j.stage==='prepare_raw');
+ const sams=dayJobs.filter(j=>j.stage==='sam3');  // 이전 시도도 포함하되 에피소드는 한 번만 셉니다(재시도해도 시작한 날의 개수가 줄지 않음)
  const running=jobs.filter(j=>cur(j)&&['running','queued'].includes(j.state));
  const sum=a=>a.reduce((s,j)=>s+(dashLen(j)||0),0),uniq=a=>new Set(a.map(j=>j.episode)).size;
  // 상단 정보 · 경고
@@ -102,6 +104,8 @@ function renderDash(){
  const kpi=(label,val,sub,bad)=>'<div class="dbKpi'+(bad?' bad':'')+'"><span>'+label+'</span><b>'+val+'</b><small>'+sub+'</small></div>';
  const to3d=dashMedian(dashEpisodes(jobs).filter(e=>e.to3d&&mine(e.stages.reconstruct)&&endDay(e.stages.reconstruct)).map(e=>e.to3d));
  $('dashKpis').innerHTML=kpi('시작한 에피소드',uniq(starts.filter(mine)),(isToday?'오늘':day.slice(5).replace('-','/'))+' RAW 전처리 시작')+
+  kpi('SAM3 시작',uniq(sams.filter(mine)),'재시도는 한 번만 셈')+
+  kpi('추적 완료',tracks.filter(mine).length,'추적 계산 성공 · 검수 전 포함')+
   kpi('3D 복원 완료',recon.filter(mine).length,to3d!=null?'중앙값 '+dashDur(to3d):'완료 없음')+
   kpi('MANO 완료',mano.filter(mine).length,'손 피팅 성공')+
   kpi('최종 저장',pub.filter(mine).length,'NAS results')+
@@ -116,7 +120,7 @@ function renderDash(){
   const now=running.filter(of).map(j=>escape(j.episode)+' · '+escape(dashName(j.stage))+' '+dashDur(dashLen(j))).join('<br>');
   const wait=d.mano_waiting.filter(of).length;
   return '<tr'+(dot?'':' class="off"')+'><td><b><span class="dbDot '+dot+'"></span>'+dashPcName(p.pc)+'</b>'+(p.online&&p.pc!==d.me?' <a class="dbLink" style="padding:0 4px" href="/api/fleet/open?pc='+p.pc+'" target="_blank" rel="noopener" title="'+dashPcName(p.pc)+' 화면을 관리자로 열기">원격 관리 ↗</a>':'')+'<span class="dbSub">'+state+gpu+(p.missing?'':queue)+'</span></td>'+
-   dashNum(uniq(starts.filter(of)))+dashNum(recon.filter(of).length)+dashNum(mano.filter(of).length)+dashNum(pub.filter(of).length)+dashNum(f,true)+
+   dashNum(uniq(starts.filter(of)))+dashNum(uniq(sams.filter(of)))+dashNum(tracks.filter(of).length)+dashNum(recon.filter(of).length)+dashNum(mano.filter(of).length)+dashNum(pub.filter(of).length)+dashNum(f,true)+
    (sum(work.filter(of))?'<td class="dbR">'+dashDur(sum(work.filter(of)))+'</td>':'<td class="dbR zero">—</td>')+'<td class="dbNow">'+(now||'<span class="zero">—</span>')+(wait?'<span class="dbSub">3D 복원 대기 '+wait+'개</span>':'')+'</td><td class="dbVer">'+dashVersion(p)+'</td></tr>'}).join('');
  // 에피소드
  const all=dashEpisodes(jobs.filter(mine));
