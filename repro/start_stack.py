@@ -69,6 +69,18 @@ def gpu_check(compose, env, jobs):
     run(compose + ['run', '--rm', '--no-deps', 'gpu-worker', 'check'], env=env)
 
 
+def build_images(compose, env, services):
+    """ui와 airflow는 같은 이미지(kaist-airflow)를 씁니다. 한 번에 빌드하면 containerd 이미지 저장소(Ubuntu Docker 29 기본)에서
+    두 빌드가 같은 태그를 동시에 저장하다 'image ... already exists'로 실패하므로(2026-12-15 PC1), ui를 빼고 먼저 빌드한 뒤
+    ui를 따로 빌드합니다(이미 만든 이미지의 캐시라 바로 끝남). gpu-worker와 airflow는 계속 함께 빌드합니다."""
+    targets = services or subprocess.check_output(compose + ['config', '--services'], env=env, text=True).split()
+    if 'ui' in targets and 'airflow' in targets:
+        run(compose + ['build', *[s for s in targets if s != 'ui']], env=env)
+        run(compose + ['build', 'ui'], env=env)
+    else:
+        run(compose + ['build', *services], env=env)
+
+
 def same_gpu_image(compose, env):
     """(빌드된 GPU 이미지 ID, 실행 중인 gpu-worker 컨테이너의 이미지 ID). 모르면 None. 태그는 KAIST_GPU_IMAGE_TAG(기본 latest)."""
     def out(cmd):
@@ -254,7 +266,7 @@ def main():
     services = args.services or []
     if not args.skip_build:
         phase('build')
-        run(compose + ['build', *services], env=env)
+        build_images(compose, env, services)
         if not args.no_gpu_check:
             # Exercise GPU packages, model assets, rendering and NAS before bringing the UI online.
             phase('check')

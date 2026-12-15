@@ -35,6 +35,9 @@ RUN --mount=type=cache,target=/root/.cache/uv /opt/kaist-env/build_envs.sh pytho
 # 소스는 해당 환경 직전에 복사해 한 소스가 바뀌어도 다른 환경 층은 캐시를 재사용합니다.
 COPY pipeline/dependency-source/sam3 ${DEP_ROOT}/sam3
 RUN --mount=type=cache,target=/root/.cache/uv /opt/kaist-env/build_envs.sh sam
+# 큰 wheel(torch·vtk 등)을 함께 받는 동안 kaolin(S3) 연결이 uv 기본 30초를 넘겨 실패함(2026-12-15 PC1, 2회 연속).
+# sam 층 캐시를 지키려고 여기서 설정합니다.
+ENV UV_HTTP_TIMEOUT=300
 COPY pipeline/dependency-source/co-tracker ${DEP_ROOT}/co-tracker
 COPY pipeline/dependency-source/diffoctreerast ${DEP_ROOT}/diffoctreerast
 COPY pipeline/dependency-source/mip-splatting ${DEP_ROOT}/mip-splatting
