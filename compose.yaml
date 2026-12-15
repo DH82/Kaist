@@ -160,6 +160,8 @@ services:
       RESULTS_SUBDIR: results/${PC_ID:-pc1}
       PROJECT_DIR: ${GPU_PROJECT_DIR:-/home/cw-wfm/kaist_work/pc1}
       WORKER_PORT: ${GPU_WORKER_PORT:-8090}
+      # 추적(CoTracker3)을 모델 한 번 로드·특징 재사용으로 계산. 0이면 원본 방식(worker/app/dags/track_fast_hook.py)
+      KAIST_TRACK_FAST: ${KAIST_TRACK_FAST:-1}
     volumes:
       - ${GPU_STATE_DIR:-./gpu_state}/worker:/home/cw-wfm/Desktop/worker1/airflow/worker
       - ${GPU_LOCK_FILE:-./gpu_state/worker/gpu_4090_a.lock}:/home/cw-wfm/Desktop/worker1/airflow/worker/gpu_4090_a.lock
