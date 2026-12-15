@@ -66,6 +66,8 @@ def request_for(stage,run_id,params):
  if params.get('sam_seed_raw') and req.get('sam_object_mode')=='point_track':req['sam_seed_raw']=params['sam_seed_raw']
  # SAM3 후 겹침 자동 정리(선택): sam3 단계에만 키를 넣습니다. 꺼져 있으면(키 없음) 작업 요청이 그대로입니다.
  if stage=='sam3' and params.get('sam_overlap_clean') in ('object','hand'):req['sam_overlap_clean']=params['sam_overlap_clean']
+ # SAM3 버전(이 PC 설정): 이전 버전으로 시작한 실행의 sam3 단계에만 키를 넣습니다. 없으면 새 버전(메모리 절약).
+ if stage=='sam3' and params.get('sam_stock') is True:req['sam_stock']=True
  # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): 켜진 실행의 sam3 단계에만 키를 넣습니다.
  if stage=='sam3' and params.get('sam_empty_fill') is True:req['sam_empty_fill']=True
  # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬): 켜진 실행의 sam3 단계에만 키를 넣습니다.

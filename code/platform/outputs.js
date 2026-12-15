@@ -262,6 +262,22 @@ async function loadSamDefault(apply){
  samDefaultView();
  if(typeof contHandView==='function')contHandView();
 }
+// SAM3 버전(이 PC 기본값): 고르면 바로 저장되고 이후 이 PC에서 시작하는 모든 실행에 적용됩니다.
+let samVersion=null;
+function samVersionView(){
+ $('samVersion').disabled=!samVersion;
+ if(samVersion)$('samVersion').value=samVersion.mode;
+ $('samVersionNote').textContent=samVersion?'이 PC 기본값 · 이후 시작하는 실행부터 적용'+(samVersion.by?' · '+samVersion.by+' 변경':''):'설정을 불러오지 못했습니다';
+}
+async function loadSamVersion(){
+ try{samVersion=await api('/api/sam-version-default')}catch(e){samVersion=null}
+ samVersionView();
+}
+$('samVersion').onchange=async()=>{
+ try{samVersion=await api('/api/sam-version-default',{method:'POST',body:JSON.stringify({mode:$('samVersion').value})});notice('SAM3 버전을 "'+samVersion.label+'"(으)로 저장했습니다. 이후 이 PC에서 시작하는 실행에 적용됩니다.')}
+ catch(e){notice(e.message,true)}
+ samVersionView();
+};
 // SAM3 후 자동 정리(이 PC 기본값; 저장값이 없으면 빈 마스크·손목·빈틈·그림자 켬, 겹침은 손 위의 물체): 실행 설정의 접힌 'SAM3 후 자동 정리'에서 고르면 바로 저장되고
 // 이후 이 PC의 모든 실행(연속 모드·전처리 일괄 포함)에 적용됩니다. 순서는 SAM3 후 실제 실행 순서(①~⑤)입니다.
 const AUTO_FIX=[

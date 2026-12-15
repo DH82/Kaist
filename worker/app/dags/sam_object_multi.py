@@ -26,6 +26,8 @@ def main():
     a = ap.parse_args()
     jobs = json.loads(a.jobs)
     sys.path.insert(0, str(a.tracker.resolve().parent))
+    import sam_slim
+    sam_slim.install()  # GPU memory saving (KAIST_SAM_SLIM=0 keeps the stock model)
     import sam3.model_builder as builder
     original, cache = builder.build_sam3_predictor, {}
 

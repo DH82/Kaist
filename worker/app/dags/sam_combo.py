@@ -72,6 +72,8 @@ def main():
     hand_jobs, object_jobs = json.loads(a.hand_jobs), json.loads(a.object_jobs)
     sys.path.insert(0, str(HERE))
 
+    import sam_slim
+    sam_slim.install()  # GPU 메모리 절약(KAIST_SAM_SLIM=0이면 이전 버전)
     import sam3.model_builder as builder
     original, cache = builder.build_sam3_predictor, {}
 

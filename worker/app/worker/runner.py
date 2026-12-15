@@ -137,6 +137,8 @@ def folder(req):
  if 'sam_seed_raw' in req and (mode!='point_track' or not isinstance(req['sam_seed_raw'],list) or len(req['sam_seed_raw'])!=4 or any(isinstance(v,bool) or not isinstance(v,int) or not 0<=v<1000000 for v in req['sam_seed_raw'])):raise ValueError('Invalid SAM seed frame')
  # SAM3 후 겹침 자동 정리(선택, 이 PC 설정): sam3 단계에만 'object'(물체에서 지우기) 또는 'hand'(손에서 지우기)로 옵니다.
  if 'sam_overlap_clean' in req and (req['stage']!='sam3' or req['sam_overlap_clean'] not in OVERLAP_DROP):raise ValueError('Invalid overlap clean option')
+ # SAM3 버전(이 PC 설정): 이전 버전을 골랐을 때만 sam3 단계에 true로 옵니다. 없으면 새 버전(메모리 절약, dags/sam_slim.py).
+ if 'sam_stock' in req and (req['stage']!='sam3' or req['sam_stock'] is not True):raise ValueError('Invalid SAM3 version option')
  # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_empty_fill' in req and (req['stage']!='sam3' or req['sam_empty_fill'] is not True):raise ValueError('Invalid empty fill option')
  # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
@@ -276,6 +278,8 @@ def run(p):
    fds=tuple(f.fileno() for f in (lock,sam_lock) if f)
    # 어댑터가 GPU 계산을 끝내면(손·물체 포인트 실행) KAIST_GPU_RELEASE를 출력하고 넘겨받은 fd를 닫습니다 → 여기서도 닫아 자리를 돌려줌.
    env['KAIST_LOCK_FDS']=','.join(map(str,fds))
+   env['KAIST_SAM_SLIM']='0' if req.get('sam_stock') else '1'
+   if req['stage']=='sam3':print('SAM3 버전: '+('이전 버전' if req.get('sam_stock') else '새 버전(GPU 메모리 절약)'),flush=True)
    if req['stage']=='sam3' and req.get('sam_empty_fill'):env['KAIST_SAM_EMPTY_FILL']='1'  # SAM3 프로세스 안에서 채우기도 계산
    else:env.pop('KAIST_SAM_EMPTY_FILL',None)
    nonlocal_state={'released':False}

@@ -167,6 +167,8 @@ def main():
     ap.add_argument('--grounding_batch_size', type=int, default=4)
     a = ap.parse_args()
     jobs = parse_jobs(a.jobs)
+    import sam_slim
+    sam_slim.install()  # GPU 메모리 절약(KAIST_SAM_SLIM=0이면 이전 버전)
     from sam3.model_builder import build_sam3_predictor
     p = build_sam3_predictor(version='sam3.1', use_fa3=False)
     p.model.batched_grounding_batch_size = a.grounding_batch_size

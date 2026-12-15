@@ -835,6 +835,28 @@ def set_empty_fill_default(data:OverlapCleanDefault,req:Request):
  access.audit(req,'empty-fill-default '+data.mode)
  return empty_fill_default()
 
+# ---- SAM3 버전(이 PC 설정, 기본 새 버전) ----
+# slim=새 버전(모델 가중치를 16비트로 두어 GPU 메모리를 줄임, worker dags/sam_slim.py), stock=이전 버전(원래 모델 그대로).
+# 이후 이 PC에서 시작하는 실행에 적용됩니다. conf에 키가 없는 실행(이 옵션이 생기기 전에 시작해 대기 중인 실행 포함)은 새 버전으로 계산합니다.
+SAM_VERSIONS={'slim':'새 버전 · GPU 메모리 절약 (기본)','stock':'이전 버전'}
+def sam_version_default():
+ with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='sam_version'").fetchone()
+ mode=r['value'] if r and r['value'] in SAM_VERSIONS else 'slim'
+ return {'mode':mode,'label':SAM_VERSIONS[mode],'by':r['by'] if r else None,'at':r['at'] if r else None,'modes':SAM_VERSIONS}
+
+@app.get('/api/sam-version-default')
+def get_sam_version_default(req:Request):
+ guard(req)
+ return sam_version_default()
+
+@app.post('/api/sam-version-default')
+def set_sam_version_default(data:OverlapCleanDefault,req:Request):
+ guard(req);u=access.user(req)
+ if data.mode not in SAM_VERSIONS:raise HTTPException(400,'SAM3 버전 설정을 확인하세요.')
+ with settings_db() as c:c.execute("INSERT OR REPLACE INTO ui_settings VALUES('sam_version',?,?,?)",(data.mode,u.get('label') or u['name'],time.time()))
+ access.audit(req,'sam-version-default '+data.mode)
+ return sam_version_default()
+
 # ---- SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬) ----
 # 켜 두면 이후 이 PC에서 시작하는 파이프라인 실행이 SAM3 직후, 손 마스크의 들쭉날쭉한 손목 경계를 팔 축에 수직인 직선으로 자르고
 # 앞뒤 프레임과 위치·기울기를 맞춥니다(검수 화면 '손목 경계 정리'를 자동으로). 설정 기록이 없으면 끔입니다.
@@ -1114,6 +1136,8 @@ def _launch(data,req,bypass_limit=False,from_queue=None):
     conf['sam_seed_raw']=seed_raw_value(data.sam_seed_raw)
    # SAM3 후 겹침 자동 정리(이 PC 설정): 켜져 있을 때만 키를 넣습니다(꺼짐이면 실행 conf가 그대로).
    if data.mode=='pipeline' and (ov:=overlap_clean_default()['mode'])!='off':conf['sam_overlap_clean']=ov
+   # SAM3 버전(이 PC 설정): 이전 버전을 골랐을 때만 키를 넣습니다. 키가 없으면 새 버전(메모리 절약).
+   if data.mode=='pipeline' and sam_version_default()['mode']=='stock':conf['sam_stock']=True
    # SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬)
    if data.mode=='pipeline' and empty_fill_default()['mode']=='on':conf['sam_empty_fill']=True
    # SAM3 후 손목 경계 자동 정리(이 PC 설정, 기본 켬)
