@@ -397,31 +397,47 @@ def sam3_busy_episodes(max_age=6 * 3600):
     return busy
 
 
+def scan_episode(review, project, prepared, busy):
+    """에피소드 하나의 검수 항목(마스크·추적)."""
+    items, ep = [], prepared.name
+    if not (prepared/'metadata.json').is_file():
+        return items
+    frames = json.loads((prepared/'metadata.json').read_text())['frame_num']
+    d = review.root(project, ep)
+    if (d/'state.json').is_file():
+        state = json.loads((d/'state.json').read_text())
+        if state.get('status') == 'mask_review_pending' and ep not in busy:
+            approval = review.approval_summary(project, ep)
+            items.append({'episode':ep, 'stage':'mask', 'frames':frames,
+                          'status':approval['status'], 'ready':True,
+                          'label':'마스크 검수', 'events':0})
+    tracking, case = tracking_context(project, ep)
+    if case.is_dir() and (case/'review/tracking_report.json').is_file():
+        state = tracking.status(case)
+        qc_path = case/'qc/report.json'
+        qc = json.loads(qc_path.read_text()) if qc_path.exists() else {}
+        items.append({'episode':ep, 'stage':'tracking', 'frames':frames,
+                      'status':state['status'], 'ready':state['ready'],
+                      'reason':state.get('reason', ''), 'label':'추적 검수',
+                      'events':len(qc.get('events', []))})
+    return items
+
+
 def scan_queue(review, project):
+    """모든 에피소드의 검수 목록. 훑는 동안 승인(폴더 이동)·로컬 정리로 한 에피소드의 파일이 사라지거나 깨져 있어도
+    나머지 목록은 그대로 보여 줍니다(한 번 다시 읽고, 그래도 안 되면 그 에피소드만 건너뜀)."""
     items = []
     busy = sam3_busy_episodes()
     for prepared in sorted((project/'03_prepared').glob('ep_*')):
-        ep = prepared.name
-        if not (prepared/'metadata.json').is_file():
-            continue
-        frames = json.loads((prepared/'metadata.json').read_text())['frame_num']
-        d = review.root(project, ep)
-        if (d/'state.json').is_file():
-            state = json.loads((d/'state.json').read_text())
-            if state.get('status') == 'mask_review_pending' and ep not in busy:
-                approval = review.approval_summary(project, ep)
-                items.append({'episode':ep, 'stage':'mask', 'frames':frames,
-                              'status':approval['status'], 'ready':True,
-                              'label':'마스크 검수', 'events':0})
-        tracking, case = tracking_context(project, ep)
-        if case.is_dir() and (case/'review/tracking_report.json').is_file():
-            state = tracking.status(case)
-            qc_path = case/'qc/report.json'
-            qc = json.loads(qc_path.read_text()) if qc_path.exists() else {}
-            items.append({'episode':ep, 'stage':'tracking', 'frames':frames,
-                          'status':state['status'], 'ready':state['ready'],
-                          'reason':state.get('reason', ''), 'label':'추적 검수',
-                          'events':len(qc.get('events', []))})
+        for attempt in (0, 1):
+            try:
+                items += scan_episode(review, project, prepared, busy)
+                break
+            except Exception as ex:
+                if attempt:
+                    print(f'검수 목록: {prepared.name} 건너뜀: {ex!r}', file=sys.stderr)
+                else:
+                    time.sleep(0.2)
     return {'reviews': items}
 
 

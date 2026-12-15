@@ -1,4 +1,5 @@
 import base64,hashlib,json,os,secrets,sqlite3,subprocess,sys,threading,time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager,contextmanager
 import asyncio
 from functools import lru_cache
@@ -814,7 +815,7 @@ def set_overlap_clean_default(data:OverlapCleanDefault,req:Request):
 
 # ---- SAM3 후 빈 마스크 자동 채우기(이 PC 설정, 기본 켬) ----
 # 켜 두면 이후 이 PC에서 시작하는 파이프라인 실행이 SAM3 직후, 비어 있는 손·물체 마스크를 이웃 프레임 마스크를 따라 채웁니다
-# (검수 화면 '빈 마스크 일괄 적용'의 이어 붙이기를 클릭 없이 자동으로). 설정 기록이 없으면 끔입니다.
+# (검수 화면 '빈 마스크 일괄 적용'의 이어 붙이기를 클릭 없이 자동으로). 설정 기록이 없으면 켬입니다.
 EMPTY_FILL_MODES={'off':'끔','on':'켬 (기본)'}
 def empty_fill_default():
  with settings_db() as c:r=c.execute("SELECT value,by,at FROM ui_settings WHERE key='empty_fill_auto'").fetchone()
@@ -1756,6 +1757,7 @@ def stage_log(wid,stage,run_id,conf):
 # 검수·결과 화면 프록시가 Worker로 보내는 연결(주소마다 하나, 계속 재사용). 요청마다 새로 만들면 SSL 설정을
 # 다시 읽느라 이벤트 루프가 1번에 약 13ms씩 멈춰, 검수 화면 사진(프레임마다 여러 장)이 몰릴 때 화면 전체가 느려졌습니다.
 _async_clients={}
+WAND_PROXY_TIMEOUT=int(os.environ.get('KAIST_WAND_WAIT','240'))+180
 def worker_async_client(remote):
  client=_async_clients.get(remote)
  if client is None:
@@ -1784,7 +1786,10 @@ async def review_proxy(path:str,req:Request):
   if req.headers.get(k):headers[k]=req.headers[k]
  client=worker_async_client(remote)
  target='/kaist-review/'+path.replace('kaist_revising_gpu_4090_a',pc['review_dag'],1)
- upstream=client.build_request(req.method,target,params=req.query_params,headers=headers,content=await req.body())
+ # 마법봉은 GPU 메모리가 빌 때까지 Worker에서 최대 KAIST_WAND_WAIT(기본 240초) 기다린 뒤 모델을 올립니다. 120초에 끊으면
+ # Worker는 계속 준비하는데 화면에는 오류만 보이므로, 마법봉 요청만 더 오래 기다립니다.
+ extra={'timeout':httpx.Timeout(120,read=WAND_PROXY_TIMEOUT)} if re.search(r'/episodes/ep_[A-Za-z0-9_]+/wand(/|$)',path) else {}
+ upstream=client.build_request(req.method,target,params=req.query_params,headers=headers,content=await req.body(),**extra)
  r=await client.send(upstream,stream=True)
  if req.method=='POST' and r.status_code<400:
   def record_change():
@@ -2640,9 +2645,9 @@ def stop_episode(data:StopRequest,req:Request):
    fail_airflow_run(dag,r['dag_run_id'],note)
    res=worker_action('stop',{'episode':data.episode,'run_id':r['dag_run_id']},wid)
    runs.append(r['dag_run_id']);stages+=res.get('stopped',[])
-  # MANO 일괄 실행 안의 이 에피소드: MANO 단계만 끝내고, 일괄 실행은 다음 에피소드로 넘어갑니다.
+  # 3D 복원 일괄 실행 안의 이 에피소드: 진행 중인 단계(3D 복원 준비·3D 복원·MANO)를 끝내고, 일괄 실행은 다음 에피소드로 넘어갑니다.
   for b,src in batch:
-   res=worker_action('stop',{'episode':data.episode,'run_id':src['run_id'],'stages':list(MANO_STAGES)},DEFAULT_WORKER)
+   res=worker_action('stop',{'episode':data.episode,'run_id':src['run_id'],'stages':list(MANO_ALL_STAGES)},DEFAULT_WORKER)
    stages+=res.get('stopped',[])
    # 아직 시작 전인 MANO 단계도 건너뛰게 '강제 종료' 기록을 남깁니다(일괄 실행이 다음 에피소드로 진행).
    if not res.get('stopped'):
@@ -2705,18 +2710,41 @@ def _episode_bytes(root,ep):
   total+=sum(_tree_bytes(d) for d in dirs)
  return total
 
+# 폴더 크기는 파일이 많으면(특히 NAS) 몇 분씩 걸립니다. 요청 안에서 재면 그동안 /api/uploads가 모두 멈추므로(최대 312초)
+# 뒤에서 재고, 화면에는 마지막으로 잰 값을 보여 줍니다. NAS와 로컬은 서로 기다리지 않게 따로 잽니다.
+_upload_scan={'local':ThreadPoolExecutor(1,'kaist-upload-local'),'nas':ThreadPoolExecutor(1,'kaist-upload-nas')}
+_upload_scanning=set()    # 재는 중이거나 순서를 기다리는 (종류, episode). _upload_lock 안에서만 바꿉니다
+
+def _upload_measure(kind,ep,root,store):
+ """root 아래 ep의 크기를 뒤에서 재서 store(잰 시각, 바이트)에 넘깁니다. 이미 재는 중이면 그대로 둡니다. _upload_lock 안에서 부릅니다."""
+ key=(kind,ep)
+ if key in _upload_scanning:return
+ def scan():
+  size=None
+  try:size=_episode_bytes(root,ep)
+  except Exception as e:print('업로드 크기 확인 실패:',ep,e,flush=True)
+  finally:
+   with _upload_lock:
+    _upload_scanning.discard(key)
+    if size is not None:store(time.monotonic(),size)
+ _upload_scanning.add(key);_upload_scan[kind].submit(scan)
+
 def _upload_local_bytes(ep):
- now=time.monotonic();hit=_upload_local.get(ep)
- if hit and now-hit[0]<UPLOAD_LOCAL_SCAN:return hit[1]
- size=_episode_bytes(WORK_DIR,ep) if WORK_DIR else 0
- _upload_local[ep]=(now,size);return size
+ """로컬 작업 폴더 크기. 아직 재지 못했으면 None."""
+ hit=_upload_local.get(ep)
+ if WORK_DIR and (not hit or time.monotonic()-hit[0]>=UPLOAD_LOCAL_SCAN):
+  _upload_measure('local',ep,WORK_DIR,lambda at,size:_upload_local.__setitem__(ep,(at,size)))
+ return hit[1] if hit else None
 
 def _upload_nas_progress(ep):
- """(NAS에 올라간 바이트, 초당 바이트 또는 None). NAS는 UPLOAD_NAS_SCAN초에 한 번만 잽니다."""
- now=time.monotonic();samples=_upload_nas.setdefault(ep,[])
- if not samples or now-samples[-1][0]>=UPLOAD_NAS_SCAN:
-  samples.append((now,_episode_bytes(Path(os.environ.get('NAS_MOUNT','/mnt/kaist-data'))/'work'/fleet.PC_ID,ep)))
-  while len(samples)>2 and now-samples[1][0]>=120:samples.pop(0)
+ """(NAS에 올라간 바이트, 초당 바이트). 아직 재지 못했으면 None. 다 잰 뒤 UPLOAD_NAS_SCAN초가 지나야 다시 잽니다."""
+ samples=_upload_nas.setdefault(ep,[])
+ def store(at,size):
+  samples.append((at,size))
+  while len(samples)>2 and at-samples[1][0]>=120:samples.pop(0)
+ if not samples or time.monotonic()-samples[-1][0]>=UPLOAD_NAS_SCAN:
+  _upload_measure('nas',ep,Path(os.environ.get('NAS_MOUNT','/mnt/kaist-data'))/'work'/fleet.PC_ID,store)
+ if not samples:return None,None
  (t0,b0),(t1,b1)=samples[0],samples[-1]
  return b1,((b1-b0)/(t1-t0) if t1-t0>=UPLOAD_NAS_SCAN*0.9 and b1>=b0 else None)
 
@@ -2765,7 +2793,7 @@ def uploads(req:Request):
      item.update(state='uploading' if active else 'waiting',total=_upload_local_bytes(ep))
      if active:
       done,speed=_upload_nas_progress(ep)
-      item.update(done=min(done,item['total']) if item['total'] else done,speed=speed,turn=turn,limit=limit)
+      item.update(done=min(done,item['total']) if item['total'] and done is not None else done,speed=speed,turn=turn,limit=limit)
    elif st.get('state')=='success':
     if now-(st.get('finished') or mtime)>UPLOAD_DONE_HOURS*3600:continue
     item.update(state='success',finished=st.get('finished'),total=st.get('bytes'),local_deleted=bool(st.get('local_deleted')))
@@ -2781,7 +2809,7 @@ def uploads(req:Request):
  speed=next((i['speed'] for i in active if i.get('speed')),None)
  t=time.localtime(now);midnight=time.mktime((t.tm_year,t.tm_mon,t.tm_mday,0,0,0,0,0,-1))
  for i in active:
-  if i.get('speed') and i.get('total'):i['eta']=max(0,i['total']-i['done'])/i['speed']
+  if i.get('speed') and i.get('total') and i.get('done') is not None:i['eta']=max(0,i['total']-i['done'])/i['speed']
  return {'available':True,'items':items,'summary':{'uploading':len(active),'waiting':len(waiting),
   'failed':sum(i['state']=='failed' for i in items),'done_today':sum(i['state']=='success' and (i.get('finished') or 0)>=midnight for i in items),
   'remaining':remaining,'speed':speed,'eta':remaining/speed if speed and remaining else None}}
@@ -3033,9 +3061,19 @@ def fleet_run_raw(task,p):
   res=launch(Launch(mode='pipeline',worker_id=DEFAULT_WORKER,episode_id=ep,sam_prompt=p['sam_prompt'],confirmed=True,preview_episode=ep),internal_request(tok))
  finally:
   with access.db() as c:c.execute('DELETE FROM ui_sessions WHERE token=?',(tok,))
+ if res.get('queued'):
+  task_update(task['id'],state='done',message=f"실행 대기열 {res['position']}번째에 넣음(자리가 나면 자동 시작): {ep}");return
  task_update(task['id'],state='done',message=f"실행 시작: {res['episode']} ({res['run_id']}) · 분할 대상 {p['sam_prompt']}")
 
 def fleet_mano_export(task,p):
+ try:_fleet_mano_export(task,p)
+ except Exception:
+  # 업로드 시작·확인이나 대상 PC로 보내기가 실패하면 이 작업은 '실패'로 끝나므로 '이관 중' 표시도 풉니다.
+  # 남겨 두면 이 에피소드가 계속 '이관 중'이라 여기서 MANO를 돌릴 수도, 다시 이관할 수도 없습니다(이미 보낸 것은 state='sent'라 그대로).
+  with fleet_db() as c:c.execute("DELETE FROM mano_transfers WHERE run_id=? AND task_id=? AND state='exporting'",(p['run_id'],task['id']))
+  raise
+
+def _fleet_mano_export(task,p):
  run_id,ep,target=p['run_id'],p['episode'],p['target_pc']
  if not task['step']:
   run=local_api('GET',f'/api/v2/dags/{mano_dag(run_id)}/dagRuns/'+quote(run_id,safe=''))
@@ -3050,7 +3088,6 @@ def fleet_mano_export(task,p):
  st=worker_action('sync-status',{'episode':ep},DEFAULT_WORKER)
  if st['state']=='running':return
  if st['state']!='success':
-  with fleet_db() as c:c.execute('DELETE FROM mano_transfers WHERE run_id=?',(run_id,))
   raise RuntimeError('NAS 업로드 실패: '+str(st.get('error') or st['state']))
  run=local_api('GET',f'/api/v2/dags/{mano_dag(run_id)}/dagRuns/'+quote(run_id,safe=''))
  conf=run['conf']
@@ -3648,6 +3685,7 @@ def batch_prep(data:BatchPrep,req:Request):
   if not re.fullmatch(r'ep_[A-Za-z0-9_]+',ep):failed.append({'episode':ep,'error':'에피소드 이름이 잘못되었습니다.'});continue
   try:
    r=launch(Launch(worker_id=data.worker_id,mode='pipeline',episode_id=ep,prep=True,defer_mano=data.defer_mano,target_fps=data.target_fps),req)
+   if r.get('queued'):failed.append({'episode':ep,'error':f"이미 실행 대기열 {r['position']}번째에 있습니다. 대기열에서 뺀 뒤 다시 시도하세요."});continue
    started.append({'raw':ep,'episode':r['episode'],'run_id':r['run_id'],'dag_id':r['dag_id']})
   except HTTPException as e:failed.append({'episode':ep,'error':str(e.detail)})
  access.audit(req,'batch-prep '+','.join(x['raw'] for x in started))

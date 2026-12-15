@@ -627,16 +627,47 @@ def make_profile(pid, episodes, note, who):
 
 
 _marks_cache = {'at': 0, 'value': None}
+_marks_lock = threading.Lock()
+_marks_files = {}   # 지정 파일 경로 → ((수정 시각, 크기), 프로필). 바뀐 파일만 다시 읽습니다.
 
 
 def profile_marks(pc):
+    """_read_profile_marks의 값을 15초 동안 기억합니다. NAS가 느리면 읽기가 수십 초 걸리므로 한 번에 하나만 읽고,
+    기억한 값이 있으면 그 값을 바로 돌려주고 뒤에서 새로 읽습니다. 지정을 막 바꿨을 때(at=0)만 새 값을 기다립니다."""
+    value, at = _marks_cache['value'], _marks_cache['at']
+    if value and time.time() - at < 15: return value
+    if value and at > 0:
+        if _marks_lock.acquire(blocking=False):
+            def refresh():
+                try: _refresh_marks(pc)
+                except Exception as e: print('손 형상 지정 목록 갱신 실패:', e, flush=True)
+                finally: _marks_lock.release()
+            threading.Thread(target=refresh, name='kaist-hand-marks', daemon=True).start()
+        return value
+    with _marks_lock:
+        if _marks_cache['value'] and time.time() - _marks_cache['at'] < 15: return _marks_cache['value']
+        return _refresh_marks(pc)
+
+
+def _refresh_marks(pc):
+    stamp = _marks_cache['at'] = _marks_cache['at'] or -1    # 읽는 도중 지정이 바뀌면(at=0) 아래에서 알아챕니다
+    out = _read_profile_marks(pc)
+    changed = _marks_cache['at'] != stamp
+    _marks_cache.update(at=0 if changed else time.time(), value=out)
+    return out
+
+
+def _read_profile_marks(pc):
     """화면 표시용(MANO beta 화면을 끈 PC에서도): {'assignments': {RAW: 프로필 ID}, 'rules': [...], 'enabled': 이 PC 적용 여부}.
     지정 파일과 NAS settings.json(Worker kaist_runtime.py가 읽는 같은 파일)만 읽고, 15초 동안 기억합니다."""
-    if _marks_cache['value'] and time.time() - _marks_cache['at'] < 15: return _marks_cache['value']
     out = {'assignments': {}, 'rules': [], 'released': [], 'profiles': [], 'enabled': False, 'names': {}, 'actor_rules': []}
     try:
         for p in ASSIGN.glob('ep_*.json'):
-            try: out['assignments'][p.stem] = str(json.loads(p.read_text()).get('profile') or '')
+            try:
+                info = p.stat(); sig = (info.st_mtime_ns, info.st_size, info.st_ino); hit = _marks_files.get(p.name)
+                if not hit or hit[0] != sig:
+                    hit = _marks_files[p.name] = (sig, str(json.loads(p.read_text()).get('profile') or ''))
+                out['assignments'][p.stem] = hit[1]
             except (OSError, ValueError): pass
         # 사람이 해제한 RAW(기록 이름 <RAW>.<시각>.json)는 자동 지정 규칙이 다시 지정하지 않습니다(kaist_runtime과 같음).
         out['released'] = sorted({p.name.split('.')[0] for p in (ASSIGN / 'history').glob('ep_*.json')} - set(out['assignments']))
@@ -658,7 +689,6 @@ def profile_marks(pc):
         out['actor_rules'] = [{'actor': a, 'profile': pid} for a, pid in actor_rules(cfg)]
     except (OSError, ValueError):
         pass
-    _marks_cache.update(at=time.time(), value=out)
     return out
 
 

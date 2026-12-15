@@ -201,23 +201,31 @@ def acquire_wand(path,uuid=None):
         f=_try(path,i,sam=True)
         if f:return True,f
     return True,None
+def _set_mark(path,byte,tries=25,pause=0.02):
+    """표시를 켭니다. 표시 확인(wand_waiting 등)은 같은 잠금을 잠깐 잡았다 놓으므로, 그 순간과 겹치면 조금 뒤 다시 시도합니다.
+    한 번만 시도하면 None을 받아 표시 없이 진행하고, 그러면 새 GPU 작업이 마법봉보다 먼저 시작했습니다."""
+    for i in range(tries):
+        f=_try(path,byte,sam=True)
+        if f:return f
+        if i+1<tries:time.sleep(pause)
+    return None
 def want_wand(path):
     """'마법봉 대기' 표시를 켭니다. 돌려준 파일을 닫으면 꺼집니다."""
-    return _try(path,WANT_BYTE,sam=True)
+    return _set_mark(path,WANT_BYTE)
 def wand_wanted(path):
     f=_try(path,WANT_BYTE,sam=True)
     if f:f.close()
     return f is None
 def wait_wand(path):
     """'GPU 마법봉 우선' 표시를 켭니다. 켜져 있는 동안 새 GPU 단계·SAM3는 시작하지 않습니다. 돌려준 파일을 닫으면 꺼집니다."""
-    return _try(path,WAND_WAIT_BYTE,sam=True)
+    return _set_mark(path,WAND_WAIT_BYTE)
 def wand_waiting(path):
     f=_try(path,WAND_WAIT_BYTE,sam=True)
     if f:f.close()
     return f is None
 def mark_wand_loaded(path):
     """'마법봉이 GPU에 떠 있음' 표시를 켭니다. 돌려준 파일을 닫으면 꺼집니다."""
-    return _try(path,WAND_ON_BYTE,sam=True)
+    return _set_mark(path,WAND_ON_BYTE)
 def wand_loaded(path):
     f=_try(path,WAND_ON_BYTE,sam=True)
     if f:f.close()

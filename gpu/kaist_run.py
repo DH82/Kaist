@@ -60,11 +60,12 @@ def run_stage(req, quiet):
     offset = (p / 'job.log').stat().st_size if (p / 'job.log').exists() else 0
     log(f"▶ {LABEL[req['stage']]}")
     st = runner.start(req)
-    while st['state'] in ('queued', 'running'):
+    # 'preempting'과 (start 뒤의) 'not_started'는 검수 화면 마법봉에 GPU를 양보한 것입니다. 실패가 아니므로 이어서 다시 시작합니다.
+    while st['state'] in ('queued', 'running', 'preempting', 'not_started'):
         time.sleep(3)
         if not quiet:
             offset = follow(p / 'job.log', offset)
-        st = runner.status(p)
+        st = runner.start(req) if st['state'] == 'not_started' else runner.status(p)
     if not quiet:
         follow(p / 'job.log', offset)
     return st['state']

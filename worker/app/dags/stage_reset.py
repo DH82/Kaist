@@ -67,6 +67,10 @@ def code_drift(cfg, pin):
                       ('hand_point_tracker_sha256', rt.HAND_POINT_TRACKER)):
         if key in sam and sam[key] != rt.digest(path):
             sam[key] = rt.digest(path); new['sam_request'] = sam; names.append(path.name)
+    # 기준 프레임 추적기도 sam_request에 고정됩니다. 결과 동일 변경은 실행할 때 자동으로 갱신되므로(repin_equivalent) 차이로 치지 않습니다.
+    seed, seed_now = sam.get('seed_tracker_sha256'), rt.digest(rt.SEED_TRACKER)
+    if seed and seed != seed_now and not rt.equivalent_code(rt.SEED_TRACKER, seed, seed_now):
+        sam['seed_tracker_sha256'] = seed_now; new['sam_request'] = sam; names.append(rt.SEED_TRACKER.name)
     return new, names
 
 

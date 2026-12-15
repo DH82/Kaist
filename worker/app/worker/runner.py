@@ -40,8 +40,9 @@ def _cpu_auto(req,action,name,desc,args=()):
  except Exception as e:print(f'{name} 실패(SAM3 결과는 그대로): '+repr(e),flush=True)
 def wrist_auto(req):_cpu_auto(req,'wrist_auto','손목 경계 자동 정리','손 마스크의 손목 경계를 팔 축에 수직인 직선으로 맞춥니다.')
 def gap_auto(req):_cpu_auto(req,'gap_auto','손가락 사이 빈틈 자동 채우기','손·물체 사이 비어 있는 곳 중 물체 색인 픽셀을 물체 마스크로 채웁니다.')
+SHADOW_DARK_DEFAULT=30  # shadow_cut.DARK_DEFAULT·platform_app의 기본값과 같아야 합니다(UI는 기본값이면 sam_shadow_dark를 보내지 않음).
 def shadow_auto(req):
- dark=req.get('sam_shadow_dark',55)  # 정수(카메라 4대 공통) 또는 카메라별 4개 목록
+ dark=req.get('sam_shadow_dark',SHADOW_DARK_DEFAULT)  # 정수(카메라 4대 공통) 또는 카메라별 4개 목록
  text=','.join(map(str,dark)) if isinstance(dark,list) else str(dark)
  label=('카메라별 '+' · '.join(f'{i+1}번 {d}%' for i,d in enumerate(dark))) if isinstance(dark,list) else f'{dark}%'
  _cpu_auto(req,'shadow_auto','바닥 그림자 자동 지우기',f'손가락 사이로 보이는 그림자 진 책상을 손 마스크에서 뺍니다(기준 피부 밝기의 {label}).',('--dark',text))
@@ -144,7 +145,7 @@ def folder(req):
  if 'sam_gap_fill' in req and (req['stage']!='sam3' or req['sam_gap_fill'] is not True):raise ValueError('Invalid gap fill option')
  # SAM3 후 바닥 그림자 자동 지우기(이 PC 설정, 기본 켬): sam3 단계에만 true로 옵니다.
  if 'sam_shadow_cut' in req and (req['stage']!='sam3' or req['sam_shadow_cut'] is not True):raise ValueError('Invalid shadow cut option')
- # 그림자 지우기 기준(이 PC 설정, 피부 밝기 대비 %): 기본값(55)이 아닐 때만 그림자 자동이 켜진 sam3 단계에 옵니다.
+ # 그림자 지우기 기준(이 PC 설정, 피부 밝기 대비 %): 기본값(30)이 아닐 때만 그림자 자동이 켜진 sam3 단계에 옵니다.
  if 'sam_shadow_dark' in req:
   v=req['sam_shadow_dark'];vals=v if isinstance(v,list) and len(v)==4 else [v]
   if req.get('sam_shadow_cut') is not True or any(isinstance(x,bool) or not isinstance(x,int) or not 0<=x<=100 for x in vals):raise ValueError('Invalid shadow cut level')
@@ -159,6 +160,17 @@ def status(p):
   except (OSError,ValueError):alive=False
   if not alive:
    st={**st,'state':'interrupted','error':'Worker process disappeared; inspect log before retrying'};write(p/'status.json',st)
+ # 마법봉 양보(preempt)가 도중에 끊겼으면(시간 초과·재시작) 'preempting'에 영원히 남지 않게 마무리합니다.
+ # 정상 양보는 _kill_tree(최대 약 11초) 안에 끝납니다. 프로세스가 아직 살아 있으면 다시 '실행 중'으로, 없으면 시작 전으로 되돌려 이어서 실행합니다.
+ if st['state']=='preempting' and time.time()-((st.get('progress') or {}).get('updated') or 0)>PREEMPT_STALE:
+  pid=st.get('pid')
+  if not pid and (p/'pid').exists():pid=int((p/'pid').read_text())
+  try:alive=bool(pid and str(p).encode() in (Path('/proc')/str(pid)/'cmdline').read_bytes())
+  except (OSError,ValueError):alive=False
+  if alive:st={**st,'state':'running'}
+  else:st={'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,'log':str(p/'job.log'),
+           'progress':{'label':PREEMPT_MARK,'updated':time.time()}}
+  write(p/'status.json',st)
  return st
 def start(req):
  JOBS.mkdir(parents=True,exist_ok=True);p=folder(req);p.mkdir(exist_ok=True)
@@ -394,6 +406,7 @@ def stop(req):
  return {'stopped':stopped}
 
 # ---- 마법봉 우선 (검수 화면 마법봉이 GPU 메모리가 모자랄 때 worker_service가 부름) ----
+PREEMPT_STALE=90  # 이 시간(초)이 지나도 'preempting'이면 양보가 도중에 끊긴 것으로 봅니다
 PREEMPT_MARK='마법봉에 GPU를 양보하려고 멈췄습니다. 마법봉을 다 쓰면 이어서 실행합니다(끝난 구간은 건너뜀).'
 def preempt(req):
  """GPU를 쥐고 실행 중인 작업 중 가장 늦게 시작한 것(잃는 계산이 가장 적은 것) 하나를 프로세스 트리째 끝내고

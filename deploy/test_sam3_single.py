@@ -207,6 +207,15 @@ class WandFirst(unittest.TestCase):
         os.environ['KAIST_SAM3_SLOTS'] = '1'
         self.addCleanup(os.environ.pop, 'KAIST_SAM3_SLOTS', None)
 
+    def test_mark_survives_a_probe(self):
+        import threading
+        for mark in (self.g.want_wand, self.g.wait_wand, self.g.mark_wand_loaded):
+            byte = {'want_wand': self.g.WANT_BYTE, 'wait_wand': self.g.WAND_WAIT_BYTE, 'mark_wand_loaded': self.g.WAND_ON_BYTE}[mark.__name__]
+            probe = self.g._try(self.lock, byte, sam=True)                       # 다른 작업이 표시를 확인하는 순간
+            threading.Timer(0.1, probe.close).start()
+            f = mark(self.lock)
+            self.assertIsNotNone(f, mark.__name__); f.close()
+
     def test_new_gpu_work_waits_for_wand(self):
         hold = self.g.wait_wand(self.lock)
         self.assertTrue(hold and self.g.wand_waiting(self.lock))
@@ -289,6 +298,20 @@ class WandPreempt(unittest.TestCase):
                 return st
             time.sleep(0.3)
         self.fail('state not reached: ' + json.dumps(st))
+
+    def test_interrupted_preempt_recovers(self):
+        req = {'stage': 'track', 'episode': 'ep_a', 'run_id': 'r1', 'sam_prompt': '', 'sam_scene': '2d', 'sam_confirmed': False}
+        self.act('start', req)
+        st = self.wait(req, lambda s: s['state'] == 'running' and s.get('gpu_slot') is not None)
+        path = next(p for p in (self.tmp / 'worker/jobs').iterdir() if (p / 'status.json').exists()) / 'status.json'
+        path.write_text(json.dumps({**st, 'state': 'preempting', 'progress': {'updated': time.time()}}))
+        self.assertEqual(self.act('status', req)['state'], 'preempting')           # 양보하는 중
+        old = {**st, 'state': 'preempting', 'progress': {'updated': time.time() - 600}}
+        path.write_text(json.dumps(old))
+        self.assertEqual(self.act('status', req)['state'], 'running')              # 프로세스가 살아 있음
+        self.act('stop', {'run_id': 'r1', 'episode': 'ep_a'})
+        path.write_text(json.dumps(old))
+        self.assertEqual(self.act('status', req)['state'], 'not_started')          # 끝났음 → 다시 시작할 수 있음
 
     def test_preempt_and_restart(self):
         old = {'stage': 'track', 'episode': 'ep_a', 'run_id': 'r1', 'sam_prompt': '', 'sam_scene': '2d', 'sam_confirmed': False}

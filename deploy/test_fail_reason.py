@@ -232,14 +232,16 @@ class ListTests(unittest.TestCase):
             stage = (k.get('json') or {}).get('stage')
             return dict(self.state) if stage == 'reconstruct' else {'state': 'success' if stage == 'prepare_reconstruction' and self.state['state'] == 'failed' else 'not_started'}
         for obj, name, value in [(ui, 'UI_PASSWORD_FILE', ''), (ui, 'ALLOWED_HOSTS', {'testserver'}), (ui, 'WORK_DIR', str(self.tmp)), (fleet, 'CONTROL', self.tmp / 'control'),
-                                 (ui, 'mano_ready_runs', lambda: iter([self.run])), (ui, 'batch_history', lambda: {'day_a': 'success'}), (ui, 'call', call),
+                                 (ui, 'mano_ready_runs', lambda: iter([self.run])), (ui, 'batch_history', lambda: {'day_a': 'success'}), (ui, 'call', call), (ui, '_worker_call', call),
                                  (ui, 'local_api', lambda *a, **k: self.run), (ui, '_fail_cache', {}), (ui, '_fail_seen', {}), (ui, '_mano_progress_cache', {}), (ui, '_recon_seen', {}), (ui, 'RECON_DONE', set()), (ui, 'MANO_DONE', set()), (ui, 'BATCH_OF', {}), (ui, 'active_dags', lambda: [('gpu_4090_a', 'day', 'day_dag')]),
                                  (ui, 'finished_tasks', lambda *a: []), (ui, 'deferred_runs', lambda: {}), (ui, 'all_review_items', lambda *a: [])]:
             p = patch.object(obj, name, value); p.start(); self.addCleanup(p.stop)
-        ui.mano_excluded(fresh=True)
+        ui.mano_excluded(fresh=True); ui.forget_status_view()
         with access.db() as c: c.execute('INSERT INTO episode_owners VALUES(?,?)', (EP, 'PC1'))
         self.client = TestClient(ui.app); self.addCleanup(self.client.close)
         self.access = access; self.login('PC1'); self.h = {'Origin': 'http://testserver', 'X-Platform-CSRF': ui.CSRF}
+
+    def forget(self): self.ui._mano_progress_cache.clear(); self.ui.forget_status_view()
 
     def login(self, name): self.client.cookies.set('kaist_session', self.access.login(name, 'operator'))
 
@@ -251,18 +253,18 @@ class ListTests(unittest.TestCase):
         self.assertEqual(logs(), 1); calls = len(self.calls)
         self.client.get('/api/pc1/mano', headers=self.h)
         self.assertEqual(len(self.calls), calls)            # 진행 표시가 기억하는 동안은 Worker에 전혀 묻지 않음
-        self.ui._mano_progress_cache.clear(); self.client.get('/api/pc1/mano', headers=self.h)
+        self.forget(); self.client.get('/api/pc1/mano', headers=self.h)
         self.assertEqual(logs(), 1)                         # 같은 실패면 로그를 다시 읽지 않음
-        self.state['finished'] = 200.0; self.ui._mano_progress_cache.clear(); self.client.get('/api/pc1/mano', headers=self.h)
+        self.state['finished'] = 200.0; self.forget(); self.client.get('/api/pc1/mano', headers=self.h)
         self.assertEqual(logs(), 2)                         # 다시 실행해 또 실패하면 새로 읽음
 
     def test_recent_jobs_row(self):
         job = lambda: next(j for j in self.client.get('/api/jobs', params={'summary': '1'}, headers=self.h).json() if j['episode'] == EP)
         with patch.object(self.ui, 'local_api', lambda *a, **k: {'dag_runs': [self.run]}), patch.object(self.ui, 'DIRECT_DAGS', {}):
             j = job(); self.assertEqual((j['mano_progress'], j['fail']['kind'], j['fail_removable']), ('3D 복원 · 실패', 'align_mesh', True)); self.assertNotIn('log', j['fail'])
-            self.ui._mano_progress_cache.clear()
+            self.forget()
             with patch.object(self.ui, 'batch_history', lambda: {'day_a': 'running'}): self.assertFalse(job()['fail_removable'])   # 일괄 실행 중
-            self.state = {'state': 'success'}; self.ui._mano_progress_cache.clear(); self.assertNotIn('fail', job())
+            self.state = {'state': 'success'}; self.forget(); self.assertNotIn('fail', job())
 
     def test_waiting_row_has_no_reason(self):
         self.state = {'state': 'not_started'}

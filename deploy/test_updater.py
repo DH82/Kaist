@@ -199,6 +199,24 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(self.tick()['state'], 'paused')
         self.assertEqual(self.calls, [('--build-only', '--no-gpu-check')])
 
+    def test_cancel_during_wait_loop_does_not_restart(self):
+        self.commit('worker/app/a.py', '1'); self.request(); self.job('running')
+        def cancel(_):   # 15초 쉬는 사이 관리자가 취소하고, 마침 작업도 끝남
+            with patch.object(fleet, 'CONTROL', self.nas / 'control'):
+                fleet.update_cancel('pc2')
+            self.job('success')
+        with patch.object(us, 'IDLE_POLL_FOR', 60), patch.object(us.time, 'sleep', cancel):
+            self.assertEqual(self.tick()['state'], 'paused')
+        self.assertEqual(self.calls, [('--build-only', '--no-gpu-check')])
+
+    def test_code_already_pulled_by_hand_is_still_deployed(self):
+        self.commit('code/platform/a.py', '1'); sh(self.pc, 'git', 'pull', '-q')
+        self.request()
+        st = self.tick()
+        self.assertEqual(st['state'], 'done')
+        self.assertEqual(self.calls, [('--build-only', '--no-gpu-check', '--services', 'ui'), ('--skip-build', '--services', 'ui')])
+        self.assertEqual(st['deployed'], self.head())
+
     def test_up_to_date_request_finishes_without_restart(self):
         self.request()
         st = self.tick()

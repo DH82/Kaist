@@ -33,9 +33,10 @@ class ManoRemoveTests(unittest.TestCase):
         _p = patch.object(fleet, 'CONTROL', Path(_ctl.name) / 'control'); _p.start(); self.addCleanup(_p.stop)
         for name, value in [('UI_PASSWORD_FILE', ''), ('ALLOWED_HOSTS', {'testserver'})]:
             p = patch.object(ui, name, value); p.start(); self.addCleanup(p.stop)
-        for name, fn in [('local_api', lambda *a, **k: BATCH), ('call', call), ('worker_action', action),
+        for name, fn in [('local_api', lambda *a, **k: BATCH), ('call', call), ('_worker_call', call), ('worker_action', action),
                          ('airflow_runs', lambda dag, **k: [BATCH])]:
             p = patch.object(ui, name, side_effect=fn); p.start(); self.addCleanup(p.stop)
+        ui.forget_status_view(); ui._mano_progress_cache.clear()
         with access.db() as c:
             for s in SRC:
                 c.execute('INSERT INTO episode_owners VALUES(?,?)', (s['conf']['episode_id'], 'PC1'))

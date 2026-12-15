@@ -499,6 +499,30 @@ class Updater:
         self.save_local(last=dict(last, resolved=time.time()))
         log('지난 실패 해소됨: 이미 GitHub 최신이고 직접 고친 파일이 없습니다')
 
+    def cancelled(self, req):
+        """기다리는 사이 관리자가 이 요청(NAS request.json)을 취소했는지. NAS를 읽을 수 없으면 취소로 보지 않습니다."""
+        if not req.get('id') or str(req['id']).startswith(('auto_', 'manual_')):
+            return False   # request.json 없이 시작한 업데이트
+        try:
+            return 'request.json' not in os.listdir(self.dir)
+        except OSError:
+            return False
+
+    def paused(self):
+        prev = self.local.get('prev')
+        running = f'실행 중 {prev[:7]} / ' if prev else ''
+        return self.report('paused', f"요청 취소로 재시작 보류 · {running}받아 둔 코드 {git('rev-parse', '--short', 'HEAD')}")
+
+    def undeployed(self, head):
+        """받은 변경은 없지만 실행 중인 이미지가 지금 코드와 다를 때(이 PC에서 직접 pull·commit) 바뀐 파일 목록."""
+        deployed = self.local.get('deployed')
+        if not deployed or deployed == head:
+            return []
+        try:
+            return git('diff', '--name-only', deployed, head).splitlines()
+        except RuntimeError:
+            return ['compose.yaml']   # 배포된 커밋을 찾을 수 없음 → 전체 반영
+
     def tick(self, now=False, auto=False):
         fetch_error = self.fetch()
         req = self.request()
@@ -516,7 +540,7 @@ class Updater:
             return self.report('idle', fetch_error or '')
         if not req:
             # 대기 중에 관리자가 요청을 취소함 → 재시작 보류. 다시 요청하면 받아 둔 코드·이미지로 이어서 진행합니다.
-            return self.report('paused', f"요청 취소로 재시작 보류 · 실행 중 {self.local['prev'][:7]} / 받아 둔 코드 {git('rev-parse', '--short', 'HEAD')}")
+            return self.paused()
         self.begin_run(req)
         if fetch_error and not in_progress:
             self.set_phase('fetch')
@@ -542,6 +566,8 @@ class Updater:
         head = git('rev-parse', 'HEAD')
         prev = self.local.get('prev')
         changed = self.local.get('changed') or []
+        if not changed:
+            changed = self.undeployed(head)
         return self.native(req, prev, changed) if self.mode == 'native' else self.docker(req, prev, head, changed)
 
     def native(self, req, prev, changed):
@@ -592,6 +618,8 @@ class Updater:
                     break
                 self.report('waiting', '빌드 완료 · 이 PC가 쉬면 ' + ('GPU 점검 후 ' if scope == 'full' else '') + '재시작합니다: ' + ' · '.join(reasons))
                 time.sleep(IDLE_POLL)
+                if self.cancelled(req):
+                    return self.paused()
                 req = self.request() or req
             if reasons:
                 return self.report('waiting', '빌드 완료 · 이 PC가 쉬면 ' + ('GPU 점검 후 ' if scope == 'full' else '') + '재시작합니다: ' + ' · '.join(reasons))

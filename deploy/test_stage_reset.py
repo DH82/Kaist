@@ -110,6 +110,14 @@ class StageResetTests(unittest.TestCase):
             self.reset('hands')
         self.assertTrue((self.w.project / '06_reconstruction' / EP / 'hands').is_dir())   # 아무것도 옮기지 않음
 
+    def test_seed_tracker_change_is_drift(self):
+        pin = dict(self.w.identity, sam_request={**self.w.identity['sam_request'], 'seed_tracker_sha256': 'old'})
+        new, names = stage_reset.code_drift(self.w.cfg, pin)
+        self.assertEqual(names, ['sam_seed_frame.py'])
+        self.assertEqual(new['sam_request']['seed_tracker_sha256'], rt.digest(rt.SEED_TRACKER))
+        with patch.object(rt, 'equivalent_code', return_value=True):              # 결과 동일 변경은 차이가 아님
+            self.assertEqual(stage_reset.code_drift(self.w.cfg, pin), ({}, []))
+
     def test_code_change_full_reset_repins(self):
         (self.w.scripts / '18_fit_hands.py').write_text('# v2\n')
         rec = self.reset('prepare_raw')

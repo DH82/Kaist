@@ -53,9 +53,13 @@ class ContinuousQueueTests(unittest.TestCase):
             self.add(ep, run=run)
         self.add('ep_old', run='r_gone', age=3 * 86400)
         self.add('ep_wait', state='waiting')
-        self.assertTrue(self.settle())
+        self.assertFalse(self.settle())     # SAM3 1개만 실행 중: 다음 RAW를 미리 준비할 수 있음(CONT_AHEAD=2)
         self.assertEqual(self.states(), {'ep_sam': 'started', 'ep_review': 'done', 'ep_success': 'done', 'ep_failed': 'done',
                                          'ep_failing': 'done', 'ep_old': 'done', 'ep_wait': 'waiting'})
+        # 이미 다음 실행을 준비 중이면 더 시작하지 않습니다.
+        self.runs['r_next'] = ('running', {'prepare_raw': 'running'}); self.add('ep_next', run='r_next')
+        self.assertTrue(self.settle())
+        self.runs['r_next'] = ('success', {})
         # SAM3가 끝나면 다음 실행을 시작할 수 있고, 목록에서도 내려갑니다.
         self.runs['r_sam'] = ('running', {**done, 'mask_approved': 'up_for_reschedule'})
         self.assertFalse(self.settle())

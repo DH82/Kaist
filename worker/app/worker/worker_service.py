@@ -406,12 +406,12 @@ async def wand_track_start(dag_id:str,episode:str,request:Request,user:GetUserDe
     n=source['frames'];a=max(0,min(a,n-1));b=max(0,min(b,n-1))
     if a>b:a,b=b,a
     if not a<=frame<=b:raise HTTPException(400,'클릭한 프레임이 적용 구간 안에 있어야 합니다.')
+    cfg=json.loads(config_for(dag_id).read_text())   # 작업을 등록하기 전에 읽습니다(실패해도 '진행 중' 작업이 남지 않게)
     with _track_lock:
         if any(j['state'] in ('tracking','applying') for j in TRACK_JOBS.values()):raise HTTPException(409,'다른 추적 일괄 교체가 진행 중입니다. 끝난 뒤 다시 시도하세요.')
         job_id=uuid.uuid4().hex[:16];out=TRACK_ROOT/job_id;TRACK_ROOT.mkdir(exist_ok=True)
         job={'id':job_id,'episode':episode,'cam':cam,'obj':obj,'frames':[a,b],'start':frame,'state':'tracking','created':time.time(),'out':str(out)}
         TRACK_JOBS[job_id]=job
-    cfg=json.loads(config_for(dag_id).read_text())
     req={'type':'track','color_dir':source['color_dir'],'start':frame,'from':a,'to':b,'fps':source.get('fps',30),
          'points':points,'text':text,'threshold':threshold,'out':str(out)}
     apply={'cam':cam,'obj':obj,'from':a,'to':b,'start':frame,'dir':str(out),'points':points,'text':text,'operator':user.get_name()}
