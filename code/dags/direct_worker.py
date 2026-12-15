@@ -84,6 +84,7 @@ def request_for(stage,run_id,params):
  return req
 
 POKE_WAIT_SECONDS=8  # 한 번 확인할 때 짧은 작업의 완료를 기다리는 최대 시간
+QUEUED_WAIT_SECONDS=2  # 그래도 Worker에서 순서를 기다리는 중(queued)이면 이만큼만: 기다리는 실행이 많을 때 Airflow 풀 자리를 오래 쥐지 않게
 
 def poll(stage,worker_id=DEFAULT_WORKER,**ctx):
  worker(worker_id)
@@ -92,8 +93,8 @@ def poll(stage,worker_id=DEFAULT_WORKER,**ctx):
  result=call('POST','/worker/jobs/start',json=req,worker_id=worker_id)
  # 승인 확인처럼 몇 초면 끝나는 작업은 이번 확인 안에서 결과를 기다려, 다음 확인 주기까지 기다리지 않고 바로 넘어갑니다.
  import time
- deadline=time.monotonic()+POKE_WAIT_SECONDS
- while result['state'] in ('queued','running') and time.monotonic()<deadline:
+ began=time.monotonic()
+ while time.monotonic()-began<{'queued':QUEUED_WAIT_SECONDS,'running':POKE_WAIT_SECONDS}.get(result['state'],0):
   time.sleep(1);result=call('POST','/worker/jobs/status',json=req,worker_id=worker_id)
  if result['state'] in ('failed','interrupted'):
   log=call('POST','/worker/log',json=req,worker_id=worker_id)['log'];print(log)

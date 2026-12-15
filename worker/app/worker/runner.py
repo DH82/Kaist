@@ -170,7 +170,7 @@ def status(p):
   try:alive=bool(pid and str(p).encode() in (Path('/proc')/str(pid)/'cmdline').read_bytes())
   except (OSError,ValueError):alive=False
   if alive:st={**st,'state':'running'}
-  else:st={'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,'log':str(p/'job.log'),
+  else:st={'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,'queued_at':st.get('queued_at') or st.get('created'),'log':str(p/'job.log'),
            'progress':{'label':PREEMPT_MARK,'updated':time.time()}}
   write(p/'status.json',st)
  return st
@@ -182,7 +182,10 @@ def start(req):
   st=status(p)
   # Waiting is an unsatisfied review condition (exit 75), not an approval.
   if st['state'] not in ('not_started','waiting'):return st
-  write(p/'request.json',req);write(p/'status.json',{'state':'queued','stage':req['stage'],'created':time.time(),'log':str(p/'job.log')})
+  now=time.time()
+  # queued_at: 기다리는 줄에서의 순서(gpu_slots.Line). 마법봉에 양보하고 다시 시작하는 작업은 원래 순서를 지킵니다.
+  since=(st.get('queued_at') if st.get('preempted_by_wand') else None) or now
+  write(p/'request.json',req);write(p/'status.json',{'state':'queued','stage':req['stage'],'created':now,'queued_at':since,'log':str(p/'job.log')})
   with (p/'job.log').open('ab') as log:
    proc=subprocess.Popen(['/usr/bin/python3',str(__file__),'run',str(p)],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
   (p/'pid').write_text(str(proc.pid))
@@ -228,33 +231,38 @@ def rewind(req):
 def run(p):
  req=json.loads((p/'request.json').read_text());initial=status(p)
  try:
-  # GPU 슬롯(기본 2개) 중 빈 곳을 기다렸다가 잡습니다. 3번째 작업부터는 queued로 대기합니다.
+  # GPU 슬롯(기본 2개) 중 빈 곳을 기다렸다가 잡습니다. 3번째 작업부터는 queued로 대기하며, 먼저 온 순서대로 시작합니다(gpu_slots.Line).
   # GPU를 쓰지 않는 단계(NO_GPU_STAGES)는 슬롯 없이 바로 실행합니다(gpu_slot=None).
   import contextlib
   # SAM3는 RTX 4090에서 한 번에 1개만 실행합니다(gpu_slots.acquire_sam). 순서를 GPU 슬롯보다 먼저 잡으므로
   # 기다리는 SAM3가 슬롯을 차지하지 않고, 다른 단계는 남은 슬롯에서 SAM3와 함께 실행됩니다.
-  sam_lock=sam_run=None
+  sam_lock=sam_run=None;since=initial.get('queued_at') or initial.get('created')
   if req['stage'] in NO_GPU_STAGES:lock,slot=None,None
   elif req['stage'] in CPU_SLOT_STAGES:
-   from gpu_slots import acquire_cpu
-   lock,slot=acquire_cpu(ROOT/'gpu_4090_a.lock'),None
+   from gpu_slots import Line,acquire_cpu
+   with Line(ROOT/'gpu_4090_a.lock','cpu',since,req['stage']) as line:
+    line.wait();lock,slot=acquire_cpu(ROOT/'gpu_4090_a.lock'),None
   else:
-   from gpu_slots import acquire,acquire_sam,mark_sam_queued,mark_sam_running,mark_track_queued
+   from gpu_slots import Line,acquire,acquire_sam,mark_sam_queued,mark_sam_running,mark_track_queued
    if req['stage']=='sam3':
     try:uuid=json.loads(CONFIG.read_text()).get('gpu_uuid')
     except (OSError,ValueError):uuid=None
     # 기다리는 동안 'SAM3 대기' 표시를 켜 둡니다 → 추적·3D 단계가 마지막 GPU 자리를 SAM3에 양보(gpu_slots.acquire 설명)
     queued=mark_sam_queued(ROOT/'gpu_4090_a.lock')
     try:
-     sam_lock=acquire_sam(ROOT/'gpu_4090_a.lock',uuid,waiting=lambda:print('다른 SAM3 작업이 끝나기를 기다립니다(이 GPU는 SAM3를 한 번에 1개만 실행).',flush=True))
-     lock,slot=acquire(ROOT/'gpu_4090_a.lock',stage='sam3')
-     sam_run=mark_sam_running(ROOT/'gpu_4090_a.lock')
+     with Line(ROOT/'gpu_4090_a.lock','sam',since,'sam3') as line:
+      line.wait()
+      sam_lock=acquire_sam(ROOT/'gpu_4090_a.lock',uuid,waiting=lambda:print('다른 SAM3 작업이 끝나기를 기다립니다(이 GPU는 SAM3를 한 번에 1개만 실행).',flush=True))
+      lock,slot=acquire(ROOT/'gpu_4090_a.lock',stage='sam3')
+      sam_run=mark_sam_running(ROOT/'gpu_4090_a.lock')
     finally:
      if queued:queued.close()
    else:
     # 추적 우선 모드: 추적이 기다리는 동안 '추적 대기' 표시를 켜 다른 GPU 단계가 빈 자리를 추적에 넘기게 합니다(gpu_slots.acquire).
     track_q=mark_track_queued(ROOT/'gpu_4090_a.lock') if req['stage']=='track' else None
-    try:lock,slot=acquire(ROOT/'gpu_4090_a.lock',yield_to_sam=True,stage=req['stage'])
+    try:
+     with Line(ROOT/'gpu_4090_a.lock','gpu',since,req['stage']) as line:
+      line.wait();lock,slot=acquire(ROOT/'gpu_4090_a.lock',yield_to_sam=True,stage=req['stage'])
     finally:
      if track_q:track_q.close()
   with sam_lock or contextlib.nullcontext(),lock or contextlib.nullcontext(),sam_run or contextlib.nullcontext():
@@ -446,7 +454,7 @@ def preempt(req):
    archive=p/'attempts'/uuid.uuid4().hex;archive.mkdir(parents=True)
    for name in ('request.json','status.json','job.log','pid'):
     if (p/name).exists():shutil.copy2(p/name,archive/name)
-   write(p/'status.json',{'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,
+   write(p/'status.json',{'state':'not_started','stage':st.get('stage'),'retry_prepared':time.time(),'preempted_by_wand':True,'queued_at':st.get('queued_at') or st.get('created'),
                           'previous_attempt':str(archive),'log':str(p/'job.log'),'progress':{'label':PREEMPT_MARK,'updated':time.time()}})
    r=json.loads((p/'request.json').read_text())
    return {'preempted':{'stage':st.get('stage'),'episode':r.get('episode'),'run_id':r.get('run_id')}}

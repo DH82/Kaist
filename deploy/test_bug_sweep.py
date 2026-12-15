@@ -65,24 +65,6 @@ class UiTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail('시간 안에 끝나지 않음')
 
-    QUEUED = {'queued': True, 'already': True, 'id': 3, 'position': 2, 'raw_episode': 'ep_q', 'kind': 'launch'}
-
-    def test_batch_prep_continues_past_queued_episode(self):
-        def launch(data, req):
-            return self.QUEUED if data.episode_id == 'ep_q' else {'episode': data.episode_id, 'run_id': 'r_' + data.episode_id, 'dag_id': 'd'}
-        self.patch(self.ui, 'launch', launch)
-        r = self.client.post('/api/run/batch-prep', headers=self.h, json={'episodes': ['ep_a', 'ep_q', 'ep_z']})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual([x['raw'] for x in r.json()['started']], ['ep_a', 'ep_z'])
-        self.assertEqual([x['episode'] for x in r.json()['failed']], ['ep_q']); self.assertIn('대기열', r.json()['failed'][0]['error'])
-
-    def test_remote_run_accepts_queued_result(self):
-        seen = []
-        self.patch(self.ui, 'launch', lambda *a: self.QUEUED)
-        self.patch(self.fleet, 'raw_taken_elsewhere', lambda: {}); self.patch(self.ui, 'task_update', lambda i, **k: seen.append(k))
-        self.ui.fleet_run_raw({'id': 't'}, {'episode': 'ep_q', 'sam_prompt': 'towel'})
-        self.assertEqual(seen[0]['state'], 'done'); self.assertIn('대기열 2번째', seen[0]['message'])
-
     def test_force_stop_in_batch_includes_3d_stages(self):
         calls = []
         src = {'run_id': 'r1', 'conf': {'episode_id': 'ep_a'}}

@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime,timezone
 sys.path.insert(0,str(Path(__file__).parent))
 from direct_worker import poll, poll_mano_batch
-from workers import dag_entries,worker,DEFAULT_WORKER,BATCH_DAG,MAX_PARALLEL_RUNS,MAX_OPEN_RUNS,POOL_SLOTS
+from workers import dag_entries,worker,DEFAULT_WORKER,BATCH_DAG,MAX_OPEN_RUNS,POOL_SLOTS
 from airflow.sdk import DAG,Param
 from airflow.providers.standard.sensors.python import PythonSensor
 
@@ -48,8 +48,7 @@ for worker_id,mode,dag_id in dag_entries():
             if previous:previous >> task
             previous=task
     globals()[dag_id]=dag
-# PC마다 에피소드 최대 MAX_PARALLEL_RUNS(2)개가 동시에 진행되고, 그 이상은 대기합니다.
-# Sensor는 원격 GPU를 직접 점유하지 않으므로 실제 GPU 동시 연산 수 제한은 각 PC Worker의 GPU 슬롯(gpu_slots.py)이 담당합니다.
+# 실행은 누르는 즉시 시작합니다. Sensor는 원격 GPU를 직접 점유하지 않으므로 실제 동시 연산 수와 순서(선착순)는 각 PC Worker의 자리(gpu_slots.py)가 정합니다.
 
 # 3D 복원 일괄 실행: 낮 실행(추적 검수까지 끝남)을 선택한 순서로 3D 복원 → MANO → 저장까지 이어갑니다.
 with DAG(BATCH_DAG, schedule=None, catchup=False, max_active_runs=1,

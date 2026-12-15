@@ -57,7 +57,7 @@ class ContinuousFreeTests(unittest.TestCase):
         # 차례가 되면 넣은 작업자로 시작합니다.
         launched = []
         with patch.object(ui, 'update_block', lambda: None), \
-             patch.object(ui, '_launch', lambda data, req, bypass_limit=False: launched.append(data.episode_id) or
+             patch.object(ui, '_launch', lambda data, req, from_cont=False: launched.append(data.episode_id) or
                           {'run_id': 'r1', 'dag_id': 'd', 'episode': data.episode_id}):
             ui.cont_tick()
         self.assertEqual(launched, [FREE])

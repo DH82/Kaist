@@ -1,6 +1,6 @@
 // 목록 항목 관리 (내 작업 현황 · 내 작업 결과물 · 내 검수 공용)
 //  ⇪ NAS에 올리기: 지금 GPU PC 작업 폴더에 있는 이 에피소드 파일을 NAS work/<pc>에 같은 구조로 올립니다.
-//  ■ 강제 종료: 대기·실행 중인 실행을 끝내 동시 실행(최대 2개) 자리를 비웁니다. 나중에 '실패 단계 다시 실행'으로 이어갈 수 있습니다.
+//  ■ 강제 종료: 대기·실행 중인 실행을 끝냅니다. 나중에 '실패 단계 다시 실행'으로 이어갈 수 있습니다.
 //  🗑 목록에서 삭제: 목록에서만 숨깁니다. 결과 파일·실행 기록은 지우지 않으며 '숨긴 항목 보기'에서 되돌릴 수 있습니다.
 const hiddenKeys={jobs:new Set(),outputs:new Set(),review:new Set()};
 const showHidden={jobs:false,outputs:false,review:false};
@@ -19,7 +19,7 @@ function episodeActionsHtml(o){
  const uploading=uploadState.get(o.episode)==='running';
  let html='<span class="epActions">';
  html+=a('upload',uploading?'⇪ 업로드 중…':'⇪ NAS에 올리기','지금 작업 폴더의 파일을 NAS에 올립니다',uploading?' disabled':'');
- if(o.active!==false)html+=a('stop','■ 강제 종료','대기·실행 중인 작업을 끝내 동시 실행 자리를 비웁니다');
+ if(o.active!==false)html+=a('stop','■ 강제 종료','대기·실행 중인 작업을 끝냅니다');
  html+=o.hidden?a('unhide','↺ 목록에 다시 표시','숨긴 항목을 목록에 다시 표시합니다'):a('hide','🗑 목록에서 삭제','목록에서만 숨깁니다 (파일·기록은 유지)');
  return html+'</span>';
 }
@@ -48,7 +48,7 @@ function bindEpisodeActions(container,onChange){
     if(st.state==='running'){uploadState.set(ep,'running');notice(ep+' NAS 업로드를 시작했습니다. 끝나면 알려 드립니다.');onChange&&onChange();pollUpload(ep,onChange)}
     else notice(ep+' NAS 업로드: '+(st.error||st.state),st.state==='failed');
    }else if(d.ea==='stop'){
-    if(!await uiConfirm(ep+'\n\n대기·실행 중인 작업을 강제 종료합니다.\n동시 실행 자리가 비워지고, 진행 중이던 단계는 "실패 단계 다시 실행"으로 나중에 이어갈 수 있습니다.\n\n종료할까요?'))return;
+    if(!await uiConfirm(ep+'\n\n대기·실행 중인 작업을 강제 종료합니다.\n진행 중이던 단계는 "실패 단계 다시 실행"으로 나중에 이어갈 수 있습니다.\n\n종료할까요?'))return;
     epActionBusy.add(id);b.disabled=true;b.textContent='종료 중…';
     const r=await api('/api/episodes/stop',{method:'POST',body:JSON.stringify({episode:ep,dag_id:d.dag,run_id:d.run})});
     notice(ep+' 강제 종료 완료'+(r.stages.length?' · 종료한 단계: '+r.stages.map(s=>(typeof taskName!=='undefined'&&taskName[s])||s).join(', '):''));

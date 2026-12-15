@@ -21,6 +21,9 @@ SAM3 2개가 도는 중에 마법봉을 누르면 '마법봉 대기' 표시(WANT
 
 추적 우선 모드(UI 사이드바 '지금 진행 중'에서 켬, worker/track_priority.json): 기다리는 추적이 SAM3·3D 복원·MANO보다 먼저
 GPU 자리를 잡고, 추적은 GPU 자리 밖의 추적 전용 자리까지 써서 모두 설정한 개수(기본 3개)까지 함께 돕니다(acquire 설명).
+
+순서(선착순): UI는 실행을 붙잡아 두지 않고 모두 바로 시작하므로, 기다리는 순서는 여기서 정합니다. 같은 자리를 기다리는 작업은
+줄(Line: cpu·sam·gpu)에 서고 먼저 온 작업부터 잡습니다. SAM3 양보·마법봉 우선·추적 우선은 그대로 순서보다 앞섭니다.
 """
 import errno,fcntl,json,os,struct,subprocess,time
 from pathlib import Path
@@ -147,6 +150,48 @@ def acquire(path,block=True,poll=3.0,yield_to_sam=False,grace=10.0,stage=None):
         if not yielded:last_since=None
         if not block:return None,None
         time.sleep(1.0 if yielded else poll)
+LINE_DIR='gpu_line'
+class Line:
+    """선착순 줄. 기다리는 작업마다 파일 하나(이름 = 줄-온 시각-단계-pid)를 flock으로 쥐고, 앞 번호가 모두 빠지면 차례입니다.
+    작업이 죽으면 잠금이 풀리므로 남은 파일은 다음 확인 때 치웁니다. 폴더를 쓸 수 없으면 순서 없이 진행합니다(예전 방식)."""
+    def __init__(self,path,name,since=None,stage=''):
+        self.lock=path;self.name=name;self.stage=stage;self.f=None
+        self.dir=Path(path).with_name(LINE_DIR)
+        self.me=f'{name}-{int((since or time.time())*1000):015d}-{stage}-{os.getpid()}'
+        try:
+            self.dir.mkdir(exist_ok=True)
+            # 잠근 뒤에 이름을 붙입니다: 잠그기 전 파일을 다른 작업이 '죽은 작업'으로 보고 지우지 않게.
+            tmp=self.dir/('.'+self.me);self.f=tmp.open('w')
+            fcntl.flock(self.f,fcntl.LOCK_EX);os.replace(tmp,self.dir/self.me)
+        except OSError:self.close()
+    def ahead(self):
+        """나보다 먼저 온, 아직 기다리는 작업 수. 추적 우선 모드의 추적은 다른 추적만 셉니다(다른 단계는 추적에 자리를 넘기고 기다리므로)."""
+        if self.f is None:return 0
+        only_track=self.stage=='track' and track_priority(self.lock)['on'];n=0
+        try:names=sorted(x.name for x in self.dir.iterdir() if x.name.startswith(self.name+'-') and x.name<self.me)
+        except OSError:return 0
+        for name in names:
+            if only_track and name.split('-')[2]!='track':continue
+            try:
+                with (self.dir/name).open() as g:
+                    try:fcntl.flock(g,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                    except BlockingIOError:n+=1;continue
+                    (self.dir/name).unlink(missing_ok=True)
+            except OSError:continue
+        return n
+    def wait(self,poll=0.5):
+        told=False
+        while n:=self.ahead():
+            if not told:print(f'먼저 온 작업 {n}개 뒤에서 순서를 기다립니다.',flush=True);told=True
+            time.sleep(poll)
+        return self
+    def close(self):
+        if self.f is None:return
+        try:(self.dir/self.me).unlink(missing_ok=True)
+        except OSError:pass
+        self.f.close();self.f=None
+    def __enter__(self):return self
+    def __exit__(self,*a):self.close()
 def cpu_slot_count():
     try:return max(1,int(os.environ.get('KAIST_CPU_SLOTS','2')))
     except ValueError:return 2

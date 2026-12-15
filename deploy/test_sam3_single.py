@@ -77,6 +77,32 @@ class Sam3Single(unittest.TestCase):
         logs = [p.read_text() for p in (self.tmp / 'worker/jobs').glob('*/job.log')]
         self.assertEqual(sum('다른 SAM3 작업이 끝나기를 기다립니다' in t for t in logs), 1)
 
+    def test_waiting_jobs_start_in_arrival_order(self):
+        """선착순: 같은 자리를 기다리는 작업은 먼저 온 것부터 시작합니다(SAM3 1자리, 전처리 2자리)."""
+        self.env['KAIST_CPU_SLOTS'] = '1'
+        eps = ['ep_' + x for x in 'dbeac']
+        for ep in eps:
+            for stage in ('sam3', 'prepare_raw'): self.act('start', self.req(stage, ep))
+            time.sleep(0.3)
+        self.finish([(s, e) for s in ('sam3', 'prepare_raw') for e in eps], 60)
+        s = self.spans()
+        for stage in ('sam3', 'prepare_raw'):
+            self.assertEqual(sorted(eps, key=lambda e: s[stage, e][0]), eps)
+        self.assertEqual(list((self.tmp / 'worker/gpu_line').iterdir()), [])   # 줄 파일은 남지 않음
+
+    def test_line_rules(self):
+        g = self.slots(); lock = self.tmp / 'worker/gpu.lock'
+        dead = g.Line(lock, 'gpu', 1, 'hands'); dead.f.close()                  # 죽은 작업: 파일만 남고 잠금은 풀림
+        hands = g.Line(lock, 'gpu', 2, 'hands'); track = g.Line(lock, 'gpu', 3, 'track'); sam = g.Line(lock, 'sam', 4, 'sam3')
+        self.assertEqual((hands.ahead(), track.ahead(), sam.ahead()), (0, 1, 0))
+        self.assertFalse((dead.dir / dead.me).exists())
+        g.save_track_priority(lock, True, 3)                                    # 추적 우선: 추적은 추적끼리만 순서를 지킴
+        self.assertEqual(track.ahead(), 0)
+        g.save_track_priority(lock, False, 3)
+        resumed = g.Line(lock, 'gpu', 1.5, 'track')                             # 마법봉에 양보했던 작업은 원래 순서로
+        self.assertEqual((resumed.ahead(), hands.ahead()), (0, 1))
+        for x in (hands, track, sam, resumed): x.close()
+
     def test_no_limit_runs_two_sam3_together(self):
         self.env['KAIST_SAM3_SLOTS'] = '0'
         jobs = [('sam3', 'ep_a'), ('sam3', 'ep_b')]
