@@ -7,7 +7,8 @@ CONFIG=ROOT.parent/'config/gpu_4090_a.json'
 ADAPTER=ROOT.parent/'dags/kaist_runtime.py'
 # GPU를 쓰지 않는 단계: 검수·설정 확인, 결과 검사(파일 해시), 최종 저장·이관 받기(NAS 복사).
 # GPU 슬롯을 잡지 않으므로 SAM3·추적·3D 복원·MANO가 도는 동안에도 바로 실행됩니다.
-NO_GPU_STAGES={'adopt','sam_settings_ready','mask_approved','tracking_approved','validate','publish'}
+# preflight는 GPU 이름·모델 파일만 1초쯤 확인합니다. GPU 자리를 기다리면 에피소드마다 줄을 두 번 서게 되어(최대 61분 대기) 자리 없이 실행합니다.
+NO_GPU_STAGES={'adopt','sam_settings_ready','mask_approved','preflight','tracking_approved','validate','publish'}
 # RAW 전처리(복사·QC·동기화·준비: cv2·numpy만, GPU 안 씀)는 GPU 슬롯 대신 CPU 자리(gpu_slots.acquire_cpu, 기본 2개)를 씁니다.
 # 예전에는 GPU 슬롯을 잡아 추적·SAM3가 두 자리를 다 쓰는 동안 기다렸습니다(12-04 측정: 연속 모드 다음 RAW 전처리가 2~3분 대기).
 CPU_SLOT_STAGES={'prepare_raw'}

@@ -90,6 +90,13 @@ class Sam3Single(unittest.TestCase):
             self.assertEqual(sorted(eps, key=lambda e: s[stage, e][0]), eps)
         self.assertEqual(list((self.tmp / 'worker/gpu_line').iterdir()), [])   # 줄 파일은 남지 않음
 
+    def test_preflight_does_not_wait_for_gpu(self):
+        """추적 사전 검사는 GPU 자리가 모두 차 있어도 바로 끝납니다(에피소드마다 줄을 두 번 서지 않게)."""
+        g = self.slots(); lock = self.tmp / 'worker/gpu_4090_a.lock'
+        held = [g.acquire(lock)[0] for _ in range(g.slot_count())]
+        self.addCleanup(lambda: [f.close() for f in held])
+        self.act('start', self.req('preflight', 'ep_a')); self.finish([('preflight', 'ep_a')], 10)
+
     def test_line_rules(self):
         g = self.slots(); lock = self.tmp / 'worker/gpu.lock'
         dead = g.Line(lock, 'gpu', 1, 'hands'); dead.f.close()                  # 죽은 작업: 파일만 남고 잠금은 풀림
