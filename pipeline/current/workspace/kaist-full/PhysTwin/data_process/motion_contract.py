@@ -30,14 +30,18 @@ def frozen_motion_filter(points, vis, neighbor_dist=0.01, eligible=None):
         xyz = points[t, ids]
         if not np.isfinite(xyz).all():
             raise ValueError("Non-finite visible points in motion filter")
-        tree = cKDTree(xyz)
         motion = points[t+1, ids] - xyz
-        for local, j in enumerate(ids):
-            nb = np.asarray(tree.query_ball_point(xyz[local], neighbor_dist), dtype=int)
-            # Open3D radius search is strict; retain the original radius convention.
-            nb = nb[np.linalg.norm(xyz[nb]-xyz[local], axis=1) < neighbor_dist]
-            if len(nb) < 5 or (np.linalg.norm(motion[local]-motion[nb], axis=1) < neighbor_dist/2).sum() < .5*len(nb):
-                result[t,j] = False
+        # Every neighbour pair once (i < j). The search radius is padded, then the exact
+        # strict "< neighbor_dist" test is applied (Open3D radius search is strict).
+        i, j = cKDTree(xyz).query_pairs(neighbor_dist*(1+1e-9), output_type='ndarray').T
+        near = np.linalg.norm(xyz[i]-xyz[j], axis=1) < neighbor_dist
+        i, j = i[near], j[near]
+        agree = np.linalg.norm(motion[i]-motion[j], axis=1) < neighbor_dist/2
+        n = len(ids)
+        # 1 + ...: each point is its own neighbour and agrees with itself.
+        count = 1 + np.bincount(i, minlength=n) + np.bincount(j, minlength=n)
+        same = 1 + np.bincount(i[agree], minlength=n) + np.bincount(j[agree], minlength=n)
+        result[t, ids[(count < 5) | (same < .5*count)]] = False
     return result
 
 def validate_motion(data, prefix):

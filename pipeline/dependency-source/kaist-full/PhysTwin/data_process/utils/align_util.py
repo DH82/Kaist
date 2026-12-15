@@ -138,7 +138,8 @@ def sample_camera_poses(radius, num_samples, num_up_samples=4, device="cpu"):
     camera_poses = []
     phi = np.linspace(0, np.pi, num_samples)  # Elevation angle
     phi = phi[1:-1]  # Exclude poles
-    theta = np.linspace(0, 2 * np.pi, num_samples)  # Azimuthal angle
+    # Azimuthal angle; 2*pi is the same view as 0, so it is left out
+    theta = np.linspace(0, 2 * np.pi, num_samples)[:-1]
 
     # Generate different up vectors
     up_vectors = [np.array([0, 0, 1])]  # z-axis is up
@@ -219,7 +220,8 @@ def render_image(mesh, camera_poses, width=640, height=480, fov=1, device="cpu")
     extended_mesh = mesh.extend(num_poses).to(device)
     fragments = renderer.rasterizer(extended_mesh)
     depth = fragments.zbuf.squeeze().cpu().numpy()
-    rendered_images = renderer(mesh.extend(num_poses))
+    # Shade the fragments from above; calling renderer(...) would rasterize everything again
+    rendered_images = renderer.shader(fragments, extended_mesh)
     color = (rendered_images[..., :3].cpu().numpy() * 255).astype(np.uint8)
 
     return color, depth

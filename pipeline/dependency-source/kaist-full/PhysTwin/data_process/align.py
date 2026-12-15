@@ -22,6 +22,7 @@ from scipy.optimize import minimize
 from scipy.spatial import KDTree
 
 VIS = True
+RAY_BATCH = 512  # bounds the memory of one ray-casting call
 parser = ArgumentParser()
 parser.add_argument(
     "--base_path",
@@ -201,39 +202,36 @@ def get_matching_ray_registration(
     new_targets = []
     # trimesh used to do the ray-casting test
     mesh.vertices = np.asarray(vertices_cam)[trimesh_indices]
-    for index, vertex in enumerate(vertices_cam):
-        ray_origins = np.array([[0, 0, 0]])
-        ray_direction = vertex
-        ray_direction = ray_direction / np.linalg.norm(ray_direction)
-        ray_directions = np.array([ray_direction])
-        locations, _, _ = mesh.ray.intersects_location(
-            ray_origins=ray_origins, ray_directions=ray_directions, multiple_hits=False
+    vertex_distances = np.linalg.norm(vertices_cam, axis=1)
+    ray_directions = vertices_cam / vertex_distances[:, None]
+    # A vertex is hidden when the mesh is hit clearly before the vertex itself.
+    # Cast in batches: the same ray test as one call per vertex, without the per-call overhead.
+    visible = np.ones(len(vertices_cam), dtype=bool)
+    for start in range(0, len(vertices_cam), RAY_BATCH):
+        directions = ray_directions[start:start + RAY_BATCH]
+        locations, ray_ids, _ = mesh.ray.intersects_location(
+            ray_origins=np.zeros_like(directions),
+            ray_directions=directions,
+            multiple_hits=False,
         )
-
-        ignore_flag = False
-
         if len(locations) > 0:
-            first_intersection = locations[0]
-            vertex_distance = np.linalg.norm(vertex)
-            intersection_distance = np.linalg.norm(first_intersection)
-            if intersection_distance < vertex_distance - 1e-4:
-                # If the intersection point is not the vertex, it means the vertex is not visible from the camera viewpoint
-                ignore_flag = True
+            ids = start + ray_ids
+            hidden = np.linalg.norm(locations, axis=1) < vertex_distances[ids] - 1e-4
+            visible[ids[hidden]] = False
 
-        if ignore_flag:
-            continue
-        else:
-            # Select the closest point to the ray of the observation points as the matching point
-            indices = obs_kd.query_ball_point(vertex, 0.02)
-            line_distances = line_point_distance(vertex, obs_points_cam[indices])
-            # Get the closest point
-            if len(line_distances) > 0:
-                closest_index = np.argmin(line_distances)
-                target = np.dot(
-                    c2w, np.hstack((obs_points_cam[indices][closest_index], 1))
-                )
-                new_indices.append(index)
-                new_targets.append(target[:3])
+    for index in np.flatnonzero(visible):
+        vertex = vertices_cam[index]
+        # Select the closest point to the ray of the observation points as the matching point
+        indices = obs_kd.query_ball_point(vertex, 0.02)
+        line_distances = line_point_distance(vertex, obs_points_cam[indices])
+        # Get the closest point
+        if len(line_distances) > 0:
+            closest_index = np.argmin(line_distances)
+            target = np.dot(
+                c2w, np.hstack((obs_points_cam[indices][closest_index], 1))
+            )
+            new_indices.append(index)
+            new_targets.append(target[:3])
 
     new_indices = np.asarray(new_indices)
     new_targets = np.asarray(new_targets)
@@ -251,39 +249,28 @@ def deform_ARAP_ray_registration(
     mesh_points_indices,
     matching_points,
 ):
-    final_indices = []
-    final_targets = []
+    # vertex index -> target; the first target given to a vertex wins
+    final_targets = {}
     for index, target in zip(mesh_points_indices, matching_points):
-        if index not in final_indices:
-            final_indices.append(index)
-            final_targets.append(target)
+        final_targets.setdefault(int(index), target)
 
     for c2w, w2c in zip(c2ws, w2cs):
         new_indices, new_targets = get_matching_ray_registration(
             deform_kp_mesh_world, obs_points_world, mesh, trimesh_indices, c2w, w2c
         )
         for index, target in zip(new_indices, new_targets):
-            if index not in final_indices:
-                final_indices.append(index)
-                final_targets.append(target)
+            final_targets.setdefault(int(index), target)
 
     # Also need to adjust the positions to make sure they are above the table
-    indices = np.where(np.asarray(deform_kp_mesh_world.vertices)[:, 2] > 0)[0]
-    for index in indices:
-        if index not in final_indices:
-            final_indices.append(index)
-            target = np.asarray(deform_kp_mesh_world.vertices)[index].copy()
+    vertices = np.asarray(deform_kp_mesh_world.vertices)
+    for index in np.where(vertices[:, 2] > 0)[0]:
+        target = final_targets.setdefault(int(index), vertices[index].copy())
+        if target[2] > 0:
             target[2] = 0
-            final_targets.append(target)
-        else:
-            target = final_targets[final_indices.index(index)]
-            if target[2] > 0:
-                target[2] = 0
-                final_targets[final_indices.index(index)] = target
 
     final_mesh_world = deform_kp_mesh_world.deform_as_rigid_as_possible(
-        o3d.utility.IntVector(final_indices),
-        o3d.utility.Vector3dVector(final_targets),
+        o3d.utility.IntVector(list(final_targets)),
+        o3d.utility.Vector3dVector(np.asarray(list(final_targets.values()))),
         max_iter=args.arap_iters,
     )
     return final_mesh_world
@@ -460,24 +447,21 @@ if __name__ == "__main__":
 
     # Load the pcd in world coordinate of raw image matching points
     obs_points = []
-    obs_colors = []
     pcd_path = f"{base_path}/{case_name}/pcd/{REF}.npz"
     mask_path = f"{base_path}/{case_name}/mask/processed_masks.pkl"
-    data = np.load(pcd_path)
+    with np.load(pcd_path) as data:
+        pcd_points = data["points"]  # read once; every data[...] access re-reads the file
     with open(mask_path, "rb") as f:
         processed_masks = pickle.load(f)
-    for i in range(data["points"].shape[0]):  # dynamic camera count (was hardcoded 3)
-        points = data["points"][i]
-        colors = data["colors"][i]
+    for i in range(pcd_points.shape[0]):  # dynamic camera count (was hardcoded 3)
+        points = pcd_points[i]
         mask = processed_masks[REF][i]["object"]
         obs_points.append(points[mask])
-        obs_colors.append(colors[mask])
         if i == 0:
             first_points = points
             first_mask = mask
 
     obs_points = np.vstack(obs_points)
-    obs_colors = np.vstack(obs_colors)
 
     # Find the cloest points for the raw_matching_points
     new_match, matching_points = select_point(
@@ -549,44 +533,6 @@ if __name__ == "__main__":
         mesh_points_indices,
         matching_points,
     )
-
-    if VIS:
-        final_mesh_world.compute_vertex_normals()
-
-        # Visualize the partial observation and the mesh
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(obs_points)
-        pcd.colors = o3d.utility.Vector3dVector(obs_colors)
-
-        coordinate = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.1)
-
-        # Render the final stuffs as a turntable video
-        vis = o3d.visualization.Visualizer()
-        vis.create_window(visible=False)
-        dummy_frame = np.asarray(vis.capture_screen_float_buffer(do_render=True))
-        height, width, _ = dummy_frame.shape
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # avc1/H.264 encoder absent in this opencv build
-        video_writer = cv2.VideoWriter(
-            f"{output_dir}/final_matching.mp4", fourcc, 30, (width, height)
-        )
-        # final_mesh_world.compute_vertex_normals()
-        # final_mesh_world.translate([0, 0, 0.2])
-        # mesh_wireframe = o3d.geometry.LineSet.create_from_triangle_mesh(final_mesh_world)
-        # o3d.visualization.draw_geometries([pcd, final_mesh_world], window_name="Matching")
-        vis.add_geometry(pcd)
-        vis.add_geometry(final_mesh_world)
-        # vis.add_geometry(coordinate)
-        view_control = vis.get_view_control()
-
-        for j in range(360):
-            view_control.rotate(10, 0)
-            vis.poll_events()
-            vis.update_renderer()
-            frame = np.asarray(vis.capture_screen_float_buffer(do_render=True))
-            frame = (frame * 255).astype(np.uint8)
-            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-            video_writer.write(frame)
-        vis.destroy_window()
 
     mesh.vertices = np.asarray(final_mesh_world.vertices)[trimesh_indices]
     mesh.export(f"{output_dir}/final_mesh.glb")

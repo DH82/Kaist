@@ -114,6 +114,8 @@ def image_pair_matching(
     best_match = {}
     best_match_num = -1
 
+    ref_features = None  # SuperPoint output of the reference image, the same for every pair
+
     for i, image in enumerate(input_images):
         matches_path = output_dir / "matches_{}.npz".format(i)
         viz_path = output_dir / "matches_{}.{}".format(i, viz_extension)
@@ -145,7 +147,14 @@ def image_pair_matching(
         timer.update("load_image")
 
         if do_match:
-            pred = matching({"image0": inp0, "image1": inp1})
+            if ref_features is None:
+                ref_features = {
+                    k + "1": v for k, v in matching.superpoint({"image": inp1}).items()
+                }
+            pred = {
+                **ref_features,
+                **matching({"image0": inp0, "image1": inp1, **ref_features}),
+            }
             pred = {k: v[0].cpu().numpy() for k, v in pred.items()}
             kpts0, kpts1 = pred["keypoints0"], pred["keypoints1"]
             matches, conf = pred["matches0"], pred["matching_scores0"]

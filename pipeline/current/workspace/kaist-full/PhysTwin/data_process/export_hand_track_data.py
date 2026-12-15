@@ -56,11 +56,10 @@ def main():
             m = processed[f][cam].get("controller")
             if m is None:
                 vis[f] = False; continue
-            on = np.where(vis[f])[0]
-            for j in on:
-                y, x = tracks[f, j, 0], tracks[f, j, 1]
-                if not (0 <= y < m.shape[0] and 0 <= x < m.shape[1] and m[y, x]):
-                    vis[f, j] = False
+            y, x = tracks[f, :, 0], tracks[f, :, 1]
+            inside = (y >= 0) & (y < m.shape[0]) & (x >= 0) & (x < m.shape[1])
+            inside[inside] = m[y[inside], x[inside]]
+            vis[f, ~inside] = False
         per_cam.append((cam, tracks, vis, np.zeros((T, N, 3)), np.zeros((T, N, 3))))
     # lift to 3D via per-frame pcd (original RGB).
     # pcd/<frame>.npz holds every camera, so each frame is loaded once and all cameras

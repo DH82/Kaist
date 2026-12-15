@@ -66,43 +66,18 @@ def filter_track(track_path, pcd_path, mask_path, frame_num, num_cam):
         tracks[:, :, 0] = np.clip(tracks[:, :, 0], 0, _H - 1)
         tracks[:, :, 1] = np.clip(tracks[:, :, 1], 0, _W - 1)
 
-        # Locate the track points in the object mask of the first frame
-        object_mask = processed_masks[0][i]["object"]
-        track_object_idx = np.zeros((num_points), dtype=int)
-        for j in range(num_points):
-            if visibility[0, j] == 1:
-                track_object_idx[j] = object_mask[tracks[0, j, 0], tracks[0, j, 1]]
-        # Locate the controller points in the controller mask of the first frame
-        controller_mask = processed_masks[0][i]["controller"]
-        track_controller_idx = np.zeros((num_points), dtype=int)
-        for j in range(num_points):
-            if visibility[0, j] == 1:
-                track_controller_idx[j] = controller_mask[
-                    tracks[0, j, 0], tracks[0, j, 1]
-                ]
+        # Locate the track points in the object / controller mask of the first frame
+        def on_mask(frame_idx, name):
+            return processed_masks[frame_idx][i][name][tracks[frame_idx, :, 0], tracks[frame_idx, :, 1]]
 
-        # Filter out bad tracking in other frames
+        visible_first = visibility[0] == 1
+        track_object_idx = (visible_first & on_mask(0, "object")).astype(int)
+        track_controller_idx = (visible_first & on_mask(0, "controller")).astype(int)
+
+        # Filter out bad tracking in other frames: a track must stay on its own mask
         for frame_idx in range(1, frame_num):
-            # Filter based on object_mask
-            object_mask = processed_masks[frame_idx][i]["object"]
-            for j in range(num_points):
-                try:
-                    if track_object_idx[j] == 1 and visibility[frame_idx, j] == 1:
-                        if not object_mask[
-                            tracks[frame_idx, j, 0], tracks[frame_idx, j, 1]
-                        ]:
-                            visibility[frame_idx, j] = 0
-                except:
-                    # Sometimes the track coordinate is out of image
-                    visibility[frame_idx, j] = 0
-            # Filter based on controller_mask
-            controller_mask = processed_masks[frame_idx][i]["controller"]
-            for j in range(num_points):
-                if track_controller_idx[j] == 1 and visibility[frame_idx, j] == 1:
-                    if not controller_mask[
-                        tracks[frame_idx, j, 0], tracks[frame_idx, j, 1]
-                    ]:
-                        visibility[frame_idx, j] = 0
+            visibility[frame_idx, (track_object_idx == 1) & ~on_mask(frame_idx, "object")] = 0
+            visibility[frame_idx, (track_controller_idx == 1) & ~on_mask(frame_idx, "controller")] = 0
 
         per_cam.append((tracks, visibility, track_object_idx, track_controller_idx, num_points))
 

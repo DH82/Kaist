@@ -3,16 +3,32 @@
 import argparse,json,os,sys,subprocess,tempfile,time
 from pathlib import Path
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import pipeline
 from mask_review import lock
 from tracking_review import resolve,require_approved,prepare_reconstruction,require_reconstruction_input
 from tracking_paths import resolve_input
 from stage_refs import source,link,move,INPUTS
-from resume_steps import snapshot,digest,step,preserve
+import resume_steps
+from resume_steps import step,preserve
 from sam_settings import save
 from live_log import Display,gpu_rows
 HERE=Path(__file__).resolve().parent
 SCRIPTS=['make_shape_rgba','shape_prior','data_process_pcd','data_process_mask','data_process_track','export_hand_track_data','align','data_process_sample']
+
+_HASHES={}
+def digest(p):
+ """SHA-256. 같은 프로세스에서 이미 읽은 파일은 크기·수정시각·변경시각(ctime)·inode가 그대로면 다시 읽지 않습니다."""
+ st=p.stat();key=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+ if key not in _HASHES:_HASHES[key]=resume_steps.digest(p)
+ return _HASHES[key]
+def snapshot(paths,root):
+ """resume_steps.snapshot과 같은 결과를 여러 파일 동시에 계산합니다. resume_steps.py는 추적 승인 해시에 들어 있어 고치지 않습니다."""
+ files=[]
+ for p in paths:
+  if not p.exists():raise ValueError('Missing checkpoint output: '+str(p))
+  files+=[f for f in ([Path(folder)/name for folder,dirs,names in os.walk(p,followlinks=True) for name in sorted(names)] if p.is_dir() else [p]) if f.is_file()]
+ with ThreadPoolExecutor(4) as pool:return dict(zip([str(f.relative_to(root)) for f in files],pool.map(digest,files)))
 
 def current_contract(approval,prepared,cwd):
  return {'approval':approval['id'],'tracking':approval['basis'],'depth_calibration':snapshot([prepared/'depth',prepared/'calibrate.pkl',prepared/'source_frames.json']+([prepared/'world_reorient_M.npy'] if (prepared/'world_reorient_M.npy').exists() else []),prepared),'code':{n:digest(cwd/'data_process'/f'{n}.py') for n in [*SCRIPTS,'motion_contract','export_provenance']},'worker':digest(HERE/'reconstruction_worker.py'),'adapters':{n:digest(HERE/n) for n in ['10_reconstruct.py','stage_refs.py','resume_steps.py']},'settings':{'reference_frame':0,'simplify':.95,'arap_iters':1,'controller':'hand'}}

@@ -1,7 +1,6 @@
 # Process the mask data to filter out the outliers and generate the processed masks
 
 import numpy as np
-import open3d as o3d
 import json
 from tqdm import tqdm
 import os
@@ -9,6 +8,12 @@ import glob
 import cv2
 import pickle
 from argparse import ArgumentParser
+from concurrent.futures import ThreadPoolExecutor
+from scipy.spatial import cKDTree
+
+# Several episodes can run on one PC at once, so do not take every core.
+FRAME_WORKERS = min(8, os.cpu_count() or 1)
+KNN_WORKERS = 2
 
 parser = ArgumentParser()
 parser.add_argument(
@@ -45,100 +50,42 @@ def read_mask(mask_path):
     return mask > 0
 
 
+def radius_inliers(points, nb_points=40, radius=0.01):
+    # Same rule as Open3D remove_radius_outlier: keep a point when more than nb_points
+    # points (itself included) lie strictly within radius.
+    if len(points) <= nb_points:
+        return np.zeros(len(points), dtype=bool)
+    distances, _ = cKDTree(points).query(
+        points, k=[nb_points + 1], distance_upper_bound=radius, workers=KNN_WORKERS
+    )
+    return np.isfinite(distances[:, 0])
+
+
 def process_pcd_mask(frame_idx, pcd_path, mask_path, mask_info, num_cam):
-    global processed_masks
-    processed_masks[frame_idx] = {}
+    with np.load(f"{pcd_path}/{frame_idx}.npz") as data:
+        points = data["points"]
+        masks = data["masks"]
 
-    # Load the pcd data
-    data = np.load(f"{pcd_path}/{frame_idx}.npz")
-    points = data["points"]
-    colors = data["colors"]
-    masks = data["masks"]
-
-    object_pcd = o3d.geometry.PointCloud()
-    controller_pcd = o3d.geometry.PointCloud()
-
-    for i in range(num_cam):
-        # Load the object mask
-        object_idx = mask_info[i]["object"]
-        mask = read_mask(f"{mask_path}/{i}/{object_idx}/{frame_idx}.png")
-        object_mask = np.logical_and(masks[i], mask)
-        object_points = points[i][object_mask]
-        object_colors = colors[i][object_mask]
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(object_points)
-        pcd.colors = o3d.utility.Vector3dVector(object_colors)
-        object_pcd += pcd
-
-        # Load the controller mask
-        controller_mask = np.zeros_like(masks[i])
-        for controller_idx in mask_info[i]["controller"]:
-            mask = read_mask(f"{mask_path}/{i}/{controller_idx}/{frame_idx}.png")
-            controller_mask = np.logical_or(controller_mask, mask)
-        controller_mask = np.logical_and(masks[i], controller_mask)
-        controller_points = points[i][controller_mask]
-        controller_colors = colors[i][controller_mask]
-
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(controller_points)
-        pcd.colors = o3d.utility.Vector3dVector(controller_colors)
-        controller_pcd += pcd
-
-    # Preserve concatenation indices: coordinate membership on an Nx3 NumPy
-    # array matches individual components, not complete XYZ rows.
-    _, object_inliers = object_pcd.remove_radius_outlier(nb_points=40, radius=0.01)
-    _, controller_inliers = controller_pcd.remove_radius_outlier(nb_points=40, radius=0.01)
-    object_keep = np.zeros(len(object_pcd.points), dtype=bool)
-    controller_keep = np.zeros(len(controller_pcd.points), dtype=bool)
-    object_keep[object_inliers] = True
-    controller_keep[controller_inliers] = True
-    object_offset = controller_offset = 0
-
-    # controller_pcd.paint_uniform_color([1, 0, 0])
-    # o3d.visualization.draw_geometries([object_pcd, controller_pcd])
-    object_pcd = o3d.geometry.PointCloud()
-    controller_pcd = o3d.geometry.PointCloud()
-    for i in range(num_cam):
-        processed_masks[frame_idx][i] = {}
-        # Load the object mask
-        object_idx = mask_info[i]["object"]
-        mask = read_mask(f"{mask_path}/{i}/{object_idx}/{frame_idx}.png")
-        object_mask = np.logical_and(masks[i], mask)
-        object_points = points[i][object_mask]
-        indices = np.nonzero(object_mask)
-        count = len(object_points)
-        object_mask[indices] = object_keep[object_offset:object_offset + count]
-        object_offset += count
-        processed_masks[frame_idx][i]["object"] = object_mask
-
-        # Load the controller mask
-        controller_mask = np.zeros_like(masks[i])
-        for controller_idx in mask_info[i]["controller"]:
-            mask = read_mask(f"{mask_path}/{i}/{controller_idx}/{frame_idx}.png")
-            controller_mask = np.logical_or(controller_mask, mask)
-        controller_mask = np.logical_and(masks[i], controller_mask)
-        controller_points = points[i][controller_mask]
-        indices = np.nonzero(controller_mask)
-        count = len(controller_points)
-        controller_mask[indices] = controller_keep[controller_offset:controller_offset + count]
-        controller_offset += count
-        processed_masks[frame_idx][i]["controller"] = controller_mask
-
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(points[i][object_mask])
-        pcd.colors = o3d.utility.Vector3dVector(colors[i][object_mask])
-
-        object_pcd += pcd
-
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(points[i][controller_mask])
-        pcd.colors = o3d.utility.Vector3dVector(colors[i][controller_mask])
-
-        controller_pcd += pcd
-
-    # o3d.visualization.draw_geometries([object_pcd, controller_pcd])
-
-    return object_pcd, controller_pcd
+    result = {i: {} for i in range(num_cam)}
+    for name in ("object", "controller"):
+        pixel_masks = []
+        for i in range(num_cam):
+            ids = mask_info[i][name]
+            mask = np.zeros_like(masks[i])
+            for idx in [ids] if name == "object" else ids:
+                mask |= read_mask(f"{mask_path}/{i}/{idx}/{frame_idx}.png")
+            pixel_masks.append(masks[i] & mask)
+        # Filter all cameras together, then give every point's verdict back to its own pixel.
+        keep = radius_inliers(
+            np.concatenate([points[i][pixel_masks[i]] for i in range(num_cam)])
+        )
+        offset = 0
+        for i, mask in enumerate(pixel_masks):
+            count = int(mask.sum())
+            mask[mask] = keep[offset:offset + count]
+            offset += count
+            result[i][name] = mask
+    return result
 
 
 if __name__ == "__main__":
@@ -170,38 +117,14 @@ if __name__ == "__main__":
         # away in that view) have no controller mask -> empty list, not missing key
         mask_info[i].setdefault("controller", [])
 
-    vis = o3d.visualization.Visualizer()
-    vis.create_window(visible=False)  # headless
-
-    object_pcd = None
-    controller_pcd = None
-    for i in tqdm(range(frame_num)):
-        temp_object_pcd, temp_controller_pcd = process_pcd_mask(
-            i, pcd_path, mask_path, mask_info, num_cam
+    # Frames are independent; the results come back in frame order.
+    with ThreadPoolExecutor(FRAME_WORKERS) as pool:
+        results = pool.map(
+            lambda i: process_pcd_mask(i, pcd_path, mask_path, mask_info, num_cam),
+            range(frame_num),
         )
-        if i == 0:
-            object_pcd = temp_object_pcd
-            controller_pcd = temp_controller_pcd
-            vis.add_geometry(object_pcd)
-            vis.add_geometry(controller_pcd)
-            # Adjust the viewpoint
-            view_control = vis.get_view_control()
-            view_control.set_front([1, 0, -2])
-            view_control.set_up([0, 0, -1])
-            view_control.set_zoom(1)
-        else:
-            object_pcd.points = o3d.utility.Vector3dVector(temp_object_pcd.points)
-            object_pcd.colors = o3d.utility.Vector3dVector(temp_object_pcd.colors)
-            controller_pcd.points = o3d.utility.Vector3dVector(
-                temp_controller_pcd.points
-            )
-            controller_pcd.colors = o3d.utility.Vector3dVector(
-                temp_controller_pcd.colors
-            )
-            vis.update_geometry(object_pcd)
-            vis.update_geometry(controller_pcd)
-            vis.poll_events()
-            vis.update_renderer()
+        for i, result in enumerate(tqdm(results, total=frame_num)):
+            processed_masks[i] = result
 
     # Save the processed masks considering both depth filter, semantic filter and outlier filter
     with open(f"{base_path}/{case_name}/mask/processed_masks.pkl", "wb") as f:
