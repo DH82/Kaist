@@ -201,7 +201,10 @@ class UpdaterTests(unittest.TestCase):
 
     def test_cancel_during_wait_loop_does_not_restart(self):
         self.commit('worker/app/a.py', '1'); self.request(); self.job('running')
-        def cancel(_):   # 15초 쉬는 사이 관리자가 취소하고, 마침 작업도 끝남
+        real_sleep = us.time.sleep
+        def cancel(seconds):   # 15초 쉬는 사이 관리자가 취소하고, 마침 작업도 끝남
+            if seconds != us.IDLE_POLL:   # git 호출(subprocess timeout) 안의 sleep은 그대로
+                return real_sleep(seconds)
             with patch.object(fleet, 'CONTROL', self.nas / 'control'):
                 fleet.update_cancel('pc2')
             self.job('success')
