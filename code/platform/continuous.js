@@ -133,7 +133,8 @@ $('contDone').onclick=async()=>{
   const i=contSkipped.indexOf(ep);if(i>=0)contSkipped.splice(i,1);
   if(contData){contData.todo=contData.todo.filter(t=>t.episode!==ep);contData.free=(contData.free||[]).filter(t=>t.episode!==ep)}
   notice(ep+' · 연속 모드 대기열에 넣었습니다. 순서대로 RAW 전처리 → SAM3를 실행합니다.');
-  contShow(contTodo()[0]||contFree()[0]);loadContinuous(true);
+  // 내 목록(배정·분배)이 끝나면 멈춥니다. 할당되지 않은 RAW는 '건너뛰기'를 눌렀을 때만 나옵니다(자동으로 이어지면 큐 크기를 넘겨 계속 가져가게 됨).
+  contShow(contTodo()[0]);loadContinuous(true);
  }catch(e){notice(e.message,true)}
  finally{contSubmitting=false;contButtons()}
 };
@@ -161,15 +162,15 @@ async function loadContinuous(force=false){
   $('contDeferBox').hidden=$('pc1DayOption').hidden;
   if(!contDeferInit){contDeferInit=true;$('contDefer').checked=$('deferMano').checked}
   const todo=contTodo(),open=$('contPicker').dataset.open==='1';
-  if(contEp&&!contKnown(contEp)){notice(contEp+'는 더 이상 연속 모드 목록에 없습니다(회수·다른 작업자 배정·다른 PC 실행 등). 다음 RAW로 넘어갑니다.',true);contShow(todo[0]||contFree()[0])}
+  if(contEp&&!contKnown(contEp)){notice(contEp+'는 더 이상 연속 모드 목록에 없습니다(회수·다른 작업자 배정·다른 PC 실행 등). 다음 RAW로 넘어갑니다.',true);contShow(todo[0])}
   else if(!contEp&&open&&todo.length)contShow(todo[0]);
   if(!contEp){$('contEmpty').hidden=false;$('contEmpty').textContent=todo.length?'"연속 모드 시작"을 누르면 첫 RAW부터 포인트를 찍습니다.':open?'포인트를 모두 찍었습니다. 대기열 순서대로 실행합니다.':'포인트를 찍을 RAW가 없습니다. 관리자가 PC 현황에서 분배하면 여기에 나타납니다.'}
-  $('contStart').hidden=open||!(todo.length||contFree().length);
+  $('contStart').hidden=open||!todo.length;
   loadContMano();
  }catch(e){$('contSummary').textContent=e.message}
  finally{contBusy=false}
 }
-$('contStart').onclick=()=>{$('contPicker').dataset.open='1';$('contStart').hidden=true;$('contClose').hidden=false;contShow(contTodo()[0]||contFree()[0])};
+$('contStart').onclick=()=>{$('contPicker').dataset.open='1';$('contStart').hidden=true;$('contClose').hidden=false;contShow(contTodo()[0])};
 $('contClose').onclick=()=>{$('contPicker').dataset.open='';contEp='';$('contPicker').hidden=true;$('contClose').hidden=true;loadContinuous(true)};
 $('contRefresh').onclick=()=>{loadContinuous(true);loadContMano(true)};
 $('contQueue').addEventListener('click',async e=>{
