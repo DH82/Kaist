@@ -566,6 +566,11 @@ class Updater:
         head = git('rev-parse', 'HEAD')
         prev = self.local.get('prev')
         changed = self.local.get('changed') or []
+        if prev and changed:
+            # 기다리는 사이 GitHub에서 되돌린 파일은 뺍니다(요청 시작 커밋과 지금 코드가 실제로 다른 파일만 → 재시작 범위가 줄어듦).
+            # 직접 고쳐 버려진 파일은 이미지에 들어갔을 수 있어 그대로 둡니다.
+            net = set(git('diff', '--name-only', prev, head).splitlines()) | set((self.local.get('discarded') or {}).get('files') or [])
+            changed = [f for f in changed if f in net]
         if not changed:
             changed = self.undeployed(head)
         return self.native(req, prev, changed) if self.mode == 'native' else self.docker(req, prev, head, changed)

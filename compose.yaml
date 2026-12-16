@@ -184,15 +184,6 @@ services:
       - {type: bind, read_only: true, bind: {create_host_path: false}, source: "${WEIGHT_MANO_FACES:-${KAIST_WEIGHTS_ROOT:-/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace}/kaist-full/PhysTwin/data/mano_faces.pkl}", target: "/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace/kaist-full/PhysTwin/data/mano_faces.pkl"}
       - {type: bind, read_only: true, bind: {create_host_path: false}, source: "${WEIGHT_MANO_FACES_MONO:-${KAIST_WEIGHTS_ROOT:-/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace}/kaist-full/PhysTwin/Mono/data/mano_faces.pkl}", target: "/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace/kaist-full/PhysTwin/Mono/data/mano_faces.pkl"}
       - {type: bind, read_only: true, bind: {create_host_path: false}, source: "${WEIGHT_HANDQUERY:-${KAIST_WEIGHTS_ROOT:-/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace}/handquery/checkpoints}", target: "/home/cw-wfm/Documents/Codex/2026-10-20/https-drive-google-com-drive-folders/outputs/WFM_KAIST/workspace/handquery/checkpoints"}
-    # 아래 deploy의 GPU 예약만 쓰면 systemd가 GPU 장치 권한을 모릅니다. 호스트에서 systemctl daemon-reload가 실행되면
-    # (apt·packagekit 등) 권한이 사라져 'Failed to initialize NVML: Unknown Error'가 나고 새 GPU 작업이 모두 실패합니다.
-    # 장치를 직접 적어 두면 reload 뒤에도 유지됩니다. (2026-12-16 PC1)
-    devices:
-      - /dev/nvidiactl
-      - /dev/nvidia0
-      - /dev/nvidia-uvm
-      - /dev/nvidia-uvm-tools
-      - /dev/nvidia-modeset
     deploy:
       resources:
         reservations:
