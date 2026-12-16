@@ -81,6 +81,17 @@ class RawExclusionTests(unittest.TestCase):
         self.assertNotIn(episode, [r['episode'] for r in data['episodes']])
         self.assertNotIn(episode, access.assignments())
 
+    def test_counts_include_excluded_elsewhere(self):
+        # 화면의 '전체'에는 다른 PC가 제외해 목록에 안 보이는 RAW도 들어갑니다.
+        (fleet.CONTROL / 'excluded').mkdir(parents=True, exist_ok=True)
+        for ep in self.episodes[1:3]: os.symlink('pc3', fleet.CONTROL / 'excluded' / ep)
+        ui._info_cache.clear()   # setUp의 첫 조회가 기억한 빈 PC 기록
+        pcs = [{'pc': 'pc3', 'published': [{'episode': self.episodes[1] + '_1'}, {'episode': self.episodes[4]}]}]
+        with patch.object(fleet, 'available', return_value=True), patch.object(fleet, 'read_all', return_value=pcs):
+            data = self.client.get('/api/raw-episodes').json()
+        self.assertEqual(len(data['episodes']), 4)
+        self.assertEqual(data['team']['counts'], {'total': 6, 'excluded': 2, 'excluded_done': 1})
+
     def test_restore_removes_nas_mark(self):
         episode = self.episodes[0]
         with patch.object(fleet, 'available', return_value=True):

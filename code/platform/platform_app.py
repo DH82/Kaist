@@ -2142,10 +2142,22 @@ def raw_episodes(req:Request):
   out.append({'episode':ep,'operator':None,'assigned_to':None,'can_run':False,'done':False,'excluded_from_mine':False,'can_exclude':False,
               'elsewhere':pc.upper(),'elsewhere_started':ran,'progress':'다른 PC에서 실행' if ran else '제외됨 · '+excluded_by[ep] if ep in excluded_by else '다른 PC 배정 · 실행 전'})
  mine=queue_target_info(user['name'],view=True);mark('rows')
+ counts=raw_counts(queued,excluded_by)
  if marks[-1][1]-marks[0][1]>=SLOW_REQUEST_S:print('slow raw-episodes: '+', '.join(f'{b[0]} {b[1]-a[1]:.1f}s' for a,b in zip(marks,marks[1:])),flush=True)
  return {'episodes':out,'team':{'total_users':team['total'],'operators':team['operators'],'admins':team['admins'],
          'target':team['targets'].get(user['name'],mine['target']),'targets':team['targets'],'default_target':access.ASSIGN_TARGET,
-         'my_queue':mine,'load':team['load'],'me':user['name'],'role':user['role']}}
+         'my_queue':mine,'load':team['load'],'me':user['name'],'role':user['role'],'counts':counts}}
+
+def raw_counts(queued,excluded_by):
+ """RAW 목록 머리의 개수. total: 제외한 RAW까지 포함한 전체, excluded: 어느 PC든 제외한 RAW(작업자 목록에는 안 보임),
+ excluded_done: 그중 NAS 최종 결과가 있는 RAW(PC 상태 기록을 아직 못 읽었으면 None)."""
+ gone=set(queued)&set(excluded_by);done=None
+ try:
+  if fleet.available():
+   saved={m.group(0) for p in nas_view('pcs',fleet.read_all) for r in p.get('published') or [] if (m:=re.match(r'ep_\d{8}_\d{6}',r.get('episode') or ''))}
+   done=len(gone&saved)
+ except Exception:pass
+ return {'total':len(queued),'excluded':len(gone),'excluded_done':done}
 
 # ---- 작업자별 RAW 큐 크기(각자 설정): NAS control/queue_targets/<이름>.json, NAS를 못 쓰면 이 PC UI DB ----
 def queue_db():
