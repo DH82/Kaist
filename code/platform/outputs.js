@@ -423,7 +423,7 @@ function renderQueueCtl(){
 }
 async function saveQueueTarget(){
  const input=$('rawQueueInput'),v=Number(input.value),q=rawTeam&&rawTeam.my_queue;
- if(!q||!Number.isInteger(v)||v<q.min||v>q.max){notice('큐 크기는 '+(q?q.min:0)+'~'+(q?q.max:30)+'개 사이 정수로 입력하세요.',true);return}
+ if(!q||!Number.isInteger(v)||v<q.min||v>q.max){notice('큐 크기는 '+(q?q.min:0)+'~'+(q?q.max:50)+'개 사이 정수로 입력하세요.',true);return}
  if(v===q.target&&q.custom)return;
  // 브라우저 confirm()은 크롬에서 '추가 대화상자 차단'이 체크되면 창 없이 곧바로 취소되어 줄이기만 안 되므로 페이지 안 대화상자를 씁니다.
  if(v<q.target&&!await hcAsk('내 RAW 큐 줄이기','내 큐를 '+q.target+'개 → '+v+'개로 줄입니다.\n시작하지 않은 배정 중 늦은 촬영부터 풀려 다른 작업자에게 갈 수 있습니다(시작한 RAW는 그대로).','줄이기')){input.value=q.target;return}

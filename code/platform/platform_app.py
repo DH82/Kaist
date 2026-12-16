@@ -2170,7 +2170,7 @@ def queue_target_info(name,view=False):
  return {'target':access.ASSIGN_TARGET if v is None else v,'custom':v is not None,'nas':fleet.available(),'min':fleet.QUEUE_MIN,'max':fleet.QUEUE_MAX}
 
 class QueueTarget(BaseModel):
- target:int=Field(ge=0,le=30)
+ target:int=Field(ge=0,le=fleet.QUEUE_MAX)
 
 @app.post('/api/queue-target')
 def set_queue_target(data:QueueTarget,req:Request):
@@ -3626,7 +3626,7 @@ def fleet_script(req:Request):
 # ================= RAW 전처리 일괄 실행 → SAM3 설정 대기 → 분할 대상 입력 후 이어서 실행 =================
 class BatchPrep(BaseModel):
  worker_id:str=DEFAULT_WORKER
- episodes:list[str]=Field(min_length=1,max_length=30)
+ episodes:list[str]=Field(min_length=1,max_length=fleet.QUEUE_MAX)
  defer_mano:bool=False
  target_fps:int=15
 
