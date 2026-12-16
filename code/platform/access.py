@@ -140,7 +140,6 @@ def execution_worker(episode):
 
 # ---- RAW 자동 배정: 로그인한 작업자(관리자 제외)마다 진행 중인 RAW를 ASSIGN_TARGET개로 유지 ----
 ASSIGN_TARGET=5
-HOLD_KEEP=2   # 자동 균등이 건드리지 않는 연속 모드 대기열 맨 앞 개수
 _assign_lock=threading.Lock()
 
 def logged_in():
@@ -187,7 +186,7 @@ def capture_key(ep):
  # ep_YYYYMMDD_HHMMSS → 촬영 시각 순서(오래된 것부터)
  return ep
 
-def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=None,balance=None,unhold=None,keep=()):
+def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=None,balance=None):
  """episodes: 이 PC의 RAW 목록, done: 3D 복원까지 끝난 RAW, started: 실행 기록이 있는 RAW.
  - 회수: 실행을 시작했거나(담당자 생김) 목록에서 사라졌거나 배정받은 작업자의 세션이 없으면 배정을 풉니다.
  - 부하: 작업자별 (시작 전 배정) + (본인 담당이면서 3D 복원이 끝나지 않은 RAW)
@@ -195,9 +194,8 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
  - 제외: 누구든 '내 작업에서 제외'한 RAW(이 PC 기록 + blocked: 다른 PC가 NAS에 남긴 제외)는 아무에게도 배정하지 않습니다.
  - hold: SAM3 연속 모드 대기열에서 기다리는 RAW → 넣은 작업자. 새로 배정하지 않고, 배정이 없어도 그 작업자의 부하로 셉니다.
    이미 있는 배정은 로그아웃(관리자 전환 포함)하거나 큐를 줄여도 풀지 않습니다(풀면 차례가 왔을 때 시작하지 못함).
- - balance(작업자별 부하, 시작한 RAW 수, 남은 RAW 수) → {이름: 목표}: PC 간 자동 균등. 돌려준 작업자는 큐 크기 대신 이 목표에 맞춥니다.
-   목표보다 2개 이상 많으면 시작 전 RAW를 내놓습니다(1개 차이는 새로 들어오는 RAW로 맞춤): 배정만 된 것은 늦은 촬영부터, 그다음
-   연속 모드 대기열은 나중에 넣은 것부터 unhold(ep)로 뺍니다. 곧 시작할 대기열 앞 HOLD_KEEP개와 keep(이 PC에 분배된 RAW)은 그대로 둡니다.
+ - balance(작업자별 부하, 남은 RAW 수) → {이름: 목표}: PC 간 자동 균등. 돌려준 작업자는 큐 크기 대신 이 목표까지 새 RAW만 받습니다.
+   이미 배정된 RAW는 목표보다 많아도 풀지 않습니다.
  - 큐 크기: targets(이름 → 개수 함수)로 작업자마다 다르게 정할 수 있고, 줄이면 시작 전 배정 중 늦은 촬영부터 풉니다."""
  def tgt(u):
   v=targets(u) if targets else None
@@ -222,17 +220,15 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
     if o in load and ep not in done and (worker_id,ep,o) not in excluded:load[o]+=1;active[o]+=1
    pool=[ep for ep in sorted(eps,key=capture_key) if not own.get(ep) and ep not in started and ep not in rows and ep not in blocked and ep not in hold]
    goal={u:tgt(u) for u in ops}
-   even={u:n for u,n in balance(dict(load),dict(active),len(pool)).items() if u in goal} if balance else {}
+   even={u:n for u,n in balance(dict(load),len(pool)).items() if u in goal} if balance else {}
    goal.update(even)
    # 큐를 줄였으면: 시작 전 배정(이 PC)을 늦은 촬영부터 풀어 목표 개수에 맞춥니다(시작한 RAW는 그대로).
    for u in ops:
     extra=load[u]-goal[u]
-    if extra<=0 or (u in even and extra<2):continue
-    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id and ep not in hold and not (u in even and ep in keep)),key=capture_key,reverse=True)
-    if u in even and unhold:mine+=[ep for ep,op in hold.items() if op==u and ep in eps and not own.get(ep) and ep not in started][HOLD_KEEP:][::-1]
+    if extra<=0 or u in even:continue
+    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id and ep not in hold),key=capture_key,reverse=True)
     for ep in mine:
      if load[u]<=goal[u]:break
-     if ep in hold and (ep in keep or not unhold(ep,c)):continue   # 그 사이 시작함
      c.execute('DELETE FROM raw_assignments WHERE episode=?',(ep,));rows.pop(ep,None);load[u]-=1
      if release and not own.get(ep):release(ep)
      pool.append(ep)

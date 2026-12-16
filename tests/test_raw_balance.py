@@ -18,11 +18,11 @@ class ShareTests(unittest.TestCase):
     def test_new_raw_goes_to_lowest(self):
         self.assertEqual(list(self.goals([58, 59, 59, 59, 59, 59], 0).values()), [58, 59, 59, 59, 59, 59])
         self.assertEqual(list(self.goals([58, 59, 59, 59, 59, 59], 1).values()), [59] * 6)
-        self.assertEqual(sorted(self.goals([50, 133, 50, 50, 49, 50], 56).values()), [73] * 6)
+        self.assertEqual(list(self.goals([50, 133, 50, 50, 49, 50], 56).values()), [61, 133, 61, 61, 61, 61])
 
     def test_started_raws_stay_and_cap(self):
         goal = fleet.raw_share({'PC1': (90, 10), 'PC2': (0, 20)}, 10)
-        self.assertEqual(goal, {'PC1': 90, 'PC2': 40})
+        self.assertEqual(goal, {'PC1': 100, 'PC2': 30})
         self.assertEqual(fleet.raw_share({'PC1': (0, 0)}, 500), {'PC1': fleet.QUEUE_MAX})
 
 
@@ -65,24 +65,34 @@ class BalanceTests(unittest.TestCase):
         for _ in range(3): self.tick('pc1'); self.tick('pc2')
         self.assertEqual(fleet.raw_claims(), before)
 
-    def test_late_pc_gets_unstarted_raws_from_others(self):
-        for _ in range(3): self.tick('pc1')
-        self.assertEqual(self.claims(), {'pc1': 60})
-        for _ in range(4): self.tick('pc2'); self.tick('pc1')
-        c = self.claims(); self.assertEqual(sum(c.values()), 60); self.assertLessEqual(abs(c['pc1'] - c['pc2']), 1)
-        mine = sorted(ep for ep, pc in fleet.raw_claims().items() if pc == 'pc1')
-        self.assertEqual(mine[:20], EPS[:20])   # 먼저 촬영한 것은 원래 작업자에게 남음
+    def test_assigned_raws_never_move_new_ones_fill_the_lower_pc(self):
+        with patch.object(ui, 'call', return_value={'episodes': EPS[:40]}):
+            for _ in range(3): self.tick('pc1')
+            before = fleet.raw_claims(); self.assertEqual(self.claims(), {'pc1': 40})
+            for _ in range(3): self.tick('pc2'); self.tick('pc1')
+            self.assertEqual(fleet.raw_claims(), before)   # 늦게 켠 PC가 0개여도 이미 배정된 것은 그대로
+        for _ in range(3): self.tick('pc1'); self.tick('pc2')
+        now = fleet.raw_claims()
+        self.assertEqual({ep: now[ep] for ep in before}, before)
+        self.assertEqual(self.claims(), {'pc1': 40, 'pc2': 20})
 
-    def test_continuous_queue_is_released_but_head_stays(self):
+    def test_continuous_queue_stays(self):
         for _ in range(3): self.tick('pc1')
         with ui.cont_db() as c:
             for i, ep in enumerate(EPS):
                 c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,created,state) VALUES(?,'PC1',?,'t','{}',?,'waiting')", (ep, ui.DEFAULT_WORKER, i))
         for _ in range(4): self.tick('pc2'); self.tick('pc1')
-        c = self.claims(); self.assertLessEqual(abs(c['pc1'] - c['pc2']), 1); self.assertEqual(sum(c.values()), 60)
-        left = ui.cont_waiting_eps(); self.assertEqual(left, set(EPS[:len(left)])); self.assertLess(len(left), 32)
-        held = {ep for ep, pc in fleet.raw_claims().items() if pc == 'pc1'}
-        self.assertLessEqual(left, held)
+        self.assertEqual(self.claims(), {'pc1': 60}); self.assertEqual(ui.cont_waiting_eps(), set(EPS))
+
+    def test_stale_status_or_nas_error_keeps_assignments(self):
+        for _ in range(3): self.tick('pc1')
+        before = fleet.raw_claims(); self.assertEqual(len(before), 60)   # 큐 크기(5)보다 많음
+        real = time.time
+        with patch.object(fleet.time, 'time', side_effect=lambda: real() + fleet.BALANCE_STALE + 60):
+            self.tick('pc1', publish=False)
+        self.assertEqual(fleet.raw_claims(), before)
+        with patch.object(fleet, 'raw_claims', side_effect=OSError('NAS')): self.tick('pc1', publish=False)
+        self.assertEqual(fleet.raw_claims(), before)
 
     def test_logged_out_pc_takes_no_share(self):
         self.tick('pc2', login=False)

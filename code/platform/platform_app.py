@@ -2099,16 +2099,18 @@ def raw_assign(wid,mark=lambda name:None):
  for ep,op in local_excl.items():
   if ep not in excluded_by:fleet.raw_exclude(ep);forget('nas:excluded');excluded_by[ep]=op
  levels={};auto=[False]
- def balance(load,active,free):
-  """PC 간 자동 균등: 이 PC 작업자의 목표. 이전 버전 PC가 켜져 있거나 NAS 기록을 못 읽으면 {} → 각자 정한 큐 크기."""
+ def balance(load,free):
+  """PC 간 자동 균등: 이 PC 작업자의 목표(새 RAW만 나눔). 이전 버전 PC가 켜져 있으면 {} → 각자 정한 큐 크기.
+  NAS 기록을 못 읽거나 이 PC 상태가 오래됐으면 지금 부하를 그대로 유지(새로 받지도, 풀지도 않음)."""
   me=fleet.PC_ID.upper()
-  if claims is None or me not in load:return {}
+  if me not in load or not fleet.available():return {}
+  if claims is None:return {me:load[me]}
   try:others=fleet.raw_levels(nas_view('pcs',fleet.read_all),claims,excluded_by)
-  except Exception:return {}
+  except Exception:return {me:load[me]}
   if others is None:return {}
   others={pc.upper():v for pc,v in others.items()};levels.update({pc:sum(v) for pc,v in others.items()});auto[0]=True
-  return {me:fleet.raw_share({**others,me:(active[me],load[me]-active[me])},free)[me]}
- assigned,team=access.rebalance(wid,episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops(),balance=balance,unhold=cont_unhold,keep=my_distributed());mark('assign')
+  return {me:fleet.raw_share({**others,me:(load[me],0)},free)[me]}
+ assigned,team=access.rebalance(wid,episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops(),balance=balance);mark('assign')
  me=fleet.PC_ID.upper();_raw_active[0]=team['active'].get(me)
  team['levels']=dict(sorted({**levels,me:team['load'][me]}.items())) if auto[0] else None
  return dict(owners=owners,latest=latest,deferred=deferred,dropped=dropped,batch_states=batch_states,done=done,started_other=started_other,elsewhere=elsewhere,
@@ -3791,10 +3793,6 @@ def cont_waiting_eps():
 def cont_waiting_ops():
  """대기열에서 기다리는 RAW → 넣은 작업자 (자동 배정의 큐 크기 계산용)"""
  with cont_db() as c:return {r[0]:r[1] for r in c.execute("SELECT raw_episode,operator FROM sam_queue WHERE state='waiting' ORDER BY created,id")}
-
-def cont_unhold(ep,c):
- """자동 균등으로 다른 PC에 넘길 RAW를 대기열에서 뺍니다(찍은 포인트 기록은 cancelled 행에 남음). 이미 시작했으면 False."""
- return c.execute("UPDATE sam_queue SET state='cancelled',error='RAW 자동 균등: 다른 PC로 넘김' WHERE raw_episode=? AND state='waiting'",(ep,)).rowcount>0
 
 def raw_startable(req,ep,wid):
  """자동 배정·담당(access.selectable) 또는 이 PC에 연속 모드로 분배된 RAW"""
