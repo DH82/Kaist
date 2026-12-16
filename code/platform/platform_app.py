@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import asyncio
 from functools import lru_cache
 from pathlib import Path
-from datetime import datetime,timezone
+from datetime import datetime,timedelta,timezone
 from urllib.parse import urlsplit,quote
 import httpx
 from fastapi import FastAPI,Request,HTTPException
@@ -687,19 +687,31 @@ def set_track_priority(data:TrackPriority,req:Request):
  access.audit(req,f"track-priority {'on' if data.on else 'off'} slots={data.slots}")
  return r
 
+# 기간 목표(PC마다): 이 기간에 추적 검수까지 끝낸 에피소드 수. 기간 안에는 사이드바에 '118/260'처럼 보이고, 채우면 알림창이 한 번 뜹니다.
+DONE_GOAL={'from':'2026-12-16','to':'2026-12-17','count':260}
+
+def done_goal_range(now):
+ """오늘이 목표 기간이면 (시작, 끝) 시각, 아니면 None."""
+ day=time.strftime('%Y-%m-%d',time.localtime(now))
+ if not DONE_GOAL['from']<=day<=DONE_GOAL['to']:return None
+ start=datetime.strptime(DONE_GOAL['from'],'%Y-%m-%d');end=datetime.strptime(DONE_GOAL['to'],'%Y-%m-%d')+timedelta(days=1)
+ return start.timestamp(),end.timestamp()
+
 @app.get('/api/activity')
 def activity(req:Request):
  guard(req)
  wid=selected_worker(req)
  if wid!=DEFAULT_WORKER:return {'available':False,'items':[]}   # 작업 기록은 이 PC Worker 폴더에서만 읽습니다
- now=time.time();items=[];frame_cache={};ready_today=set()
+ now=time.time();items=[];frame_cache={};ready_today=set();goal_done=set();goal=done_goal_range(now)
  t=time.localtime(now);midnight=time.mktime((t.tm_year,t.tm_mon,t.tm_mday,0,0,0,0,0,-1))
  for d in _job_dirs():
   st,rq=_job_status(d)
   if st is None:continue
   # 오늘(이 PC 시간대 0시 이후) 추적 검수까지 통과 = 첫 실행을 끝내 3D 복원 일괄 실행 대기가 된 에피소드(같은 에피소드 재실행은 1개로 셈)
-  if st.get('stage')=='tracking_approved' and st.get('state')=='success' and (st.get('finished') or 0)>=midnight:
-   if rq is not None:ready_today.add(rq.get('episode'))
+  if st.get('stage')=='tracking_approved' and st.get('state')=='success':
+   at=st.get('finished') or 0
+   if rq is not None and at>=midnight:ready_today.add(rq.get('episode'))
+   if rq is not None and goal and goal[0]<=at<goal[1]:goal_done.add(rq.get('episode'))
    continue
   if st.get('state') not in ('running','queued') or st.get('stage') in ESTIMATE_SKIP:continue
   if now-(st.get('started') or st.get('created') or 0)>ACTIVITY_STALE_SECONDS:continue
@@ -717,7 +729,8 @@ def activity(req:Request):
   ref=it['started'] if it['state']=='running' else it['created']
   it['elapsed']=max(0,now-ref) if ref else None
  items.sort(key=lambda x:(x['state']!='running',x['started'] or x['created'] or 0))
- return {'available':True,'items':items,'since':ESTIMATE_SINCE,'ready_today':len(ready_today-{None})}
+ return {'available':True,'items':items,'since':ESTIMATE_SINCE,'ready_today':len(ready_today-{None}),
+         'goal':dict(DONE_GOAL,done=len(goal_done-{None}),pc=fleet.PC_ID) if goal else None}
 
 def object_bboxes(value):
  # 선택 옵션: 첫 프레임 bbox(카메라 1~4 → 0~3, 정규화 x,y,w,h). Worker에서도 같은 기준으로 다시 검사합니다.
@@ -2042,11 +2055,10 @@ def session_script(req:Request):
  guard(req)
  return FileResponse(Path(__file__).parent/'session.js',media_type='application/javascript',headers={'Cache-Control':'no-store'})
 
-@app.get('/api/raw-episodes')
-def raw_episodes(req:Request):
- guard(req);marks=[('start',time.time())];mark=lambda name:marks.append((name,time.time()))
- episodes=raw_worker_info(selected_worker(req))['episodes'];owners=access.owners();user=access.user(req);latest={};mark('worker')
- for wid,mode,dag in active_dags():
+def raw_assign(wid,mark=lambda name:None):
+ """RAW 목록·진행 상태를 읽고 자동 배정까지 합니다. RAW 화면 요청과 fleet_tick(화면이 닫혀 있어도 20초마다)이 함께 씁니다."""
+ episodes=raw_worker_info(wid)['episodes'];owners=access.owners();latest={};mark('worker')
+ for _,mode,dag in active_dags():
   # 실행 전체를 봅니다(최근 100개만 보면, 밀려난 완료 RAW가 '진행 중'으로 세어져 자동 배정이 멈춤).
   runs=airflow_runs(dag);gone=redo_superseded()
   for r in runs:
@@ -2061,36 +2073,59 @@ def raw_episodes(req:Request):
  # 3D 복원 대기 목록에서 제거해 데이터를 삭제한 실행이 마지막 실행인 RAW도 같은 방식으로 내립니다.
  gone=mano_purged();dropped|={ep for ep,(_,dag,r,_m) in latest.items() if r['dag_run_id'] in gone}
  batch_states=batch_history() if any((v[3]=='day' or v[2]['dag_run_id'] in deferred) and v[2]['state']=='success' for v in latest.values()) else {}
- labels={'prepare_raw':'RAW 전처리','sam_settings_ready':'분할 설정 확인','sam3':'SAM3','mask_approved':'마스크 검수','preflight':'추적 사전 검사','track':'추적','tracking_approved':'추적 검수','prepare_reconstruction':'복원 준비','reconstruct':'3D 복원','hands':'MANO 피팅','validate':'결과 검사','publish':'최종 저장'}
  # 3D 복원까지 끝난 RAW(낮 실행 성공 → MANO 대기/완료, 또는 전체 파이프라인 성공)는 배정 부하에서 빠집니다.
  done={ep for ep,(_,_,r,mode) in latest.items() if r['state']=='success' and mode!='raw'}
  # 다른 PC(NAS 관제 기록)에서 이미 시작한 RAW는 이 PC에서 배정·표시하지 않습니다(이 PC에 담당·실행 기록이 있으면 유지).
  # 다른 PC가 선점(NAS control/claims)했거나 이미 시작한 RAW도 같습니다(배정만 하고 시작 전인 것 포함).
  # 그런 RAW는 날짜별 칸에 '다른 PC 담당'으로 조회만 할 수 있게 따로 붙입니다(배정·실행·제외 불가).
- started_other={};elsewhere={}
+ started_other={};elsewhere={};claims=None
  try:
   if fleet.available():
    started_other=nas_view('started',fleet.started_elsewhere)
-   elsewhere={ep:pc for ep,pc in nas_view('claims',fleet.raw_claims).items() if pc!=fleet.PC_ID}
+   claims=nas_view('claims',fleet.raw_claims);elsewhere={ep:pc for ep,pc in claims.items() if pc!=fleet.PC_ID}
    for ep,pc in nas_view('distributed',fleet.raw_distributed).items():  # 연속 모드로 다른 PC에 분배한 RAW
     if pc!=fleet.PC_ID:elsewhere.setdefault(ep,pc)
    for ep,pc in started_other.items():elsewhere.setdefault(ep,pc)
- except Exception:started_other,elsewhere={},{}
+ except Exception:started_other,elsewhere,claims={},{},None
  mark('nas');queued=[ep for ep in episodes if raw_in_queue(ep,owners,latest)]
  episodes=[ep for ep in queued if ep not in elsewhere or owners.get(ep) or ep in latest]
  others=[ep for ep in queued if ep not in set(episodes)]
  # '내 작업에서 제외'한 RAW: 이 PC 기록은 NAS에도 남기고(예전 제외분 포함), 어느 PC든 제외한 RAW는 아무에게도 배정하지 않습니다.
  # 제외한 본인(제외 취소용)·관리자·이미 이 PC에서 담당/실행한 RAW가 아니면 목록에도 보이지 않습니다.
- local_excl=access.excluded_any(selected_worker(req))
+ local_excl=access.excluded_any(wid)
  # 제외 표시는 기억해 둔 값이 아니라 NAS에서 바로 읽습니다: 배정을 막는 근거라서, 다른 PC가 방금 제외한 RAW가
  # 잠깐이라도 이 PC에 배정되면 안 됩니다(선점과 달리 배정 시점에 다시 확인하는 장치가 없음). 파일 수가 적어 부담이 작습니다.
  excluded_by={ep:pc.upper() for ep,pc in global_excluded().items()}
  for ep,op in local_excl.items():
   if ep not in excluded_by:fleet.raw_exclude(ep);forget('nas:excluded');excluded_by[ep]=op
+ levels={};auto=[False]
+ def balance(load,active,free):
+  """PC 간 자동 균등: 이 PC 작업자의 목표. 이전 버전 PC가 켜져 있거나 NAS 기록을 못 읽으면 {} → 각자 정한 큐 크기."""
+  me=fleet.PC_ID.upper()
+  if claims is None or me not in load:return {}
+  try:others=fleet.raw_levels(nas_view('pcs',fleet.read_all),claims,excluded_by)
+  except Exception:return {}
+  if others is None:return {}
+  others={pc.upper():v for pc,v in others.items()};levels.update({pc:sum(v) for pc,v in others.items()});auto[0]=True
+  return {me:fleet.raw_share({**others,me:(active[me],load[me]-active[me])},free)[me]}
+ assigned,team=access.rebalance(wid,episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops(),balance=balance,unhold=cont_unhold,keep=my_distributed());mark('assign')
+ me=fleet.PC_ID.upper();_raw_active[0]=team['active'].get(me)
+ team['levels']=dict(sorted({**levels,me:team['load'][me]}.items())) if auto[0] else None
+ return dict(owners=owners,latest=latest,deferred=deferred,dropped=dropped,batch_states=batch_states,done=done,started_other=started_other,elsewhere=elsewhere,
+             queued=queued,episodes=episodes,others=others,excluded_by=excluded_by,assigned=assigned,team=team)
+
+_raw_active=[None]   # 이 PC 작업자가 시작했지만 추적 검수까지 끝나지 않은 RAW 수(로그인한 작업자가 없으면 None) → NAS 상태 meta raw_active
+
+@app.get('/api/raw-episodes')
+def raw_episodes(req:Request):
+ guard(req);marks=[('start',time.time())];mark=lambda name:marks.append((name,time.time()))
+ user=access.user(req);a=raw_assign(selected_worker(req),mark)
+ owners,latest,deferred,dropped,batch_states,done=(a[k] for k in ('owners','latest','deferred','dropped','batch_states','done'))
+ started_other,elsewhere,queued,episodes,others,excluded_by,assigned,team=(a[k] for k in ('started_other','elsewhere','queued','episodes','others','excluded_by','assigned','team'))
+ labels={'prepare_raw':'RAW 전처리','sam_settings_ready':'분할 설정 확인','sam3':'SAM3','mask_approved':'마스크 검수','preflight':'추적 사전 검사','track':'추적','tracking_approved':'추적 검수','prepare_reconstruction':'복원 준비','reconstruct':'3D 복원','hands':'MANO 피팅','validate':'결과 검사','publish':'최종 저장'}
  excluded=access.excluded_raw(user['name'],selected_worker(req))
  def hidden(ep):
   return user['role']!='admin' and ep in excluded_by and ep not in excluded and owners.get(ep)!=user['name'] and ep not in latest
- assigned,team=access.rebalance(selected_worker(req),episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops());mark('assign')
  episodes=[ep for ep in episodes if not hidden(ep)]
  others=[ep for ep in others if not hidden(ep)]
  out=[]
@@ -2146,7 +2181,7 @@ def raw_episodes(req:Request):
  if marks[-1][1]-marks[0][1]>=SLOW_REQUEST_S:print('slow raw-episodes: '+', '.join(f'{b[0]} {b[1]-a[1]:.1f}s' for a,b in zip(marks,marks[1:])),flush=True)
  return {'episodes':out,'team':{'total_users':team['total'],'operators':team['operators'],'admins':team['admins'],
          'target':team['targets'].get(user['name'],mine['target']),'targets':team['targets'],'default_target':access.ASSIGN_TARGET,
-         'my_queue':mine,'load':team['load'],'me':user['name'],'role':user['role'],'counts':counts}}
+         'my_queue':mine,'levels':team['levels'],'load':team['load'],'me':user['name'],'role':user['role'],'counts':counts}}
 
 def raw_counts(queued,excluded_by):
  """RAW 목록 머리의 개수. total: 제외한 RAW까지 포함한 전체, excluded: 어느 PC든 제외한 RAW(작업자 목록에는 안 보임),
@@ -3369,7 +3404,9 @@ def fleet_tick():
   fleet_process()
   try:fleet_redo_apply()
   except Exception as e:print('다시 검수 반영 실패:',e,flush=True)
-  snap=fleet_snapshot()
+  try:raw_assign(DEFAULT_WORKER)   # 화면이 닫혀 있어도 새 RAW를 PC 간에 고르게 채움
+  except Exception as e:print('RAW 자동 배정 실패:',getattr(e,'detail',None) or e,flush=True)
+  snap=fleet_snapshot();snap['meta']['raw_active']=_raw_active[0]
   try:reconcile_raw_claims(snap)
   except Exception as e:print('RAW 선점 정리 실패:',e,flush=True)
   fleet.publish_status(snap)
@@ -3456,13 +3493,18 @@ def fleet_report(req:Request):
  else:
   snap=fleet_snapshot();pcs=[dict(snap,pc=fleet.PC_ID,online=True,age=0,local_only=True)]
  started=dict(fleet.raw_claims()) if fleet.available() else {}
+ loads={}   # PC별 RAW 부하(자동 균등이 맞추는 수). 이전 버전 PC는 없음
+ for p in pcs:
+  n=(p.get('meta') or {}).get('raw_active')
+  if n is not None and fleet.available():
+   has=set(p.get('raw_started') or []);loads[p['pc']]=n+sum(pc==p['pc'] and e not in has for e,pc in started.items())
  out={'me':fleet.PC_ID,'nas':fleet.available(),'days':JOB_LOG_DAYS,'pcs':[],'jobs':[],'published':[],'runs':[],'mano_waiting':[],'frames':[]}
  for p in pcs:
   for e in p.get('raw_started') or []:started.setdefault(e,p['pc'])
   g=(p.get('gpu') or [None])[0]
   out['pcs'].append({'pc':p['pc'],'online':bool(p.get('online')),'missing':bool(p.get('missing')),'error':p.get('error'),'age':p.get('age'),
    'updated_at':(p.get('meta') or {}).get('updated_at'),'ui_url':(p.get('meta') or {}).get('ui_url'),'has_jobs':bool(p.get('has_jobs') or p.get('local_only')),
-   'gpu':g,'assignments':len(p.get('assignments') or []),'queue_target':queue_target_of(p['pc'].upper()) if fleet.available() else None,'default_queue':access.ASSIGN_TARGET,'idle':bool(p.get('idle')),'update':fleet.update_info(p['pc']) if fleet.available() else None})
+   'gpu':g,'assignments':len(p.get('assignments') or []),'raw_load':loads.get(p['pc']),'queue_target':queue_target_of(p['pc'].upper()) if fleet.available() else None,'default_queue':access.ASSIGN_TARGET,'idle':bool(p.get('idle')),'update':fleet.update_info(p['pc']) if fleet.available() else None})
   for k in ('jobs','published','runs','mano_waiting','frames'):
    out[k]+=[dict(r,pc=p['pc']) for r in p.get(k) or []]
  out['raw_free']=len(free_raws(started))
@@ -3748,7 +3790,11 @@ def cont_waiting_eps():
 
 def cont_waiting_ops():
  """대기열에서 기다리는 RAW → 넣은 작업자 (자동 배정의 큐 크기 계산용)"""
- with cont_db() as c:return {r[0]:r[1] for r in c.execute("SELECT raw_episode,operator FROM sam_queue WHERE state='waiting'")}
+ with cont_db() as c:return {r[0]:r[1] for r in c.execute("SELECT raw_episode,operator FROM sam_queue WHERE state='waiting' ORDER BY created,id")}
+
+def cont_unhold(ep,c):
+ """자동 균등으로 다른 PC에 넘길 RAW를 대기열에서 뺍니다(찍은 포인트 기록은 cancelled 행에 남음). 이미 시작했으면 False."""
+ return c.execute("UPDATE sam_queue SET state='cancelled',error='RAW 자동 균등: 다른 PC로 넘김' WHERE raw_episode=? AND state='waiting'",(ep,)).rowcount>0
 
 def raw_startable(req,ep,wid):
  """자동 배정·담당(access.selectable) 또는 이 PC에 연속 모드로 분배된 RAW"""

@@ -401,7 +401,7 @@ def raw_redo_mark(ep, by, note='', at=None):
 
 # ---- 작업자별 RAW 큐 크기: control/queue_targets/<이름>.json {"target": n, "by": ..., "at": ...} ----
 # 작업자(PC1~PC6 로그인 이름)가 직접 정합니다. 배정할 때마다 NAS 파일을 읽으므로 어느 PC 화면에서 바꿔도 바로 반영됩니다.
-QUEUE_MIN, QUEUE_MAX = 0, 50
+QUEUE_MIN, QUEUE_MAX = 0, 150
 # 작업자 이름: PC1~PC6 + 추가 로그인 이름(KAIST_EXTRA_LOGIN_NAMES, 예: Test 스택의 PCT)
 _EXTRA_NAMES = [n for n in os.environ.get('KAIST_EXTRA_LOGIN_NAMES', '').upper().replace(' ', '').split(',') if re.fullmatch(r'PC[A-Z0-9]{1,8}', n)]
 QUEUE_NAME = re.compile('|'.join([r'PC[1-6]'] + [re.escape(n) for n in _EXTRA_NAMES]))
@@ -449,6 +449,44 @@ def queue_targets():
     except OSError:
         pass
     return out
+
+
+# ---- RAW 자동 균등: PC마다 부하(추적 검수까지 끝나지 않은 RAW)가 같아지도록 남은 RAW를 나눕니다 ----
+BALANCE_STALE = 300   # 이 시간(초) 넘게 상태 갱신이 없는 PC는 나눌 대상에서 뺍니다
+
+
+def raw_levels(pcs, claims, excluded=()):
+    """{다른 PC: (시작한 RAW, 시작 전 RAW)}. 시작한 RAW = 첫 실행(추적 검수까지)이 안 끝난 것(meta raw_active), 시작 전 = 선점만 한 것.
+    시작 전은 남은 RAW와 같은 선점 기록으로 세므로, 다른 PC가 방금 가져간 RAW가 양쪽에서 빠지거나 두 번 세어지지 않습니다.
+    작업자가 로그인하지 않은 PC(raw_active=None)와 꺼진 PC는 뺍니다.
+    이 PC나 켜져 있는 다른 PC가 아직 raw_active를 올리지 않으면(이전 버전) None → 각자 정한 큐 크기를 그대로 씁니다."""
+    out, ready = {}, False
+    for p in pcs:
+        meta = p.get('meta')
+        if not meta or time.time() - float(meta.get('updated_at') or 0) > BALANCE_STALE:
+            continue
+        if 'raw_active' not in meta:
+            return None
+        if p['pc'] == PC_ID:
+            ready = True
+        elif meta['raw_active'] is not None:
+            started = set(p.get('raw_started') or [])
+            out[p['pc']] = (meta['raw_active'], sum(pc == p['pc'] and ep not in started and ep not in excluded
+                                                    for ep, pc in claims.items()))
+    return out if ready else None
+
+
+def raw_share(levels, free):
+    """PC별 목표 부하. levels: {PC: (시작한 RAW, 시작 전 RAW)}, free: 아무도 선점하지 않은 RAW 수.
+    시작한 RAW는 그대로 두고, 시작 전 RAW와 남은 RAW를 부하가 적은 PC부터 하나씩 나눕니다. 딱 나눠지지 않으면 이미 많이 가진 PC가
+    1개 더 갖습니다: 58·59·59는 그대로 두고, 새 RAW가 오면 58인 PC가 받습니다."""
+    goal = {pc: a for pc, (a, _) in levels.items()}
+    for _ in range(free + sum(n for _, n in levels.values())):
+        low = min((pc for pc in goal if goal[pc] < QUEUE_MAX), key=lambda pc: (goal[pc], -sum(levels[pc]), pc), default=None)
+        if low is None:
+            break
+        goal[low] += 1
+    return goal
 
 
 def raw_taken_elsewhere():

@@ -408,6 +408,11 @@ function renderRawTeam(){
  const t=rawTeam,el=$('rawTeam');if(!t){el.textContent='';renderQueueCtl();return}
  const tg=n=>(t.targets&&t.targets[n]!=null)?t.targets[n]:t.target;
  const ops=t.operators.map(n=>escape(n)+' '+(t.load[n]||0)+'/'+tg(n)+(n===t.me?' (나)':'')).join(' · ');
+ if(t.levels){
+  el.innerHTML='PC마다 같은 수가 되도록 남은 RAW를 자동으로 나눕니다(추적 검수가 끝나 수가 줄어든 PC부터 새 RAW를 받음).<br>'+
+   Object.entries(t.levels).map(([n,v])=>escape(n)+' <b>'+v+'</b>'+(n===t.me?' (나)':'')).join(' · ');
+  renderQueueCtl();return;
+ }
  el.innerHTML='로그인 사용자 '+t.total_users+'명 · 작업자 '+t.operators.length+'명(관리자 '+t.admins+'명 제외) · 작업자마다 각자 정한 큐 크기(기본 '+(t.default_target??t.target)+'개)만큼 자동 배정, 첫 실행(추적 검수까지)이 끝나면 남은 RAW에서 다시 채웁니다.'+(ops?'<br>'+ops:'');
  renderQueueCtl();
 }
@@ -415,7 +420,7 @@ function renderRawTeam(){
 let queueSaving=false;
 function renderQueueCtl(){
  const box=$('rawQueueCtl'),t=rawTeam,q=t&&t.my_queue;
- if(!q||!/^PC[1-6]$/.test(t.me||'')){box.hidden=true;return}
+ if(!q||t.levels||!/^PC[1-6]$/.test(t.me||'')){box.hidden=true;return}
  box.hidden=false;
  const input=$('rawQueueInput');
  if(document.activeElement!==input&&!queueSaving){input.value=q.target;input.min=q.min;input.max=q.max}
@@ -423,7 +428,7 @@ function renderQueueCtl(){
 }
 async function saveQueueTarget(){
  const input=$('rawQueueInput'),v=Number(input.value),q=rawTeam&&rawTeam.my_queue;
- if(!q||!Number.isInteger(v)||v<q.min||v>q.max){notice('큐 크기는 '+(q?q.min:0)+'~'+(q?q.max:50)+'개 사이 정수로 입력하세요.',true);return}
+ if(!q||!Number.isInteger(v)||v<q.min||v>q.max){notice('큐 크기는 '+(q?q.min:0)+'~'+(q?q.max:150)+'개 사이 정수로 입력하세요.',true);return}
  if(v===q.target&&q.custom)return;
  // 브라우저 confirm()은 크롬에서 '추가 대화상자 차단'이 체크되면 창 없이 곧바로 취소되어 줄이기만 안 되므로 페이지 안 대화상자를 씁니다.
  if(v<q.target&&!await hcAsk('내 RAW 큐 줄이기','내 큐를 '+q.target+'개 → '+v+'개로 줄입니다.\n시작하지 않은 배정 중 늦은 촬영부터 풀려 다른 작업자에게 갈 수 있습니다(시작한 RAW는 그대로).','줄이기')){input.value=q.target;return}
