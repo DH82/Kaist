@@ -4,7 +4,7 @@ from pathlib import Path
 DEFAULT_WORKER='gpu_4090_a'
 # Airflow에 동시에 열려 있을 수 있는 실행 수(설정·검수 승인 대기 포함). 실제 계산 동시 수와 순서(선착순)는
 # GPU PC Worker의 자리(gpu_slots.py)가 정합니다. 대기 중인 실행이 새 실행을 막지 않게 넉넉히 둡니다.
-MAX_OPEN_RUNS=50
+MAX_OPEN_RUNS=150
 POOL_SLOTS=6
 REGISTRY=Path(os.environ.get('KAIST_WORKERS_FILE',str(Path(__file__).with_name('workers.json'))))
 def workers():
