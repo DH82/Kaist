@@ -452,7 +452,8 @@ function hcEditPng(e,source=e.mask){
 function hcEditItems(cams){return cams.map(cam=>{const e=hcEdit.cams[cam];return {cam,obj:e.obj,frame:e.frame,file_sha256:e.data.file_sha256,png:hcEditPng(e),
  ...(e.sides?{sides:Object.fromEntries(Object.entries(e.sides).map(([s,c])=>[s,hcEditPng(e,c)])),sides_sha256:e.data.sides_sha256}:{})}})}
 function hcSideFields(it){return it.sides?{sides:it.sides,sides_sha256:it.sides_sha256}:{}}
-function hcPostTo(path,data){return hcRequest(path+'/edit',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(data)})}
+// 저장 요청이 실패해도(일부만 저장됐거나 다른 곳에서 변경된 경우 포함) 미리 받아 둔 사진을 버리도록 hcImageRev를 올립니다.
+function hcPostTo(path,data){return hcRequest(path+'/edit',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':hcToken},body:JSON.stringify(data)}).finally(()=>{hcImageRev++})}
 // items를 저장합니다. 저장된 항목은 done에 넣습니다(옛 워커의 카메라별 저장이 중간에 실패해도 어디까지 저장됐는지 알 수 있게).
 async function hcSaveItems(path,items,done=[]){
  // 수정한 카메라를 요청 한 번으로 저장합니다. 응답에 새 검수 기준값(basis)·승인 상태가 함께 옵니다.

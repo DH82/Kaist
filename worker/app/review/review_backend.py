@@ -1,12 +1,71 @@
 """Runs under server Python, using the existing mask approval implementation."""
-import argparse
+import json
 import os
+import sys
+
+
+# ---- 검수 프레임 사진: 상주 프로세스 ----
+# Worker는 사진 한 장마다 이 스크립트를 새로 띄웁니다. 이미지 라이브러리를 매번 불러오면 프레임당 약 0.1초가 걸려,
+# 여기(무거운 import 전)에서 상주 프로세스에 요청만 넘기고 바로 끝냅니다. 상주 프로세스가 없거나 답이 없으면
+# 예전처럼 직접 그리고, 다음 요청을 위해 하나를 뒤에서 띄웁니다. 오래 쓰지 않으면 스스로 끝납니다.
+IMAGE_SERVERS, IMAGE_IDLE_SEC, IMAGE_WAIT_SEC = 4, 600, 10
+CODE_FILES = ('mask_review.py', 'resume_steps.py', 'stage_refs.py', 'mask_paths.py', 'sam_settings.py')
+
+
+def image_socket(config):
+    """코드·설정이 바뀌면 경로도 바뀌어, 예전 코드로 떠 있는 상주 프로세스에는 묻지 않습니다."""
+    import zlib
+    with open(config) as f:
+        scripts = json.load(f)['scripts_dir']
+    stamp = [os.path.abspath(config)]
+    for path in (os.path.abspath(__file__), config, *(os.path.join(scripts, n) for n in CODE_FILES)):
+        try:
+            st = os.stat(path);stamp.append((st.st_mtime_ns, st.st_ino))
+        except OSError:
+            stamp.append(None)
+    folder = f'/tmp/kaist-review-{os.getuid()}'
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if os.stat(folder).st_uid != os.getuid():
+        raise OSError('다른 사용자의 폴더입니다')
+    return f'{folder}/{zlib.crc32(repr(stamp).encode()):08x}.sock'
+
+
+def ask_image_server(argv):
+    """상주 프로세스의 (성공 여부, 내용). 쓸 수 없으면 None(직접 그림)."""
+    import socket
+    try:
+        config = argv[argv.index('--config') + 1]
+        path = image_socket(config)
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(IMAGE_WAIT_SEC)
+            try:
+                s.connect(path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                import subprocess
+                # 출력 통로를 물려받으면 Worker가 이 요청이 끝나지 않은 줄 알고 기다리므로 모두 끊습니다.
+                subprocess.Popen([sys.executable, os.path.abspath(__file__), 'serve', '--config', config, '--socket', path],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return None
+            s.sendall(json.dumps(argv).encode() + b'\n')
+            with s.makefile('rb') as f:
+                head = json.loads(f.readline())
+                body = f.read(head['size'])
+            return (head['ok'], body) if len(body) == head['size'] else None
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['image']:
+    answer = ask_image_server(sys.argv[1:])
+    if answer:
+        (sys.stdout if answer[0] else sys.stderr).buffer.write(answer[1])
+        sys.exit(0 if answer[0] else 1)
+
+import argparse
 import hashlib
 import io
-import json
 import re
 from pathlib import Path
-import sys
 from PIL import Image
 from contextlib import contextmanager
 import fcntl
@@ -43,7 +102,8 @@ def context(config, episode):
     if not re.fullmatch(r'ep_[A-Za-z0-9_]+', episode):
         raise ValueError('Invalid episode')
     cfg = json.loads(Path(config).read_text())
-    sys.path.insert(0, cfg['scripts_dir'])
+    if cfg['scripts_dir'] not in sys.path:
+        sys.path.insert(0, cfg['scripts_dir'])
     import mask_review as review
     project = Path(cfg['project_dir'])
     return review, project, episode
@@ -149,14 +209,32 @@ def decide(review, project, ep, data):
         raise ValueError('Invalid decision')
 
 
-def image(review, project, ep, cam, frame, mode, colors=None):
+_basis_ok = {}
+
+
+def check_basis(review, d, draft, ttl):
+    """require_basis는 에피소드의 원본 마스크 전체를 확인합니다. 프레임을 넘기는 동안 사진마다 되풀이하지 않도록
+    통과한 결과만 ttl초 다시 씁니다. 사진 표시에만 쓰며, 저장·승인은 늘 새로 확인합니다."""
+    if not ttl:
+        return review.require_basis(d, draft)
+    stat = (draft/'basis.json').stat()
+    key, now = (str(draft), stat.st_ino, stat.st_mtime_ns), time.monotonic()
+    if now - _basis_ok.get(key, -ttl) < ttl:
+        return
+    review.require_basis(d, draft)
+    if len(_basis_ok) > 100:
+        _basis_ok.clear()
+    _basis_ok[key] = now
+
+
+def image(review, project, ep, cam, frame, mode, colors=None, basis_ttl=0):
     # Read-only requests must not compete for the nonblocking writer lock.
     # Draft creation and all mutations remain locked in inspect()/decide().
     d = review.root(project, ep)
     draft = d/'review/draft'
     if not draft.is_dir():
         raise ValueError('먼저 검수 시작을 눌러 초안을 불러오세요.')
-    review.require_basis(d, draft)
+    check_basis(review, d, draft, basis_ttl)
     prepared = review.source(d)
     n = json.loads((prepared/'metadata.json').read_text())['frame_num']
     if cam not in range(4) or frame not in range(n) or mode not in ('overlay','rgb','hand','object'):
@@ -450,12 +528,69 @@ def hex_colors(object_color, hand_color):
     return out
 
 
-if __name__ == '__main__':
-    p = argparse.ArgumentParser();p.add_argument('action', choices=['inspect','image','decision','queue','tracking_inspect','tracking_decision','tracking_video'])
-    p.add_argument('--config',required=True);p.add_argument('--episode',required=True)
+def image_args(a, basis_ttl=0):
+    review, project, ep = context(a.config, a.episode)
+    return image(review, project, ep, a.cam, a.frame, a.mode, hex_colors(a.object_color, a.hand_color), basis_ttl)
+
+
+def serve_one(conn):
+    conn.settimeout(IMAGE_WAIT_SEC)
+    with conn, conn.makefile('rb') as f:
+        argv = json.loads(f.readline())
+        try:
+            ok, value = True, image_args(parser().parse_args(argv), basis_ttl=5)
+        except Exception as ex:
+            ok, value = False, (str(ex) + '\n').encode()
+        conn.sendall(json.dumps({'ok': ok, 'size': len(value)}).encode() + b'\n' + value)
+
+
+def serve(path):
+    """사진 상주 프로세스 IMAGE_SERVERS개. 같은 경로에는 한 벌만 뜹니다(파일 잠금)."""
+    import socket
+    with open(path + '.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with socket.socket(socket.AF_UNIX) as s:
+            Path(path).unlink(missing_ok=True)
+            s.bind(path);s.listen(64);s.settimeout(IMAGE_IDLE_SEC)
+            children = []
+            for _ in range(IMAGE_SERVERS - 1):
+                pid = os.fork()
+                if not pid:
+                    children = None
+                    break
+                children.append(pid)
+            while True:
+                try:
+                    conn, _ = s.accept()
+                except TimeoutError:
+                    break
+                try:
+                    serve_one(conn)
+                except (OSError, ValueError):  # 요청한 쪽이 먼저 끊음
+                    pass
+            if children is None:
+                os._exit(0)
+            for pid in children:
+                os.waitpid(pid, 0)
+            Path(path).unlink(missing_ok=True)
+
+
+def parser():
+    p = argparse.ArgumentParser();p.add_argument('action', choices=['inspect','image','serve','decision','queue','tracking_inspect','tracking_decision','tracking_video'])
+    p.add_argument('--config',required=True);p.add_argument('--episode',default='')
     p.add_argument('--cam',type=int);p.add_argument('--frame',type=int);p.add_argument('--mode',default='overlay');p.add_argument('--group')
     p.add_argument('--object-color',default='');p.add_argument('--hand-color',default='')
-    a = p.parse_args()
+    p.add_argument('--socket')
+    return p
+
+
+if __name__ == '__main__':
+    a = parser().parse_args()
+    if a.action == 'serve':
+        serve(a.socket);sys.exit(0)
     try:
         review, project, ep = context(a.config,a.episode)
         if a.action == 'queue':
@@ -467,7 +602,7 @@ if __name__ == '__main__':
         elif a.action == 'tracking_video':
             print(json.dumps(tracking_video(project,ep,a.group)))
         elif a.action == 'image':
-            sys.stdout.buffer.write(image(review,project,ep,a.cam,a.frame,a.mode,hex_colors(a.object_color,a.hand_color)))
+            sys.stdout.buffer.write(image_args(a))
         else:
             result = inspect(review,project,ep) if a.action == 'inspect' else decide(review,project,ep,json.load(sys.stdin))
             print(json.dumps(result,ensure_ascii=False))

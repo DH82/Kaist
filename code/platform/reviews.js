@@ -14,7 +14,8 @@ function hcApplyMaskColors(){
 // 색을 바꾸면 지금 프레임 이미지만 새 색으로 다시 받습니다(저장하지 않은 수정은 그대로 둡니다).
 function hcRefreshImages(){
  if(!hcMeta||hcStage!=='mask'||hcFrameLoading)return;
- for(let cam=0;cam<4;cam++){const img=$('hcImage'+cam);if(!img)continue;const url=hcImageUrl(cam,hcFrame,hcShownMode);img.src=url;img.onclick=()=>window.open(url,'_blank','noopener')}
+ const epoch=hcEpoch,frame=hcFrame,mode=hcShownMode,key=hcFrameKey(frame,mode);
+ hcFrameImages(frame,mode).promise.then(images=>{if(epoch===hcEpoch&&hcMeta&&key===hcFrameKey(frame,mode)){hcPutImages(images,frame,mode);hcEnable();hcPrefetch()}});
  if(typeof hcEditRender==='function')for(let cam=0;cam<4;cam++)hcEditRender(cam);
 }
 function hcSetMaskColor(kind,value,save){
@@ -88,7 +89,7 @@ async function openReview(episode,stage='mask'){
  if(page!=='review')hcReturnPage=page;
  else if(!$('hcQueuePanel').classList.contains('hidden'))hcReturnPage='review';
  $('hcList').hidden=hcReturnPage==='review';$('hcBack').textContent=hcReturnPage==='review'?'← 검수 목록':hcReturnPage==='jobs'?(currentUser.role==='admin'?'← 전체 작업 현황':'← 내 작업 현황'):'← 이전 화면';
- const generation=++hcLoadGeneration;hcStop();hcFrameLoading=false;hcFramePending=null;hcMeta=null;hcStage=stage;hcEpoch++;$('hcQueuePanel').classList.add('hidden');$('hcWorkspace').classList.remove('hidden');show('review');rememberPage('review/'+encodeURIComponent(episode)+'/'+stage);$('hcMedia').classList.add('hidden');$('hcDecision').classList.add('hidden');$('hcResult').textContent='';$('hcSpotNav')?.remove();hcFollowStop();$('hcNote').value='';
+ const generation=++hcLoadGeneration;hcStop();hcFrameLoading=false;hcFramePending=null;hcFrameCache.clear();hcFrameDir=1;hcMeta=null;hcStage=stage;hcEpoch++;$('hcQueuePanel').classList.add('hidden');$('hcWorkspace').classList.remove('hidden');show('review');rememberPage('review/'+encodeURIComponent(episode)+'/'+stage);$('hcMedia').classList.add('hidden');$('hcDecision').classList.add('hidden');$('hcResult').textContent='';$('hcSpotNav')?.remove();hcFollowStop();$('hcNote').value='';
  $('hcState').textContent='검수 대상 확인 중';$('hcState').className='badge';$('hcEpisode').textContent=episode;$('hcTitle').textContent=stage==='mask'?'마스크 HC 검수':'추적 HC 검수';hcStatus('검수 대상과 최신 승인 상태를 확인하는 중…');
  try{
   const path=HC_BASE+'/episodes/'+encodeURIComponent(episode)+(stage==='tracking'?'/tracking':'');
@@ -140,20 +141,74 @@ async function hcShowFrame(value,skipEditCheck=false,keepEditsUntilLoaded=false)
  if(!skipEditCheck&&hcEditDirty()){hcStop();hcFrameAsking=true;let ok;try{ok=await hcEditResolve()}finally{hcFrameAsking=false}
   if(!ok){hcFramePending=null;$('hcSlider').value=hcFrame;$('hcMaskMode').value=hcShownMode;return}if(!hcMeta||hcFrameLoading)return
   if(hcFramePending!==null){value=hcFramePending;hcFramePending=null}}
- if(!keepEditsUntilLoaded)hcEditReset();hcShownMode=$('hcMaskMode').value;hcFrameLoading=true;hcFrame=Math.max(0,Math.min(hcMeta.frames-1,Number(value)));$('hcSlider').value=hcFrame;$('hcFrameLabel').textContent=(hcFrame+1)+' / '+hcMeta.frames+'프레임';['hcPrevFrame','hcNextFrame','hcFirst','hcMiddle','hcLast','hcMaskMode'].forEach(id=>$(id).disabled=true);
- const epoch=++hcEpoch,frame=hcFrame,mode=$('hcMaskMode').value;
+ if(!keepEditsUntilLoaded)hcEditReset();
+ const from=hcFrame;hcShownMode=$('hcMaskMode').value;hcFrameLoading=true;hcFrame=Math.max(0,Math.min(hcMeta.frames-1,Number(value)));if(hcFrame!==from)hcFrameDir=hcFrame>from?1:-1;
+ $('hcSlider').value=hcFrame;$('hcFrameLabel').textContent=(hcFrame+1)+' / '+hcMeta.frames+'프레임';
+ const epoch=++hcEpoch,frame=hcFrame,mode=hcShownMode;
+ // 미리 받아 둔 프레임이면 바로 바뀌므로 버튼을 껐다 켜지 않습니다(깜빡임 방지).
+ if(!hcFrameReady(frame,mode))['hcPrevFrame','hcNextFrame','hcFirst','hcMiddle','hcLast','hcMaskMode'].forEach(id=>$(id).disabled=true);
  // 이 프레임의 수정을 아직 뒤에서 저장 중이면 끝난 뒤 받아야 저장된 마스크가 보입니다.
  if(hcSaveBusy(hcPath,frame)){await hcSaveQueue.tail;if(epoch!==hcEpoch)return}
- await Promise.all([0,1,2,3].map(cam=>new Promise(resolve=>{
-  const img=$('hcImage'+cam),url=hcImageUrl(cam,frame,mode);
-  img.onload=()=>{if(img.naturalWidth)img.parentElement.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;if(epoch===hcEpoch&&mode==='overlay'){hcVisited[cam].add(frame);hcEnable()}resolve()};
-  img.onerror=()=>{if(epoch!==hcEpoch){resolve();return}hcStatus('카메라 '+(cam+1)+' 이미지를 불러오지 못했습니다. 새로 불러오기를 눌러주세요.',true);hcStop();resolve()};
-  img.src=url;img.onclick=()=>window.open(url,'_blank','noopener');
- })));
- if(epoch!==hcEpoch)return;hcFrameLoading=false;if(keepEditsUntilLoaded)hcEditReset();if(typeof hcEditWarm==="function")hcEditWarm();
+ const images=await hcFrameImages(frame,mode).promise;
+ if(epoch!==hcEpoch)return;
+ hcPutImages(images,frame,mode);
+ hcFrameLoading=false;if(keepEditsUntilLoaded)hcEditReset();if(typeof hcEditWarm==="function")hcEditWarm();
  ['hcFirst','hcMiddle','hcLast','hcSlider','hcMaskMode'].forEach(id=>$(id).disabled=false);
  $('hcPrevFrame').disabled=hcFrame===0;$('hcNextFrame').disabled=hcFrame===hcMeta.frames-1;hcEnable();
- if(hcFramePending!==null){const next=hcFramePending;hcFramePending=null;if(next!==hcFrame)hcShowFrame(next,true)}
+ if(hcFramePending!==null){const next=hcFramePending;hcFramePending=null;if(next!==hcFrame){hcShowFrame(next,true);return}}
+ hcPrefetch();
+}
+// ---- 프레임 미리 받기 ----
+// 가는 방향의 프레임을 카메라 4장씩 미리 받아 두고, 4장이 모두 준비되면 한꺼번에 바꿉니다.
+// 키에 hcImageRev·마스크 색이 들어 있어 마스크를 저장하거나 색을 바꾸면 예전 사진은 다시 쓰이지 않습니다.
+// 다른 사람이 같은 에피소드를 고칠 수도 있으므로 오래된 사진(HC_FRAME_TTL_MS)은 새로 받습니다.
+const HC_PREFETCH_AHEAD=12,HC_FRAME_CACHE=24,HC_FRAME_TTL_MS=30000,HC_PLAY_MS=100;
+const hcFrameCache=new Map();let hcFrameDir=1,hcPrefetching=false;
+const hcFrameKey=(frame,mode)=>hcImageUrl('all',frame,mode);
+function hcFrameEntry(frame,mode){const e=hcFrameCache.get(hcFrameKey(frame,mode));return e&&Date.now()-e.at<HC_FRAME_TTL_MS?e:null}
+function hcFrameReady(frame,mode){return Boolean(hcFrameEntry(frame,mode)?.ready)}
+function hcLoadImage(url){
+ const img=new Image();img.src=url;
+ // decode까지 끝내 두어야 화면에 넣는 순간 빈 칸 없이 바로 그려집니다.
+ return img.decode().catch(()=>{}).then(()=>({img,url,ok:img.complete&&img.naturalWidth>0}));
+}
+function hcFrameImages(frame,mode){
+ const found=hcFrameEntry(frame,mode);if(found)return found;
+ const key=hcFrameKey(frame,mode),entry={at:Date.now(),ready:false};
+ entry.promise=Promise.all([0,1,2,3].map(cam=>hcLoadImage(hcImageUrl(cam,frame,mode)))).then(images=>{
+  if(images.every(x=>x.ok))entry.ready=true;else if(hcFrameCache.get(key)===entry)hcFrameCache.delete(key);  // 실패한 프레임은 다음에 다시 받습니다
+  return images;
+ });
+ hcFrameCache.delete(key);hcFrameCache.set(key,entry);
+ while(hcFrameCache.size>HC_FRAME_CACHE)hcFrameCache.delete(hcFrameCache.keys().next().value);
+ return entry;
+}
+function hcPutImages(images,frame,mode){
+ images.forEach(({img,url,ok},cam)=>{
+  const old=$('hcImage'+cam);if(!old)return;
+  // 실패한 카메라도 바꿔 넣습니다. 이전 프레임 사진이 새 프레임 번호로 남아 있으면 안 됩니다.
+  if(old!==img){old.removeAttribute('id');img.id='hcImage'+cam;img.alt='카메라 '+(cam+1)+' 마스크';old.replaceWith(img)}
+  img.onclick=()=>window.open(url,'_blank','noopener');
+  if(!ok){hcStatus('카메라 '+(cam+1)+' 이미지를 불러오지 못했습니다. 새로 불러오기를 눌러주세요.',true);hcStop();return}
+  img.parentElement.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;
+  if(mode==='overlay')hcVisited[cam].add(frame);  // 미리 받은 것만으로는 확인한 프레임으로 치지 않습니다
+ });
+}
+// 한 번에 한 프레임(4장)씩만 받아, 지금 보는 프레임과 다른 화면 요청이 밀리지 않게 합니다.
+async function hcPrefetch(){
+ if(hcPrefetching)return;hcPrefetching=true;
+ try{
+  for(;;){
+   if(!hcMeta||hcStage!=='mask'||page!=='review'||document.hidden||hcFrameLoading||hcBatch.running)return;
+   let next=null;
+   for(let i=1;i<=HC_PREFETCH_AHEAD;i++){
+    const f=hcFrame+i*hcFrameDir;if(f<0||f>=hcMeta.frames)break;
+    if(!hcSaveBusy(hcPath,f)&&!hcFrameReady(f,hcShownMode)){next=f;break}
+   }
+   if(next===null)return;
+   const images=await hcFrameImages(next,hcShownMode).promise;if(!images.every(x=>x.ok))return;
+  }
+ }finally{hcPrefetching=false}
 }
 function hcSeek(frame){hcStop();if(!hcMeta)return;hcVideos().forEach(v=>{if(v.readyState>=1)v.currentTime=Math.min(frame/hcMeta.fps,Math.max(0,v.duration-.03))})}
 let hcConfirmPending=false;
@@ -207,7 +262,7 @@ $('hcSlider').oninput=e=>{hcStop();hcShowFrame(e.target.value)};$('hcMaskMode').
 for(const [id,kind] of [['hcColorObject','object'],['hcColorHand','hand']]){$(id).oninput=e=>hcSetMaskColor(kind,e.target.value,false);$(id).onchange=e=>hcSetMaskColor(kind,e.target.value,true)}
 $('hcColorReset').onclick=()=>{hcMaskColors={...HC_COLOR_DEFAULT};try{localStorage.removeItem('kaistHcMaskColors')}catch(_){}hcApplyMaskColors();hcRefreshImages()};
 hcApplyMaskColors();
-$('hcPlay').onclick=async()=>{if(!hcMeta)return;if(hcTimer){hcStop();return}if(!await hcEditResolve('재생'))return;let loading=false;$('hcPlay').textContent='❚❚ 일시정지';hcTimer=setInterval(async()=>{if(loading)return;if(hcFrame>=hcMeta.frames-1){hcStop();return}loading=true;await hcShowFrame(hcFrame+1);loading=false},350)};
+$('hcPlay').onclick=async()=>{if(!hcMeta)return;if(hcTimer){hcStop();return}if(!await hcEditResolve('재생'))return;let loading=false;$('hcPlay').textContent='❚❚ 일시정지';hcTimer=setInterval(async()=>{if(loading)return;if(hcFrame>=hcMeta.frames-1){hcStop();return}loading=true;try{await hcShowFrame(hcFrame+1)}finally{loading=false}},HC_PLAY_MS)};
 $('hcTrackPlay').onclick=()=>Promise.allSettled(hcVideos().map(v=>v.play()));$('hcTrackPause').onclick=hcStop;
 $('hcTrackFirst').onclick=()=>hcSeek(0);$('hcTrackMiddle').onclick=()=>hcSeek(Math.floor(hcMeta.frames/2));$('hcTrackLast').onclick=()=>hcSeek(hcMeta.frames-1);
 hcVideos().forEach((v,i)=>{v.ontimeupdate=()=>{if(!hcMeta||hcStage!=='tracking')return;$('hcTrackFrame').textContent=Math.min(hcMeta.frames,Math.floor(v.currentTime*hcMeta.fps)+1)+' / '+hcMeta.frames+'프레임';const other=hcVideos()[1-i];if(other.readyState>=1&&Math.abs(v.currentTime-other.currentTime)>.2)other.currentTime=v.currentTime};v.onplay=()=>{const other=hcVideos()[1-i];if(other.paused)other.play().catch(()=>{})};v.onpause=()=>{const other=hcVideos()[1-i];if(!other.paused)other.pause()}});
