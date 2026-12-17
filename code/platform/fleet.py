@@ -8,7 +8,7 @@ NAS는 NFS v3(local_lock=none)라 여러 PC가 SQLite 파일 하나에 동시에
 
 NAS의 control/status/*.sqlite 는 sqlite3 등으로 바로 열어 조회할 수 있습니다(읽기 전용으로 여세요).
 """
-import json, os, re, secrets, shutil, sqlite3, tempfile, time
+import datetime, json, os, re, secrets, shutil, sqlite3, tempfile, time
 from pathlib import Path
 
 PCS = [f'pc{i}' for i in range(1, 7)]
@@ -402,6 +402,20 @@ def raw_redo_mark(ep, by, note='', at=None):
 # ---- 작업자별 RAW 큐 크기: control/queue_targets/<이름>.json {"target": n, "by": ..., "at": ...} ----
 # 작업자(PC1~PC6 로그인 이름)가 직접 정합니다. 배정할 때마다 NAS 파일을 읽으므로 어느 PC 화면에서 바꿔도 바로 반영됩니다.
 QUEUE_MIN, QUEUE_MAX = 0, 150
+# PC 간 자동 균등은 이 시각까지만 씁니다(2026-12-18 09:00 한국 시간). 그 뒤에는 작업자마다 정한 큐 크기(최대 QUEUE_MAX_MANUAL개)로 채웁니다.
+BALANCE_UNTIL = datetime.datetime(2026, 12, 18, 9, tzinfo=datetime.timezone(datetime.timedelta(hours=9))).timestamp()
+QUEUE_MAX_MANUAL = 50
+
+
+def balance_on():
+    return time.time() < BALANCE_UNTIL
+
+
+def queue_max():
+    """지금 정할 수 있는 큐 크기의 최댓값."""
+    return QUEUE_MAX if balance_on() else QUEUE_MAX_MANUAL
+
+
 # 작업자 이름: PC1~PC6 + 추가 로그인 이름(KAIST_EXTRA_LOGIN_NAMES, 예: Test 스택의 PCT)
 _EXTRA_NAMES = [n for n in os.environ.get('KAIST_EXTRA_LOGIN_NAMES', '').upper().replace(' ', '').split(',') if re.fullmatch(r'PC[A-Z0-9]{1,8}', n)]
 QUEUE_NAME = re.compile('|'.join([r'PC[1-6]'] + [re.escape(n) for n in _EXTRA_NAMES]))
@@ -412,22 +426,22 @@ def _queue_dir():
 
 
 def queue_target_get(name):
-    """작업자가 정한 큐 크기. 정한 적 없거나 읽을 수 없으면 None."""
+    """작업자가 정한 큐 크기(지금 최댓값보다 크면 최댓값). 정한 적 없거나 읽을 수 없으면 None."""
     if not QUEUE_NAME.fullmatch(name or '') or not available():
         return None
     try:
         v = json.loads((_queue_dir() / f'{name}.json').read_text()).get('target')
     except (OSError, ValueError, AttributeError):
         return None
-    return v if isinstance(v, int) and not isinstance(v, bool) and QUEUE_MIN <= v <= QUEUE_MAX else None
+    return min(v, queue_max()) if isinstance(v, int) and not isinstance(v, bool) and QUEUE_MIN <= v <= QUEUE_MAX else None
 
 
 def queue_target_set(name, target, by):
     """원자적으로 씁니다(임시 파일 → rename, NFS에서도 읽는 쪽은 완성된 파일만 봄)."""
     if not QUEUE_NAME.fullmatch(name or ''):
         raise ValueError('작업자 이름이 잘못되었습니다.')
-    if not isinstance(target, int) or isinstance(target, bool) or not QUEUE_MIN <= target <= QUEUE_MAX:
-        raise ValueError(f'큐 크기는 {QUEUE_MIN}~{QUEUE_MAX}개입니다.')
+    if not isinstance(target, int) or isinstance(target, bool) or not QUEUE_MIN <= target <= queue_max():
+        raise ValueError(f'큐 크기는 {QUEUE_MIN}~{queue_max()}개입니다.')
     d = _queue_dir()
     d.mkdir(parents=True, exist_ok=True)
     data = {'target': target, 'by': by, 'from_pc': PC_ID, 'at': time.time()}
@@ -489,6 +503,23 @@ def raw_share(levels, free):
             break
         goal[low] += 1
     return goal
+
+
+RELEVEL_SECONDS = 600
+
+
+def relevel_request(by):
+    """균등 다시 맞추기: 앞으로 RELEVEL_SECONDS 동안, 평균보다 많이 가진 PC가 포인트를 찍지 않은 시작 전 RAW를 내놓습니다."""
+    tmp = CONTROL / f'.relevel.{secrets.token_hex(4)}.tmp'
+    tmp.write_text(json.dumps({'at': time.time(), 'by': by}, ensure_ascii=False))
+    os.replace(tmp, CONTROL / 'relevel.json')
+
+
+def relevel_on():
+    try:
+        return 0 <= time.time() - float(json.loads((CONTROL / 'relevel.json').read_text())['at']) < RELEVEL_SECONDS
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def raw_taken_elsewhere():

@@ -27,11 +27,13 @@ class ShareTests(unittest.TestCase):
 
 
 class BalanceTests(unittest.TestCase):
+    until = fleet.BALANCE_UNTIL
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); self.tmp = Path(tmp.name)
         env = patch.dict(os.environ, KAIST_INTAKE_DB=str(self.tmp / 'pc1.sqlite'), KAIST_AIRFLOW_API_URL='')
         env.start(); self.addCleanup(env.stop)
-        for obj, name, value in [(fleet, 'CONTROL', self.tmp / 'control'), (fleet, 'PC_ID', 'pc1')]:
+        for obj, name, value in [(fleet, 'CONTROL', self.tmp / 'control'), (fleet, 'PC_ID', 'pc1'), (fleet, 'BALANCE_UNTIL', float('inf'))]:
             p = patch.object(obj, name, value); p.start(); self.addCleanup(p.stop)
         (self.tmp / 'control').mkdir()
         for name in ('PC1', 'PC2'): fleet.queue_target_set(name, 5, name)
@@ -93,6 +95,38 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(fleet.raw_claims(), before)
         with patch.object(fleet, 'raw_claims', side_effect=OSError('NAS')): self.tick('pc1', publish=False)
         self.assertEqual(fleet.raw_claims(), before)
+
+    def test_manual_queue_returns_when_balance_ends(self):
+        for _ in range(3): self.tick('pc1')
+        self.assertEqual(self.claims(), {'pc1': 60})
+        fleet.queue_target_set('PC1', 100, 'PC1')
+        with patch.object(fleet, 'BALANCE_UNTIL', time.time() - 1):
+            team = self.tick('pc1')   # 저장된 100개는 최대 50개로, 시작 전 배정 10개는 풀림
+            self.assertIsNone(team['levels']); self.assertEqual(self.claims(), {'pc1': 50})
+            self.assertEqual(ui.queue_target_info('PC1')['max'], 50)
+            with self.assertRaises(ValueError): fleet.queue_target_set('PC1', 51, 'PC1')
+            self.tick('pc2'); self.assertEqual(self.claims(), {'pc1': 50, 'pc2': 5})
+
+    def test_relevel_moves_only_raws_without_points(self):
+        for _ in range(3): self.tick('pc1')
+        with ui.cont_db() as c:   # 늦은 촬영 20개는 포인트를 찍음(10개 대기, 10개 시작 실패)
+            for i, ep in enumerate(EPS[40:]):
+                c.execute("INSERT INTO sam_queue(raw_episode,operator,worker_id,sam_prompt,points,created,state) VALUES(?,'PC1',?,'t','{}',?,?)",
+                          (ep, ui.DEFAULT_WORKER, i, 'waiting' if i < 10 else 'failed'))
+        for _ in range(3): self.tick('pc2'); self.tick('pc1')
+        self.assertEqual(self.claims(), {'pc1': 60})
+        fleet.relevel_request('test')
+        for _ in range(4): self.tick('pc1'); self.tick('pc2')
+        self.assertEqual(self.claims(), {'pc1': 30, 'pc2': 30})
+        self.assertEqual({ep for ep, pc in fleet.raw_claims().items() if pc == 'pc2'}, set(EPS[10:40]))
+        before = fleet.raw_claims()
+        real = time.time
+        with patch.object(fleet.time, 'time', side_effect=lambda: real() + fleet.RELEVEL_SECONDS + 1): self.assertFalse(fleet.relevel_on())
+        for _ in range(3): self.tick('pc2'); self.tick('pc1')
+        self.assertEqual(fleet.raw_claims(), before)
+
+    def test_balance_ends_dec_18_9am_kst(self):
+        self.assertEqual(self.until, datetime.fromisoformat('2026-12-18T09:00:00+09:00').timestamp())
 
     def test_logged_out_pc_takes_no_share(self):
         self.tick('pc2', login=False)

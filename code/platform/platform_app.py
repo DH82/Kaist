@@ -2098,19 +2098,22 @@ def raw_assign(wid,mark=lambda name:None):
  excluded_by={ep:pc.upper() for ep,pc in global_excluded().items()}
  for ep,op in local_excl.items():
   if ep not in excluded_by:fleet.raw_exclude(ep);forget('nas:excluded');excluded_by[ep]=op
- levels={};auto=[False]
+ levels={};auto=[False];shed=set()
  def balance(load,free):
   """PC 간 자동 균등: 이 PC 작업자의 목표(새 RAW만 나눔). 이전 버전 PC가 켜져 있으면 {} → 각자 정한 큐 크기.
   NAS 기록을 못 읽거나 이 PC 상태가 오래됐으면 지금 부하를 그대로 유지(새로 받지도, 풀지도 않음)."""
   me=fleet.PC_ID.upper()
-  if me not in load or not fleet.available():return {}
+  if me not in load or not fleet.available() or not fleet.balance_on():return {}   # 자동 균등 기간이 끝나면 각자 정한 큐 크기
   if claims is None:return {me:load[me]}
   try:others=fleet.raw_levels(nas_view('pcs',fleet.read_all),claims,excluded_by)
   except Exception:return {me:load[me]}
   if others is None:return {}
   others={pc.upper():v for pc,v in others.items()};levels.update({pc:sum(v) for pc,v in others.items()});auto[0]=True
+  if fleet.relevel_on():   # 균등 다시 맞추기: 평균보다 많으면 포인트를 찍지 않은 시작 전 RAW를 내놓습니다.
+   even=-(-(load[me]+sum(levels.values())+free)//(len(others)+1))
+   if load[me]>even:shed.add(me);return {me:even}
   return {me:fleet.raw_share({**others,me:(load[me],0)},free)[me]}
- assigned,team=access.rebalance(wid,episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops(),balance=balance);mark('assign')
+ assigned,team=access.rebalance(wid,episodes,done|dropped,set(latest),claim=fleet.raw_claim,release=fleet.raw_release,blocked=set(excluded_by),targets=queue_target_view,hold=cont_waiting_ops(),balance=balance,shed=shed,keep=cont_failed_eps());mark('assign')
  me=fleet.PC_ID.upper();_raw_active[0]=team['active'].get(me)
  team['levels']=dict(sorted({**levels,me:team['load'][me]}.items())) if auto[0] else None
  return dict(owners=owners,latest=latest,deferred=deferred,dropped=dropped,batch_states=batch_states,done=done,started_other=started_other,elsewhere=elsewhere,
@@ -2216,7 +2219,7 @@ def queue_target_view(name):
 
 def queue_target_info(name,view=False):
  v=queue_target_view(name) if view else queue_target_of(name)
- return {'target':access.ASSIGN_TARGET if v is None else v,'custom':v is not None,'nas':fleet.available(),'min':fleet.QUEUE_MIN,'max':fleet.QUEUE_MAX}
+ return {'target':access.ASSIGN_TARGET if v is None else v,'custom':v is not None,'nas':fleet.available(),'min':fleet.QUEUE_MIN,'max':fleet.queue_max()}
 
 class QueueTarget(BaseModel):
  target:int=Field(ge=0,le=fleet.QUEUE_MAX)
@@ -3498,7 +3501,7 @@ def fleet_report(req:Request):
  loads={}   # PC별 RAW 부하(자동 균등이 맞추는 수). 이전 버전 PC는 없음
  for p in pcs:
   n=(p.get('meta') or {}).get('raw_active')
-  if n is not None and fleet.available():
+  if n is not None and fleet.available() and fleet.balance_on():
    has=set(p.get('raw_started') or []);loads[p['pc']]=n+sum(pc==p['pc'] and e not in has for e,pc in started.items())
  out={'me':fleet.PC_ID,'nas':fleet.available(),'days':JOB_LOG_DAYS,'pcs':[],'jobs':[],'published':[],'runs':[],'mano_waiting':[],'frames':[]}
  for p in pcs:
@@ -3789,6 +3792,9 @@ def my_distributed(view=False):
 
 def cont_waiting_eps():
  with cont_db() as c:return {r[0] for r in c.execute("SELECT raw_episode FROM sam_queue WHERE state='waiting'")}
+
+def cont_failed_eps():
+ with cont_db() as c:return {r[0] for r in c.execute("SELECT raw_episode FROM sam_queue WHERE state='failed'")}
 
 def cont_waiting_ops():
  """대기열에서 기다리는 RAW → 넣은 작업자 (자동 배정의 큐 크기 계산용)"""

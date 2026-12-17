@@ -186,7 +186,7 @@ def capture_key(ep):
  # ep_YYYYMMDD_HHMMSS → 촬영 시각 순서(오래된 것부터)
  return ep
 
-def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=None,balance=None):
+def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,release=None,blocked=(),targets=None,hold=None,balance=None,shed=(),keep=()):
  """episodes: 이 PC의 RAW 목록, done: 3D 복원까지 끝난 RAW, started: 실행 기록이 있는 RAW.
  - 회수: 실행을 시작했거나(담당자 생김) 목록에서 사라졌거나 배정받은 작업자의 세션이 없으면 배정을 풉니다.
  - 부하: 작업자별 (시작 전 배정) + (본인 담당이면서 3D 복원이 끝나지 않은 RAW)
@@ -195,7 +195,8 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
  - hold: SAM3 연속 모드 대기열에서 기다리는 RAW → 넣은 작업자. 새로 배정하지 않고, 배정이 없어도 그 작업자의 부하로 셉니다.
    이미 있는 배정은 로그아웃(관리자 전환 포함)하거나 큐를 줄여도 풀지 않습니다(풀면 차례가 왔을 때 시작하지 못함).
  - balance(작업자별 부하, 남은 RAW 수) → {이름: 목표}: PC 간 자동 균등. 돌려준 작업자는 큐 크기 대신 이 목표까지 새 RAW만 받습니다.
-   이미 배정된 RAW는 목표보다 많아도 풀지 않습니다.
+   이미 배정된 RAW는 목표보다 많아도 풀지 않습니다. 단, balance가 shed에 넣은 작업자는 목표까지 풉니다(균등 다시 맞추기).
+ - keep: 줄일 때 풀지 않을 RAW(연속 모드에서 시작에 실패했지만 포인트가 남아 있는 것).
  - 큐 크기: targets(이름 → 개수 함수)로 작업자마다 다르게 정할 수 있고, 줄이면 시작 전 배정 중 늦은 촬영부터 풉니다."""
  def tgt(u):
   v=targets(u) if targets else None
@@ -225,8 +226,8 @@ def rebalance(worker_id,episodes,done,started,target=ASSIGN_TARGET,claim=None,re
    # 큐를 줄였으면: 시작 전 배정(이 PC)을 늦은 촬영부터 풀어 목표 개수에 맞춥니다(시작한 RAW는 그대로).
    for u in ops:
     extra=load[u]-goal[u]
-    if extra<=0 or u in even:continue
-    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id and ep not in hold),key=capture_key,reverse=True)
+    if extra<=0 or (u in even and u not in shed):continue
+    mine=sorted((ep for ep,(op,wid) in rows.items() if op==u and wid==worker_id and ep not in hold and ep not in keep),key=capture_key,reverse=True)
     for ep in mine:
      if load[u]<=goal[u]:break
      c.execute('DELETE FROM raw_assignments WHERE episode=?',(ep,));rows.pop(ep,None);load[u]-=1
