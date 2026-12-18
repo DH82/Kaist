@@ -3131,6 +3131,75 @@ def fleet_mano_release(task,p):
  with fleet_db() as c:n=c.execute('DELETE FROM mano_transfers WHERE run_id=?',(p['run_id'],)).rowcount
  task_update(task['id'],state='done',message='이관 표시 해제 · 다시 MANO 대기' if n else '이관 기록이 없습니다.')
 
+# ---- MANO 재피팅(mano_refit, 2026-12-18): 이미 끝난 에피소드의 손 결과만 지금 손 피팅 방식으로 다시 만듭니다 ----
+# 3D 복원 결과는 그대로 씁니다. 이 PC의 NAS 작업 사본(work/<pc>)을 되돌려 받아 MANO 피팅 → 결과 검사 → 최종 저장만 합니다.
+# Airflow 실행 기록이 없어도(PC 교체 전 실행) NAS의 실행 고정 기록(identity.json)으로 작업 요청을 만듭니다.
+# 한 번에 REFIT_PARALLEL개만 진행하고 나머지는 '수신' 상태로 기다립니다. NAS control/mano_refit.pause 파일이 있으면 새로 시작하지 않습니다.
+REFIT_PARALLEL=max(1,int(os.environ.get('KAIST_REFIT_PARALLEL','2')))
+_refit_gate=[0.0]
+
+def refit_pin(ep,key):
+ pin=json.loads((Path(os.environ.get('NAS_MOUNT','/mnt/kaist-data'))/'work'/fleet.PC_ID/'_airflow'/ep/key/'identity.json').read_text())
+ if pin.get('episode')!=ep or hashlib.sha256(str(pin.get('run_id')).encode()).hexdigest()[:24]!=key:raise RuntimeError('실행 고정 기록이 요청과 다릅니다.')
+ return pin
+
+def refit_request(pin,stage):
+ """재피팅 단계의 Worker 작업 요청. 이 PC에 같은 실행의 작업 기록이 있으면 그 요청을 그대로 쓰고(요청이 달라지면 Worker가 거부),
+ 없으면 실행 고정 기록에서 만듭니다(request_for와 같은 규칙)."""
+ run_id,ep=pin['run_id'],pin['episode']
+ jobs=worker_jobs_dir()
+ if jobs:
+  try:
+   req=json.loads((jobs/hashlib.sha256((run_id+'\0'+ep+'\0'+stage).encode()).hexdigest()[:32]/'request.json').read_text())
+   if req.get('stage')==stage and req.get('run_id')==run_id and req.get('episode')==ep:return req
+  except (OSError,ValueError):pass
+ sr=pin.get('sam_request') or {}
+ req={'stage':stage,'episode':ep,'run_id':run_id,'sam_prompt':sr.get('prompt',''),'sam_scene':sr.get('scene','2d'),'sam_confirmed':bool(sr.get('confirmed',False))}
+ if pin.get('raw_episode') and pin['raw_episode']!=ep:req['raw_episode']=pin['raw_episode']
+ if stage=='publish' and re.fullmatch(r'pc[1-6]',fleet.PC_ID):req['result_pc']=fleet.PC_ID
+ if pin.get('target_fps')==15:req['target_fps']=15
+ mode=sr.get('object_mode')
+ if mode=='point_track':req.update(sam_object_mode=mode,sam_object_points=sr.get('object_points'))
+ elif mode=='bbox_track':req.update(sam_object_mode=mode,sam_object_bboxes=sr.get('object_bboxes'))
+ if sr.get('hand_mode')=='point_track' and mode:req.update(sam_hand_mode='point_track',sam_hand_points=sr.get('hand_points'))
+ if sr.get('seed_raw') and mode=='point_track':req['sam_seed_raw']=sr['seed_raw']
+ return req
+
+def fleet_mano_refit(task,p):
+ labels={'hands':'MANO 피팅','validate':'결과 검사','publish':'최종 저장'}
+ ep,key=str(p.get('episode','')),str(p.get('run_key',''))
+ if not re.fullmatch(r'ep_[A-Za-z0-9_]+',ep) or not re.fullmatch(r'[0-9a-f]{24}',key):raise RuntimeError('재피팅 대상이 잘못되었습니다.')
+ step=task['step']
+ if not step:
+  # 시작 전: 일시 중지 중이거나 이미 REFIT_PARALLEL개가 진행 중이면 기다립니다(기다리는 명령이 수백 개라 확인 결과를 잠깐 기억).
+  if time.monotonic()<_refit_gate[0]:return
+  with fleet_db() as c:busy=c.execute("SELECT COUNT(*) FROM fleet_tasks WHERE type='mano_refit' AND state='running'").fetchone()[0]
+  if busy>=REFIT_PARALLEL or (fleet.CONTROL/'mano_refit.pause').exists():
+   _refit_gate[0]=time.monotonic()+15;return
+  pin=refit_pin(ep,key)
+  st=worker_action('reset',{'episode':ep,'run_id':pin['run_id'],'start':'hands','refit':True},DEFAULT_WORKER)
+  if st.get('state')=='failed':raise RuntimeError('재피팅 준비 실패: '+str(st.get('error',''))[-300:])
+  task_update(task['id'],state='running',step='reset',message='NAS에서 작업 폴더 되돌려 받는 중 · 이전 결과 보관')
+  return
+ pin=refit_pin(ep,key)
+ if step=='reset':
+  st=worker_action('reset-status',{'episode':ep,'run_id':pin['run_id'],'start':'hands'},DEFAULT_WORKER)
+  if st.get('state')=='running':return
+  if st.get('state')!='success' or not st.get('refit'):raise RuntimeError('재피팅 준비 실패: '+str(st.get('error') or st.get('state'))[-300:])
+  task_update(task['id'],state='running',step='0',message='준비 완료 · MANO 피팅 대기');return
+ i=int(step);stage=MANO_STAGES[i];req=refit_request(pin,stage)
+ st=worker_action('status',req,DEFAULT_WORKER)
+ if st['state']=='not_started':st=worker_action('start',req,DEFAULT_WORKER)
+ if st['state'] in ('queued','running','not_started'):
+  task_update(task['id'],state='running',step=str(i),message=f'{labels[stage]} 진행 중 ({i+1}/{len(MANO_STAGES)})');return
+ if st['state']=='success':
+  if i+1<len(MANO_STAGES):
+   task_update(task['id'],state='running',step=str(i+1),message=f'{labels[stage]} 완료');return
+  task_update(task['id'],state='done',step=str(i),message='MANO 재피팅 완료 · NAS results/'+fleet.PC_ID+' 에 다시 저장');return
+ try:log=call('POST','/worker/log',json=req)['log'][-800:]
+ except Exception:log=''
+ raise RuntimeError(f'{labels[stage]} 실패 ({st["state"]}). '+log.strip().splitlines()[-1][-300:] if log.strip() else f'{labels[stage]} 실패 ({st["state"]})')
+
 def fleet_raw_reset(task,p):
  """이 PC의 시작 전 RAW 배정을 풉니다. episode가 있으면 그 RAW만(PC 간 겹침 정리), 없으면 대기열 전체 초기화
  (배정 + '내 작업에서 제외' 기록). 실행을 시작한 RAW(담당·실행 기록)·결과 파일은 건드리지 않습니다."""
@@ -3164,7 +3233,7 @@ def fleet_reconstruct_redo(task,p):
  task_update(task['id'],state='cancelled',
              message='자동 3D 재복원 중지 · 추가 실행 없음 · 이미 시작한 작업은 계속 진행합니다. 필요하면 작업 목록에서 직접 재실행하세요.')
 
-FLEET_HANDLERS={'reconstruct_redo':fleet_reconstruct_redo,'raw_reset':fleet_raw_reset,'run_raw':fleet_run_raw,'mano_export':fleet_mano_export,'mano_import':fleet_mano_import,'mano_release':fleet_mano_release}
+FLEET_HANDLERS={'reconstruct_redo':fleet_reconstruct_redo,'raw_reset':fleet_raw_reset,'run_raw':fleet_run_raw,'mano_export':fleet_mano_export,'mano_import':fleet_mano_import,'mano_release':fleet_mano_release,'mano_refit':fleet_mano_refit}
 
 def fleet_process():
  for cmd in fleet.claim():

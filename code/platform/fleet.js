@@ -1,6 +1,6 @@
 // 관리자: PC1~PC6 현황(NAS control/status/*.sqlite) · 원격 실행(관리자 확인 후 명령 전송)
 let fleetTimer=null,fleetBusy=false,fleetData=null;
-const FLEET_TYPES={reconstruct_redo:'3D 복원 다시 실행',raw_reset:'대기열 초기화',run_raw:'새 RAW 원격 실행',mano_export:'MANO 이관 · 업로드',mano_import:'MANO 이관 · 실행',mano_release:'이관 해제'};
+const FLEET_TYPES={reconstruct_redo:'3D 복원 다시 실행',raw_reset:'대기열 초기화',run_raw:'새 RAW 원격 실행',mano_export:'MANO 이관 · 업로드',mano_import:'MANO 이관 · 실행',mano_release:'이관 해제',mano_refit:'MANO 재피팅'};
 const FLEET_STATES={received:'수신',running:'진행 중',done:'완료',failed:'실패'};
 function fleetPage(on){clearInterval(fleetTimer);fleetTimer=null;if(on){loadFleet();fleetTimer=setInterval(()=>{if(!document.hidden)loadFleet(true)},15000)}}
 function fleetMB(v){return v==null?'—':(v/1024).toFixed(1)+' GB'}

@@ -138,6 +138,33 @@ class StageResetTests(unittest.TestCase):
         self.assertTrue((self.w.project / '05_tracking/approved' / EP).is_dir())             # 승인한 추적은 그대로
         self.assertFalse((self.w.project / '06_reconstruction' / EP).exists())
 
+    def test_refit_repins_hands_only_and_keeps_3d(self):
+        """MANO 재피팅: 코드·설정·PC 구성이 바뀌었어도 hands부터 다시 고정하고 3D 결과는 그대로 둡니다."""
+        (self.w.scripts / '18_fit_hands.py').write_text('# handquery\n')
+        (self.w.pipeline / 'kaist-full/config.env').write_text('A=2\n')
+        old = dict(self.w.identity, config=dict(self.w.cfg, project_dir='/home/old-pc/kaist_work/pc1'))
+        (self.w.receipt / 'identity.json').write_text(json.dumps(old, indent=2))
+        dest = self.w.publish()
+        with self.assertRaisesRegex(RuntimeError, '18_fit_hands.py'):
+            self.reset('hands')                                   # 일반 초기화는 예전처럼 거부
+        rec = stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'hands', self.log.append, refit=True)
+        self.assertTrue(rec['refit'])
+        self.assertEqual(rec['moved'], [f'06_reconstruction/{EP}/hands'])
+        self.assertTrue((self.w.project / '06_reconstruction' / EP / 'out.txt').is_file())
+        self.assertFalse(dest.exists())
+        pin = json.loads((self.w.receipt / 'identity.json').read_text())
+        code = {str(q): rt.digest(q) for base in [self.w.scripts, self.w.pipeline / 'kaist-full/PhysTwin/Mono/data_process']
+                for q in sorted(base.rglob('*.py'))}
+        # 지금 실행이 계산하는 고정 내용과 같아야 MANO 피팅이 'Code/config changed'로 막히지 않습니다.
+        self.assertEqual(pin, dict(self.w.identity, code=code, config=self.w.cfg,
+                                   config_env_sha256=rt.digest(self.w.pipeline / 'kaist-full/config.env')))
+        self.assertEqual(len(list(self.w.receipt.glob('identity.json.reset-*'))), 1)
+
+    def test_refit_only_from_hands(self):
+        with self.assertRaisesRegex(ValueError, 'hands'):
+            stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'prepare_reconstruction', self.log.append, refit=True)
+        self.assertTrue((self.w.project / '06_reconstruction' / EP / 'hands/mano.pkl').is_file())
+
     def test_config_change_blocks_3d_reset(self):
         (self.w.pipeline / 'kaist-full/config.env').write_text('A=2\n')
         self.assertFalse(stage_reset.drift_report(self.w.cfg, EP, RUN)['code_only'])

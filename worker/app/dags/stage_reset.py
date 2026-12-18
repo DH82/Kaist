@@ -84,6 +84,30 @@ def repin_allowed(start, new):
     return start == 'prepare_raw' or (start == 'prepare_reconstruction' and set(new) <= CODE_ONLY)
 
 
+def refit_pin(cfg, pin):
+    """MANO만 다시(재피팅, 2026-12-18): 3D 복원 결과는 그대로 두고, 실행 고정을 지금 코드·설정·이 PC 구성으로 바꿉니다.
+    손 피팅 방식이 바뀌기 전(HandQuery 전환 전) 코드로 끝난 실행의 손 결과만 새 방식으로 다시 만들 때 씁니다.
+    PC를 교체하기 전 실행(고정 기록의 config가 예전 PC 것)도 이 PC의 실행으로 이어받습니다.
+    실행 요청(episode·run_id·분할 대상·포인트 등)은 그대로 둡니다. 반환: ({항목: 새 값}, [표시 이름])."""
+    scripts = Path(cfg['scripts_dir']).resolve()
+    expected = Path(cfg['pipeline_root']).resolve()
+    new = {'code': {str(p): rt.digest(p) for base in [scripts, expected / 'kaist-full/PhysTwin/Mono/data_process']
+                    for p in sorted(base.rglob('*.py')) if '__pycache__' not in p.parts},
+           'runtime': rt.read(scripts / 'runtime.local.json'),
+           'config_env_sha256': rt.digest(expected / 'kaist-full/config.env'),
+           'config': cfg}
+    sam = dict(pin.get('sam_request') or {})
+    for key, path in (('object_tracker_sha256', rt.OBJECT_TRACKER), ('object_point_tracker_sha256', rt.OBJECT_POINT_TRACKER),
+                      ('hand_point_tracker_sha256', rt.HAND_POINT_TRACKER), ('seed_tracker_sha256', rt.SEED_TRACKER)):
+        if key in sam:
+            sam[key] = rt.digest(path)
+    new['sam_request'] = sam
+    new = {k: v for k, v in new.items() if pin.get(k) != v}
+    names = {'code': '파이프라인 코드', 'runtime': 'runtime.local.json', 'config_env_sha256': 'config.env',
+             'config': 'Worker 설정(PC)', 'sam_request': 'SAM 추적 파일'}
+    return new, [names[k] for k in new]
+
+
 def drift_report(cfg, episode, run_id):
     """MANO 일괄 실행의 '업데이트 전 3D 복원 다시' 판단: 이 실행의 고정 기록이 지금 코드와 다른지(읽기만 합니다)."""
     receipt = receipt_dir(cfg, episode, run_id)
@@ -103,10 +127,13 @@ def move_aside(src, dst, log):
     log(f'보관: {src} → {dst}')
 
 
-def reset_outputs(cfg, episode, run_id, start, log=print):
-    """start 단계부터의 결과를 보관합니다. 반환: 기록 dict. 실패 시 예외(아무것도 옮기기 전 확인 실패면 변경 없음)."""
+def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
+    """start 단계부터의 결과를 보관합니다. 반환: 기록 dict. 실패 시 예외(아무것도 옮기기 전 확인 실패면 변경 없음).
+    refit=True(MANO 재피팅): MANO 피팅(hands)부터만 되며, 코드·설정이 바뀌었어도 3D 결과를 그대로 두고 다시 고정합니다(refit_pin)."""
     if start not in STARTS:
         raise ValueError('초기화할 수 없는 단계입니다: ' + str(start))
+    if refit and start != 'hands':
+        raise ValueError('MANO 재피팅은 MANO 피팅(hands)부터만 할 수 있습니다.')
     project = Path(cfg['project_dir']).resolve()
     sys.path.insert(0, str(Path(cfg['scripts_dir']).resolve()))
 
@@ -118,8 +145,8 @@ def reset_outputs(cfg, episode, run_id, start, log=print):
     pin = rt.read(pinned)
     if pin.get('run_id') != run_id or pin.get('episode') != episode:
         raise RuntimeError('실행 기록이 요청과 다릅니다: ' + str(pinned))
-    new, changed = code_drift(cfg, pin)
-    if changed and not repin_allowed(start, new):
+    new, changed = refit_pin(cfg, pin) if refit else code_drift(cfg, pin)
+    if changed and not refit and not repin_allowed(start, new):
         raise RuntimeError('이 실행을 시작한 뒤 파이프라인 코드·설정이 바뀌었습니다(' + ', '.join(changed[:8]) +
                            (' 외' if len(changed) > 8 else '') + '). 앞 단계 결과가 예전 코드로 만들어져 중간부터 다시 할 수 없습니다. '
                            '처음(RAW 준비)부터 초기화하거나 새 실행으로 시작하세요.')
@@ -166,11 +193,11 @@ def reset_outputs(cfg, episode, run_id, start, log=print):
         shutil.copy2(pinned, receipt / f'identity.json.reset-{when}')
         pin.update(new)
         pinned.write_text(json.dumps(pin, indent=2))
-        log(('처음부터' if start == 'prepare_raw' else '3D 복원부터') + ' 다시 실행: 바뀐 코드로 실행 기록을 다시 고정했습니다 ('
+        log(('MANO 재피팅(3D 결과 그대로)' if refit else '처음부터' if start == 'prepare_raw' else '3D 복원부터') + ' 다시 실행: 바뀐 코드로 실행 기록을 다시 고정했습니다 ('
             + ', '.join(changed[:8]) + (' 외' if len(changed) > 8 else '') + ')')
 
     record = {'episode': episode, 'run_id': run_id, 'start': start, 'at': when, 'archive': str(archive),
-              'moved': moved, 'restored_from_nas': restored, 'published_result': result, 'repinned': changed}
+              'moved': moved, 'restored_from_nas': restored, 'published_result': result, 'repinned': changed, 'refit': bool(refit)}
     archive.mkdir(parents=True, exist_ok=True)
     (archive / 'reset.json').write_text(json.dumps(record, ensure_ascii=False, indent=2))
     log(f'초기화 완료: {episode} · {start}부터 · 보관 {len(moved)}개 → {archive}')

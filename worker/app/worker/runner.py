@@ -625,6 +625,10 @@ def reset_start(req):
    p=_job_dir(req['run_id'],req['episode'],stage)
    if p.exists() and status(p)['state'] in ('queued','running'):raise ValueError(stage+' 단계가 실행 중입니다. 끝나거나 강제 종료한 뒤 초기화하세요.')
   clean={'episode':req['episode'],'run_id':req['run_id'],'start':req['start']}
+  # MANO 재피팅(원격 명령 mano_refit): 3D 결과는 그대로 두고 MANO 피팅부터만 지금 코드로 다시 고정합니다(stage_reset.refit_pin).
+  if req.get('refit') is True:
+   if req['start']!='hands':raise ValueError('MANO 재피팅은 MANO 피팅부터만 할 수 있습니다.')
+   clean['refit']=True
   write(d/'request.json',clean);write(d/'status.json',{'state':'running',**clean,'started':time.time()})
   with (d/'reset.log').open('ab') as log:
    proc=subprocess.Popen(['/usr/bin/python3',str(__file__),'reset-run',str(d)],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -659,7 +663,7 @@ def reset_run(d):
    locks=Path(cfg['project_dir'])/'99_history/locks';locks.mkdir(parents=True,exist_ok=True)
    ep_lock=stack.enter_context((locks/f"{req['episode']}.lock").open('a'))
    fcntl.flock(ep_lock,fcntl.LOCK_EX)  # 같은 에피소드의 검수 저장이 끝날 때까지 기다립니다.
-   record=stage_reset.reset_outputs(cfg,req['episode'],req['run_id'],req['start'],lambda m:print(m,flush=True))
+   record=stage_reset.reset_outputs(cfg,req['episode'],req['run_id'],req['start'],lambda m:print(m,flush=True),refit=req.get('refit') is True)
    rewound=[]
    for p,stage,st in jobs:
     if st['state']=='not_started':continue
