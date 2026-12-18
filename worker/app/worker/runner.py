@@ -650,7 +650,7 @@ def reset_run(d):
   import stage_reset
   cfg=json.loads(CONFIG.read_text())
   # NAS에서 되돌려 받기는 잠금 없이 먼저 합니다(오래 걸림). 결과 이동·작업 되돌리기는 단계 작업 시작 잠금을 모두 잡고 합니다.
-  stage_reset.sync_work.restore_local(cfg,req['episode'],lambda m:print(m,flush=True))
+  stage_reset.sync_work.restore_local(cfg,req['episode'],lambda m:print(m,flush=True),skip_pcd=req.get('refit') is True)   # 재피팅은 3D 점군을 받지 않음
   with contextlib.ExitStack() as stack:
    jobs=[]
    for stage in _run_stages(req):

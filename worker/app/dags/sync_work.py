@@ -27,6 +27,20 @@ STATE_GROUPS = {d: [o for o in g if o != d] for g in (_MASKS, _TRACK) for d in g
 STAGE_FILES = ['99_history/manifests/{ep}.json']
 RSYNC = ['rsync', '-a', '--delete', '--no-owner', '--no-group', '--omit-dir-times',
          '--exclude', '*.lock', '--exclude', '*.tmp', '--exclude', '__pycache__/']
+# MANO 재피팅: 3D 점군(pcd, 에피소드 용량의 대부분)은 손 피팅에 쓰이지 않아 NAS에 둔 채 나머지만 되돌려 받습니다.
+# 그렇게 받은 3D 폴더에는 표시 파일(PARTIAL_MARK)을 두고, 이 파일이 있는 동안 NAS와 주고받을 때
+# 점군·점군 검증 기록은 건드리지 않습니다(rsync는 제외한 경로를 --delete로 지우지 않습니다).
+PARTIAL_MARK = '.pcd_on_nas'
+PCD_RECEIPT = '_resume/12.json'
+PARTIAL_EXCLUDE = ['/pcd/', '/' + PCD_RECEIPT, '/' + PARTIAL_MARK]
+
+
+def partial_exclude(project, rel):
+    """점군 없이 되돌려 받은 3D 폴더(rel = 06_reconstruction/<ep>)면 NAS와 주고받을 때 제외할 경로, 아니면 []."""
+    parts = Path(rel).parts
+    if len(parts) == 2 and parts[0] == '06_reconstruction' and (Path(project) / rel / PARTIAL_MARK).is_file():
+        return PARTIAL_EXCLUDE
+    return []
 
 
 def work_root(cfg):
@@ -123,15 +137,16 @@ def _rsync_limited(cmd, paths, limit, log, poll):
             break
 
 
-def rsync(src, dst, dry=False, limit=None, log=print, poll=30):
+def rsync(src, dst, dry=False, limit=None, log=print, poll=30, exclude=()):
     dst.parent.mkdir(parents=True, exist_ok=True)
     paths = [str(src) + ('/' if src.is_dir() else ''), str(dst) + ('/' if src.is_dir() else '')]
+    base = RSYNC + [x for e in exclude for x in ('--exclude', e)]
     if limit and not dry:
-        code, err = _rsync_limited(RSYNC, paths, limit, log, poll)
+        code, err = _rsync_limited(base, paths, limit, log, poll)
         if code not in (0, 24):
             raise RuntimeError(f'rsync 실패 ({code}): {src} → {dst}\n{(err or "")[-1500:]}')
         return []
-    cmd = RSYNC + (['--dry-run', '--itemize-changes'] if dry else []) + paths
+    cmd = base + (['--dry-run', '--itemize-changes'] if dry else []) + paths
     r = subprocess.run(cmd, capture_output=True, text=True)
     # 24 = 전송 중 원본 파일이 사라짐(로그 회전 등). 다시 비교 단계에서 걸러집니다.
     if r.returncode not in (0, 24):
@@ -168,7 +183,12 @@ def sync_episode(cfg, ep, log=print, limit=None):
     for d in list(dict.fromkeys(STAGE_DIRS + history_dirs(project))):
         src, dst = project / d / ep, nas / d / ep
         if src.is_dir() and not src.is_symlink():
-            rsync(src, dst, limit=limit, log=log)
+            exclude = partial_exclude(project, f'{d}/{ep}')
+            if d == '06_reconstruction' and not exclude and (dst / 'pcd').is_dir() and not (src / 'pcd').is_dir() \
+                    and (src / 'final_data.pkl').is_file():
+                # 안전장치: 3D가 끝난 폴더인데 로컬에만 점군이 없으면 올리면서 NAS 점군이 지워집니다.
+                raise RuntimeError(f'업로드 중단 — 로컬 3D 폴더에 점군(pcd)이 없어 NAS 점군이 지워집니다: {src}')
+            rsync(src, dst, limit=limit, log=log, exclude=exclude)
             copied.append(f'{d}/{ep}'); total += size(src)
         elif dst.exists() and d in STATE_GROUPS and any((project / o / ep).is_dir() for o in STATE_GROUPS[d]):
             # 로컬에서는 다른 상태 폴더로 옮겨진 에피소드 → NAS의 이전 위치 사본 정리
@@ -183,7 +203,7 @@ def sync_episode(cfg, ep, log=print, limit=None):
     # 검증: 다시 비교했을 때 바뀔 파일이 없어야 합니다.
     diff = []
     for rel in copied:
-        diff += rsync(project / rel, nas / rel, dry=True)
+        diff += rsync(project / rel, nas / rel, dry=True, exclude=partial_exclude(project, rel))
     if diff:
         raise RuntimeError(f'NAS 사본 검증 실패 ({len(diff)}건): ' + '; '.join(diff[:5]))
     record = {'episode': ep, 'synced_at': datetime.datetime.now().astimezone().isoformat(),
@@ -232,11 +252,12 @@ def import_episode(cfg, source_pc, ep, log=print, allow_existing=False):
     return {'paths': paths, 'bytes': total, 'source': str(src_root), 'source_record': record}
 
 
-def restore_local(cfg, ep, log=print):
+def restore_local(cfg, ep, log=print, skip_pcd=False):
     """단계 초기화(재실행) 전: 최종 저장 후 로컬에서 지운 이 에피소드 작업 폴더를 NAS work/<이 PC>에서 되돌려 받습니다.
 
     - 이 PC의 업로드 기록(99_history/nas_sync/<ep>.json)의 local_deleted 경로 중 로컬에 없는 것만 가져옵니다.
-    - 가져온 뒤 rsync로 다시 비교해 차이가 0건이어야 성공이고, 기록에 restored_local로 남깁니다."""
+    - 가져온 뒤 rsync로 다시 비교해 차이가 0건이어야 성공이고, 기록에 restored_local로 남깁니다.
+    - skip_pcd(MANO 재피팅): 3D 폴더의 점군(pcd)은 NAS에 둔 채 받지 않고, 폴더에 표시 파일(PARTIAL_MARK)을 둡니다."""
     project = Path(cfg['project_dir'])
     nas = work_root(cfg)
     rec_path = nas / '99_history/nas_sync' / f'{ep}.json'
@@ -255,11 +276,18 @@ def restore_local(cfg, ep, log=print):
             raise RuntimeError('업로드 기록의 경로가 에피소드 경로가 아닙니다: ' + rel)
         if not src.exists():
             raise RuntimeError('NAS 사본이 없습니다: ' + str(src))
-        log(f'NAS → 로컬 되돌리기: {rel}')
-        rsync(src, project / rel); total += size(src)
+        partial = skip_pcd and rel == f'06_reconstruction/{ep}' and src.is_dir()
+        if partial:
+            # 표시 파일을 먼저 둡니다: 받다가 끊겨도 이 폴더가 '점군 없는 사본'임이 남아 NAS 점군을 지우지 않습니다.
+            (project / rel).mkdir(parents=True, exist_ok=True)
+            (project / rel / PARTIAL_MARK).write_text('MANO 재피팅용 사본: 3D 점군(pcd)은 NAS에 있습니다.\n')
+        log(f'NAS → 로컬 되돌리기: {rel}' + (' (3D 점군 제외)' if partial else ''))
+        rsync(src, project / rel, exclude=['/pcd/', '/' + PARTIAL_MARK] if partial else ())
+        total += size(project / rel) if partial else size(src)
     diff = []
     for rel in todo:
-        diff += rsync(nas / rel, project / rel, dry=True)
+        diff += rsync(nas / rel, project / rel, dry=True,
+                      exclude=['/pcd/', '/' + PARTIAL_MARK] if (project / rel / PARTIAL_MARK).is_file() else ())
     if diff:
         raise RuntimeError(f'되돌린 사본 검증 실패 ({len(diff)}건): ' + '; '.join(diff[:5]))
     rec['restored_local'] = todo
@@ -268,6 +296,25 @@ def restore_local(cfg, ep, log=print):
     rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2))
     log(f'NAS → 로컬 되돌리기 완료: {ep} ({len(todo)}개 경로, {total/1e9:.2f} GB, 검증 통과)')
     return todo
+
+
+def complete_partial(cfg, ep, log=print):
+    """점군 없이 되돌려 받은 3D 폴더(MANO 재피팅용 사본)를 온전한 사본으로 채웁니다: NAS의 점군과 점군 검증 기록을 받고 표시 파일을 지웁니다.
+    3D 복원부터 다시 하는 등 점군이 필요한 작업 전에 부릅니다. 표시 파일이 없으면 아무것도 하지 않습니다."""
+    project = Path(cfg['project_dir'])
+    rel = f'06_reconstruction/{ep}'
+    local, nas = project / rel, work_root(cfg) / rel
+    if not (local / PARTIAL_MARK).is_file():
+        return False
+    if not Path(cfg['nas_mount']).is_mount() or not (nas / 'pcd').is_dir() or not (nas / PCD_RECEIPT).is_file():
+        raise RuntimeError('NAS에서 3D 점군을 받을 수 없습니다: ' + str(nas))
+    log(f'NAS → 로컬 되돌리기: {rel}/pcd (MANO 재피팅 때 받지 않은 3D 점군)')
+    rsync(nas / 'pcd', local / 'pcd')
+    if rsync(nas / 'pcd', local / 'pcd', dry=True):
+        raise RuntimeError('되돌린 3D 점군 검증 실패: ' + str(local / 'pcd'))
+    shutil.copy2(nas / PCD_RECEIPT, local / PCD_RECEIPT)
+    (local / PARTIAL_MARK).unlink()
+    return True
 
 
 def published_to_nas(project, ep):
@@ -298,7 +345,7 @@ def purge_local(cfg, ep, record, log=print):
     nas = work_root(cfg)
     diff = []
     for rel in record['paths']:
-        diff += rsync(project / rel, nas / rel, dry=True)
+        diff += rsync(project / rel, nas / rel, dry=True, exclude=partial_exclude(project, rel))
     if diff:
         raise RuntimeError(f'로컬 삭제 중단 — NAS 사본과 다릅니다 ({len(diff)}건): ' + '; '.join(diff[:5]))
     deleted, freed = [], 0

@@ -181,6 +181,79 @@ class StageResetTests(unittest.TestCase):
         self.assertEqual(json.loads(cp.with_name('contract.json.refit-t1').read_text()), saved)
         self.assertEqual(stage_reset.refit_recon_contract(self.w.cfg, EP, 't2', self.log.append), [])   # 이미 같으면 그대로
 
+    def purged_with_pcd(self):
+        """3D 점군이 있는 에피소드를 NAS에 올리고 로컬을 지운 상태(최종 저장 뒤)로 만듭니다. 반환: NAS의 3D 폴더."""
+        case = self.w.project / '06_reconstruction' / EP
+        (case / 'pcd').mkdir(); (case / '_resume').mkdir()
+        for i in range(3):
+            (case / 'pcd' / f'{i}.npz').write_text(f'cloud{i}')
+        (case / 'final_data.pkl').write_text('final')
+        (case / '_resume/12.json').write_text(json.dumps({'files': {f'pcd/{i}.npz': 'h' for i in range(3)}, 'seconds': 1}))
+        (case / '_resume/13.json').write_text(json.dumps({'files': {'processed_masks.pkl': 'h'}, 'seconds': 1}))
+        nas = sync_work.work_root(self.w.cfg)
+        paths = [f'06_reconstruction/{EP}', f'_airflow/{EP}']
+        for rel in paths:
+            shutil.copytree(self.w.project / rel, nas / rel); shutil.rmtree(self.w.project / rel)
+        (nas / '99_history/nas_sync').mkdir(parents=True)
+        (nas / '99_history/nas_sync' / f'{EP}.json').write_text(json.dumps({'paths': paths, 'local_deleted': paths}))
+        return nas / '06_reconstruction' / EP
+
+    def refit(self):
+        with patch.object(stage_reset, 'refit_recon_contract', lambda *a: []):
+            return stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'hands', self.log.append, refit=True)
+
+    def test_refit_leaves_point_clouds_on_nas(self):
+        """MANO 재피팅은 3D 점군을 받지 않습니다. 로컬 사본에서만 점군 검증 기록을 비우고, 다시 올려도 NAS 점군·기록은 그대로입니다."""
+        nas_case = self.purged_with_pcd()
+        receipt = (nas_case / '_resume/12.json').read_text()
+        rec = self.refit()
+        case = self.w.project / '06_reconstruction' / EP
+        self.assertTrue(rec['pcd_on_nas'])
+        self.assertFalse((case / 'pcd').exists())
+        self.assertTrue((case / 'final_data.pkl').is_file() and (case / sync_work.PARTIAL_MARK).is_file())
+        self.assertEqual(json.loads((case / '_resume/12.json').read_text()), {'files': {}, 'seconds': 1})
+        self.assertEqual(json.loads((case / '_resume/13.json').read_text())['files'], {'processed_masks.pkl': 'h'})
+        # 재피팅 결과를 만들고 다시 올림 → NAS 점군·점군 기록은 그대로, 새 손 결과만 올라가고 표시 파일은 올라가지 않음
+        (case / 'hands').mkdir(); (case / 'hands/mano.pkl').write_text('handquery')
+        record = sync_work.sync_episode(self.w.cfg, EP, self.log.append)
+        self.assertEqual(sorted(p.name for p in (nas_case / 'pcd').iterdir()), ['0.npz', '1.npz', '2.npz'])
+        self.assertEqual((nas_case / '_resume/12.json').read_text(), receipt)
+        self.assertEqual((nas_case / 'hands/mano.pkl').read_text(), 'handquery')
+        self.assertFalse((nas_case / sync_work.PARTIAL_MARK).exists())
+        # 로컬 삭제(최종 저장 뒤)도 점군 차이로 막히지 않고, NAS는 그대로
+        with patch.object(sync_work, 'published_to_nas', lambda *a: True):
+            self.assertIn(f'06_reconstruction/{EP}', sync_work.purge_local(self.w.cfg, EP, record, self.log.append))
+        self.assertFalse(case.exists())
+        self.assertEqual(len(list((nas_case / 'pcd').iterdir())), 3)
+
+    def test_upload_refuses_to_delete_nas_point_clouds(self):
+        """표시 파일 없이 로컬에만 점군이 없는 3D 폴더는 올리지 않습니다(rsync --delete가 NAS 점군을 지우는 것을 막음)."""
+        nas_case = self.purged_with_pcd()
+        self.refit()
+        (self.w.project / '06_reconstruction' / EP / sync_work.PARTIAL_MARK).unlink()
+        with self.assertRaisesRegex(RuntimeError, '점군'):
+            sync_work.sync_episode(self.w.cfg, EP, self.log.append)
+        self.assertEqual(len(list((nas_case / 'pcd').iterdir())), 3)
+
+    def test_normal_reset_completes_a_refit_copy(self):
+        """재피팅용 사본(점군 없음)이 남은 상태에서 일반 초기화를 하면 점군과 점군 기록을 NAS에서 채웁니다."""
+        nas_case = self.purged_with_pcd()
+        self.refit()
+        self.reset('hands')
+        case = self.w.project / '06_reconstruction' / EP
+        self.assertEqual(sorted(p.name for p in (case / 'pcd').iterdir()), ['0.npz', '1.npz', '2.npz'])
+        self.assertEqual((case / '_resume/12.json').read_text(), (nas_case / '_resume/12.json').read_text())
+        self.assertFalse((case / sync_work.PARTIAL_MARK).exists())
+
+    def test_refit_with_full_local_copy_is_unchanged(self):
+        """로컬에 온전한 사본이 있으면(받아올 것이 없음) 점군도 검증 기록도 그대로 둡니다."""
+        case = self.w.project / '06_reconstruction' / EP
+        (case / 'pcd').mkdir(); (case / 'pcd/0.npz').write_text('c'); (case / '_resume').mkdir()
+        (case / '_resume/12.json').write_text(json.dumps({'files': {'pcd/0.npz': 'h'}}))
+        rec = self.refit()
+        self.assertFalse(rec['pcd_on_nas'])
+        self.assertEqual(json.loads((case / '_resume/12.json').read_text()), {'files': {'pcd/0.npz': 'h'}})
+
     def test_refit_only_from_hands(self):
         with self.assertRaisesRegex(ValueError, 'hands'):
             stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'prepare_reconstruction', self.log.append, refit=True)

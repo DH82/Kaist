@@ -141,6 +141,27 @@ def refit_recon_contract(cfg, episode, when, log=print):
     return changed
 
 
+def refit_without_pcd(cfg, episode, log=print):
+    """MANO 재피팅: 3D 점군(pcd) 없이 되돌려 받은 사본이면, 이 로컬 사본의 점군 검증 기록(_resume/12.json)을 비웁니다.
+    손 피팅은 점군을 쓰지 않지만 시작할 때 3D 결과 전체를 해시로 확인하므로(10_reconstruct.verify_outputs), 점군이 없으면 멈춥니다.
+    비운 기록은 이 로컬 사본에만 있고 NAS로 올라가지 않습니다(sync_work.PARTIAL_EXCLUDE). NAS의 점군과 원래 기록은 그대로입니다.
+    반환: 점군 없이 진행하는지."""
+    case = Path(cfg['project_dir']).resolve() / '06_reconstruction' / episode
+    if not (case / sync_work.PARTIAL_MARK).is_file():
+        return False
+    receipt = case / sync_work.PCD_RECEIPT
+    data = rt.read(receipt)
+    files = data.get('files') or {}
+    if any(not k.startswith('pcd/') for k in files):
+        raise RuntimeError('점군 검증 기록에 점군이 아닌 파일이 있습니다: ' + str(receipt))
+    if files:
+        pending = receipt.with_name(f'.12.json.{uuid.uuid4().hex}.tmp')
+        pending.write_text(json.dumps(dict(data, files={}), indent=2))
+        pending.replace(receipt)
+        log(f'MANO 재피팅: 3D 점군 {len(files)}개는 NAS에 둔 채 진행합니다(손 피팅에 쓰지 않음)')
+    return True
+
+
 def drift_report(cfg, episode, run_id):
     """MANO 일괄 실행의 '업데이트 전 3D 복원 다시' 판단: 이 실행의 고정 기록이 지금 코드와 다른지(읽기만 합니다)."""
     receipt = receipt_dir(cfg, episode, run_id)
@@ -170,7 +191,9 @@ def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
     project = Path(cfg['project_dir']).resolve()
     sys.path.insert(0, str(Path(cfg['scripts_dir']).resolve()))
 
-    restored = sync_work.restore_local(cfg, episode, log)
+    restored = sync_work.restore_local(cfg, episode, log, skip_pcd=refit)
+    if not refit:
+        sync_work.complete_partial(cfg, episode, log)   # 재피팅용 사본(점군 없음)이 남아 있으면 온전히 채운 뒤 진행
     receipt = receipt_dir(cfg, episode, run_id)
     pinned = receipt / 'identity.json'
     if not pinned.is_file():
@@ -223,6 +246,7 @@ def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
         published.rename(receipt / f'published.json.reset-{when}')
 
     recon_changed = refit_recon_contract(cfg, episode, when, log) if refit else []
+    pcd_on_nas = refit_without_pcd(cfg, episode, log) if refit else False
     if changed:
         shutil.copy2(pinned, receipt / f'identity.json.reset-{when}')
         pin.update(new)
@@ -232,7 +256,7 @@ def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
 
     record = {'episode': episode, 'run_id': run_id, 'start': start, 'at': when, 'archive': str(archive),
               'moved': moved, 'restored_from_nas': restored, 'published_result': result, 'repinned': changed, 'refit': bool(refit),
-              'recon_contract': recon_changed}
+              'recon_contract': recon_changed, 'pcd_on_nas': pcd_on_nas}
     archive.mkdir(parents=True, exist_ok=True)
     (archive / 'reset.json').write_text(json.dumps(record, ensure_ascii=False, indent=2))
     log(f'초기화 완료: {episode} · {start}부터 · 보관 {len(moved)}개 → {archive}')
