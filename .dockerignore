@@ -26,6 +26,8 @@
 **/logs
 **/jobs
 **/wand_tracks
+**/refine_progress
+**/empty_fill
 **/secret
 **/*.pt
 **/*.pth

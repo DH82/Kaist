@@ -13,7 +13,8 @@ SCRIPTS="$KAIST_REV_ROOT/project/00_scripts"
 
 # 1) Worker 코드는 이미지에서, 상태(secret·jobs·등록 폴더·lock)는 마운트된 폴더에 둡니다.
 mkdir -p "$W/worker/jobs" "$W/config"
-cp -f /opt/kaist/worker-code/* "$W/worker/"
+# 파일만 복사합니다. 호스트 코드 폴더에 남은 실행 중 폴더(wand_tracks 등)가 이미지에 섞여 있어도 멈추지 않습니다.
+find /opt/kaist/worker-code -maxdepth 1 -type f -exec cp -f -t "$W/worker/" {} +
 touch "$W/worker/gpu_4090_a.lock"
 [[ -s "$W/worker/secret" ]] || (umask 077; python3 -c 'import secrets;print(secrets.token_hex(32))' > "$W/worker/secret")
 
