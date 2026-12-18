@@ -3136,6 +3136,7 @@ def fleet_mano_release(task,p):
 # Airflow 실행 기록이 없어도(PC 교체 전 실행) NAS의 실행 고정 기록(identity.json)으로 작업 요청을 만듭니다.
 # 한 번에 REFIT_PARALLEL개만 진행하고 나머지는 '수신' 상태로 기다립니다. NAS control/mano_refit.pause 파일이 있으면 새로 시작하지 않습니다.
 REFIT_PARALLEL=max(1,int(os.environ.get('KAIST_REFIT_PARALLEL','2')))
+REFIT_INLINE_WAIT=20   # 재피팅 한 건이 한 번의 관제 주기에서 짧은 단계를 기다려 주는 최대 시간(초)
 _refit_gate=[0.0]
 
 def refit_pin(ep,key):
@@ -3186,16 +3187,22 @@ def fleet_mano_refit(task,p):
   st=worker_action('reset-status',{'episode':ep,'run_id':pin['run_id'],'start':'hands'},DEFAULT_WORKER)
   if st.get('state')=='running':return
   if st.get('state')!='success' or not st.get('refit'):raise RuntimeError('재피팅 준비 실패: '+str(st.get('error') or st.get('state'))[-300:])
-  task_update(task['id'],state='running',step='0',message='준비 완료 · MANO 피팅 대기');return
- i=int(step);stage=MANO_STAGES[i];req=refit_request(pin,stage)
- st=worker_action('status',req,DEFAULT_WORKER)
- if st['state']=='not_started':st=worker_action('start',req,DEFAULT_WORKER)
- if st['state'] in ('queued','running','not_started'):
-  task_update(task['id'],state='running',step=str(i),message=f'{labels[stage]} 진행 중 ({i+1}/{len(MANO_STAGES)})');return
- if st['state']=='success':
-  if i+1<len(MANO_STAGES):
-   task_update(task['id'],state='running',step=str(i+1),message=f'{labels[stage]} 완료');return
-  task_update(task['id'],state='done',step=str(i),message='MANO 재피팅 완료 · NAS results/'+fleet.PC_ID+' 에 다시 저장');return
+  step='0'   # 준비가 끝났으면 다음 관제 주기를 기다리지 않고 바로 MANO 피팅을 시작합니다.
+ # 끝난 단계는 같은 호출에서 바로 다음 단계로 넘깁니다(관제 주기마다 한 단계씩 넘기면 단계 사이에 몇 분씩 빕니다).
+ # 몇 초면 끝나는 결과 검사·최종 저장은 REFIT_INLINE_WAIT초까지 여기서 기다립니다.
+ i=int(step);deadline=time.monotonic()+REFIT_INLINE_WAIT
+ while True:
+  stage=MANO_STAGES[i];req=refit_request(pin,stage)
+  st=worker_action('status',req,DEFAULT_WORKER)
+  if st['state']=='not_started':st=worker_action('start',req,DEFAULT_WORKER)
+  while st['state'] in ('queued','running','not_started') and stage!='hands' and time.monotonic()<deadline:
+   time.sleep(1);st=worker_action('status',req,DEFAULT_WORKER)
+  if st['state'] in ('queued','running','not_started'):
+   task_update(task['id'],state='running',step=str(i),message=f'{labels[stage]} 진행 중 ({i+1}/{len(MANO_STAGES)})');return
+  if st['state']!='success':break
+  if i+1==len(MANO_STAGES):
+   task_update(task['id'],state='done',step=str(i),message='MANO 재피팅 완료 · NAS results/'+fleet.PC_ID+' 에 다시 저장');return
+  i+=1
  try:log=call('POST','/worker/log',json=req)['log'][-800:]
  except Exception:log=''
  raise RuntimeError(f'{labels[stage]} 실패 ({st["state"]}). '+log.strip().splitlines()[-1][-300:] if log.strip() else f'{labels[stage]} 실패 ({st["state"]})')
