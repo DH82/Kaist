@@ -25,6 +25,7 @@
 **/runtime-cache
 **/logs
 **/jobs
+**/wand_tracks
 **/secret
 **/*.pt
 **/*.pth
