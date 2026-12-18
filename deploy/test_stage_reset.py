@@ -147,8 +147,9 @@ class StageResetTests(unittest.TestCase):
         dest = self.w.publish()
         with self.assertRaisesRegex(RuntimeError, '18_fit_hands.py'):
             self.reset('hands')                                   # 일반 초기화는 예전처럼 거부
-        rec = stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'hands', self.log.append, refit=True)
-        self.assertTrue(rec['refit'])
+        with patch.object(stage_reset, 'refit_recon_contract', lambda *a: ['code']):
+            rec = stage_reset.reset_outputs(self.w.cfg, EP, RUN, 'hands', self.log.append, refit=True)
+        self.assertTrue(rec['refit']); self.assertEqual(rec['recon_contract'], ['code'])
         self.assertEqual(rec['moved'], [f'06_reconstruction/{EP}/hands'])
         self.assertTrue((self.w.project / '06_reconstruction' / EP / 'out.txt').is_file())
         self.assertFalse(dest.exists())
@@ -159,6 +160,26 @@ class StageResetTests(unittest.TestCase):
         self.assertEqual(pin, dict(self.w.identity, code=code, config=self.w.cfg,
                                    config_env_sha256=rt.digest(self.w.pipeline / 'kaist-full/config.env')))
         self.assertEqual(len(list(self.w.receipt.glob('identity.json.reset-*'))), 1)
+
+    def test_refit_updates_only_code_part_of_3d_contract(self):
+        """3D 결과 계약: 코드·설정 항목만 지금 값으로, 입력 항목(승인·추적·깊이)은 그대로. 이전 계약은 남깁니다."""
+        (self.w.scripts / 'fake_pipeline.py').write_text('def runtime():\n    return None, None, None\n')
+        (self.w.scripts / '10_reconstruct.py').write_text(
+            'import fake_pipeline as pipeline\n'
+            'def current_contract(approval, prepared, cwd):\n'
+            '    assert (prepared / "depth").is_dir() and (prepared / "calibrate.pkl").is_file()\n'
+            '    return {"approval": approval["id"], "tracking": approval["basis"], "depth_calibration": {},\n'
+            '            "code": {"align": "new"}, "worker": "new", "settings": {"simplify": .95}}\n')
+        cp = self.w.project / '06_reconstruction' / EP / '_resume/contract.json'; cp.parent.mkdir()
+        saved = {'approval': 'a1', 'tracking': {'t': 1}, 'depth_calibration': {'depth/0.npy': 'h'},
+                 'code': {'align': 'old'}, 'worker': 'old', 'settings': {'simplify': .95}}
+        cp.write_text(json.dumps(saved))
+        sys.path.insert(0, str(self.w.scripts)); self.addCleanup(sys.path.remove, str(self.w.scripts))
+        self.addCleanup(sys.modules.pop, '10_reconstruct', None); self.addCleanup(sys.modules.pop, 'fake_pipeline', None)
+        self.assertEqual(stage_reset.refit_recon_contract(self.w.cfg, EP, 't1', self.log.append), ['code', 'worker'])
+        self.assertEqual(json.loads(cp.read_text()), dict(saved, code={'align': 'new'}, worker='new'))
+        self.assertEqual(json.loads(cp.with_name('contract.json.refit-t1').read_text()), saved)
+        self.assertEqual(stage_reset.refit_recon_contract(self.w.cfg, EP, 't2', self.log.append), [])   # 이미 같으면 그대로
 
     def test_refit_only_from_hands(self):
         with self.assertRaisesRegex(ValueError, 'hands'):

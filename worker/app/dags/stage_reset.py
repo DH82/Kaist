@@ -108,6 +108,39 @@ def refit_pin(cfg, pin):
     return new, [names[k] for k in new]
 
 
+RECON_INPUT_KEYS = ('approval', 'tracking', 'depth_calibration')
+
+
+def refit_recon_contract(cfg, episode, when, log=print):
+    """MANO 재피팅: 3D 복원 결과 계약(06_reconstruction/<ep>/_resume/contract.json)의 코드·설정 항목만 지금 값으로 바꿉니다.
+    손 피팅(18_fit_hands)은 시작할 때 3D 계약이 지금 코드와 같은지 확인하므로(10_reconstruct.verify_outputs), 그대로 두면
+    '3D 입력/코드/설정 계약 변경'으로 멈춥니다. 입력 항목(추적 승인·깊이·캘리브레이션)은 그대로 두어 계속 검사됩니다.
+    바꾸기 전 계약은 contract.json.refit-<시각>으로 남깁니다. 반환: 바뀐 항목 이름."""
+    import importlib
+    import tempfile
+    cp = Path(cfg['project_dir']).resolve() / '06_reconstruction' / episode / '_resume' / 'contract.json'
+    if not cp.is_file():
+        raise RuntimeError('3D 복원 결과 계약이 없습니다(3D 복원이 끝난 실행이 아님): ' + str(cp))
+    saved = rt.read(cp)
+    recon = importlib.import_module('10_reconstruct')
+    _, cwd, _ = recon.pipeline.runtime()
+    with tempfile.TemporaryDirectory(prefix='refit-contract-') as empty:
+        # 코드·설정 항목만 필요하므로 입력 자리는 빈 것으로 채웁니다(입력 항목은 아래에서 저장된 값을 그대로 둠).
+        (Path(empty) / 'depth').mkdir()
+        for name in ('calibrate.pkl', 'source_frames.json'):
+            (Path(empty) / name).touch()
+        now = recon.current_contract({'id': None, 'basis': None}, Path(empty), cwd)
+    new = dict(saved, **{k: v for k, v in now.items() if k not in RECON_INPUT_KEYS})
+    changed = sorted(k for k in new if saved.get(k) != new[k])
+    if changed:
+        shutil.copy2(cp, cp.with_name(f'contract.json.refit-{when}'))
+        pending = cp.with_name(f'.contract.json.{uuid.uuid4().hex}.tmp')
+        pending.write_text(json.dumps(new, indent=2))
+        pending.replace(cp)
+        log('MANO 재피팅: 3D 결과 계약의 코드·설정 항목을 지금 값으로 갱신 (' + ', '.join(changed) + ')')
+    return changed
+
+
 def drift_report(cfg, episode, run_id):
     """MANO 일괄 실행의 '업데이트 전 3D 복원 다시' 판단: 이 실행의 고정 기록이 지금 코드와 다른지(읽기만 합니다)."""
     receipt = receipt_dir(cfg, episode, run_id)
@@ -189,6 +222,7 @@ def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
             result = {'from': str(dest), 'to': str(target)}
         published.rename(receipt / f'published.json.reset-{when}')
 
+    recon_changed = refit_recon_contract(cfg, episode, when, log) if refit else []
     if changed:
         shutil.copy2(pinned, receipt / f'identity.json.reset-{when}')
         pin.update(new)
@@ -197,7 +231,8 @@ def reset_outputs(cfg, episode, run_id, start, log=print, refit=False):
             + ', '.join(changed[:8]) + (' 외' if len(changed) > 8 else '') + ')')
 
     record = {'episode': episode, 'run_id': run_id, 'start': start, 'at': when, 'archive': str(archive),
-              'moved': moved, 'restored_from_nas': restored, 'published_result': result, 'repinned': changed, 'refit': bool(refit)}
+              'moved': moved, 'restored_from_nas': restored, 'published_result': result, 'repinned': changed, 'refit': bool(refit),
+              'recon_contract': recon_changed}
     archive.mkdir(parents=True, exist_ok=True)
     (archive / 'reset.json').write_text(json.dumps(record, ensure_ascii=False, indent=2))
     log(f'초기화 완료: {episode} · {start}부터 · 보관 {len(moved)}개 → {archive}')
